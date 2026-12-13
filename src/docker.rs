@@ -489,12 +489,17 @@ async fn connect(bridge: &Bridge) -> Option<(Docker, &'static str, Option<String
 }
 
 pub async fn run(commands: Receiver<Command>, events: Sender<Event>) {
-    let mut bridge = Bridge::default();
-    tokio::select! {
-        _ = events.closed() => {},
-        _ = worker(&mut bridge, &commands, &events) => {},
+    let task = tokio::spawn(async move {
+        let mut bridge = Bridge::default();
+        tokio::select! {
+            _ = events.closed() => {},
+            _ = worker(&mut bridge, &commands, &events) => {},
+        }
+        bridge.close().await;
+    });
+    if let Err(error) = task.await {
+        crate::log_failure(format_args!("Docker worker: {error}"));
     }
-    bridge.close().await;
 }
 
 async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Sender<Event>) {

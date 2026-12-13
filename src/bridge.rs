@@ -125,22 +125,11 @@ fn distros(bytes: &[u8]) -> Vec<String> {
     names
 }
 
-fn pick(names: &[String], probes: &[bool]) -> Option<String> {
-    for (name, &ok) in names.iter().zip(probes) {
-        if ok {
-            return Some(name.clone());
-        }
-        if name.eq_ignore_ascii_case(ENGINE) {
-            return Some(ENGINE.to_owned());
-        }
-    }
-    None
-}
-
-fn clear_install_marker() {
-    if let Ok(root) = home() {
-        let _ = fs::remove_file(root.join("cache/installing"));
-    }
+fn pick(names: &[String]) -> Option<&str> {
+    names
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(ENGINE))
+        .then_some(ENGINE)
 }
 
 pub fn home() -> io::Result<PathBuf> {
@@ -401,14 +390,7 @@ async fn install_engine(progress: impl Fn(&'static str)) -> Result<(), String> {
             return Err(io::Error::other(WSL_REQUIRED));
         }
         let names = distros(&list.stdout);
-        if names.iter().any(|s| s.eq_ignore_ascii_case(ENGINE)) {
-            if matches!(
-                timeout(Duration::from_secs(10), shell(ENGINE, PROBE).status()).await,
-                Ok(Ok(status)) if status.success()
-            ) {
-                let _ = fs::remove_file(cache.join("installing"));
-            }
-        } else {
+        if pick(&names).is_none() {
             let tarball = alpine_tarball(&cache).await?;
             step = "Creando berth-engine…";
             progress(step);
@@ -503,6 +485,7 @@ async fn listen(mut pipe: NamedPipeServer, distro: String, mut stop: oneshot::Re
 pub struct Bridge {
     distro: Option<String>,
     external: bool,
+    context_checked: bool,
     wsl_ok: bool,
     daemon: Option<Child>,
     listener: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
@@ -513,11 +496,47 @@ impl Default for Bridge {
         Self {
             distro: None,
             external: false,
+            context_checked: false,
             wsl_ok: true,
             daemon: None,
             listener: None,
         }
     }
+}
+
+fn local_pipe(endpoint: &str) -> Option<String> {
+    let name = endpoint.strip_prefix("npipe:////./pipe/")?;
+    if name.is_empty() || name.contains(['/', '\\']) {
+        return None;
+    }
+    Some(format!(r"\\.\pipe\{name}"))
+}
+
+async fn check_context() -> io::Result<()> {
+    let cli = home()?.join("bin/docker.exe");
+    let name = checked(silent(&cli).args(["context", "show"])).await?;
+    let name = name.trim();
+    if name == "default" {
+        return Ok(());
+    }
+    let endpoint = checked(silent(&cli).args([
+        "context",
+        "inspect",
+        name,
+        "--format",
+        "{{.Endpoints.docker.Host}}",
+    ]))
+    .await?;
+    if let Some(path) = local_pipe(endpoint.trim())
+        && let Err(error) = ClientOptions::new().open(path)
+    {
+        // Busy or inaccessible pipes may still belong to a running engine.
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(error);
+        }
+        checked(silent(&cli).args(["context", "use", "default"])).await?;
+    }
+    Ok(())
 }
 
 fn pipe_exists() -> bool {
@@ -563,27 +582,22 @@ impl Bridge {
             return Ok(());
         }
         let names = distros(&output.stdout);
-        let mut probes = Vec::with_capacity(names.len());
-        for name in &names {
-            probes.push(matches!(
-                timeout(Duration::from_secs(10), shell(name, PROBE).status()).await,
-                Ok(Ok(status)) if status.success()
-            ));
-        }
-        if let Some(name) = pick(&names, &probes) {
-            if name.eq_ignore_ascii_case(ENGINE)
-                && probes
-                    .iter()
-                    .zip(&names)
-                    .any(|(&ok, n)| ok && n.eq_ignore_ascii_case(ENGINE))
-            {
-                clear_install_marker();
-            }
-            self.distro = Some(name);
+        if let Some(name) = pick(&names) {
+            self.distro = Some(name.to_owned());
             self.external = false;
-        } else {
-            self.distro = None;
+            return Ok(());
         }
+        for name in names {
+            if matches!(
+                timeout(Duration::from_secs(10), shell(&name, PROBE).status()).await,
+                Ok(Ok(status)) if status.success()
+            ) {
+                self.distro = Some(name);
+                self.external = false;
+                return Ok(());
+            }
+        }
+        self.distro = None;
         Ok(())
     }
 
@@ -660,6 +674,16 @@ impl Bridge {
                 self.external = false;
                 let (stop, rx) = oneshot::channel();
                 self.listener = Some((stop, tokio::spawn(listen(pipe, distro, rx))));
+                if !self.context_checked {
+                    self.context_checked = true;
+                    tokio::spawn(async {
+                        match timeout(Duration::from_secs(5), check_context()).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => eprintln!("Berth: docker context: {e}"),
+                            Err(_) => eprintln!("Berth: docker context agotó el tiempo de espera"),
+                        }
+                    });
+                }
             }
             Err(e) if matches!(e.raw_os_error(), Some(5 | 231)) => {
                 self.mark_external();
@@ -1017,15 +1041,22 @@ mod tests {
     }
 
     #[test]
-    fn pick_prefers_probe_hit_then_berth_engine() {
-        let names = vec!["Ubuntu".into(), ENGINE.into()];
+    fn pick_selects_engine_without_probes() {
+        let names = ["Ubuntu".into(), "BERTH-ENGINE".into(), "Debian".into()];
+        assert_eq!(pick(&names), Some(ENGINE));
+        assert_eq!(pick(&names[..1]), None);
+        assert_eq!(pick(&[]), None);
+    }
+
+    #[test]
+    fn context_only_checks_local_named_pipes() {
         assert_eq!(
-            pick(&names, &[true, false]),
-            Some("Ubuntu".into())
+            local_pipe("npipe:////./pipe/dockerDesktopLinuxEngine").as_deref(),
+            Some(r"\\.\pipe\dockerDesktopLinuxEngine")
         );
-        assert_eq!(pick(&names, &[false, true]), Some(ENGINE.into()));
-        assert_eq!(pick(&names, &[false, false]), Some(ENGINE.into()));
-        assert_eq!(pick(&["Debian".into()], &[false]), None);
+        assert_eq!(local_pipe("npipe:////server/pipe/docker_engine"), None);
+        assert_eq!(local_pipe("tcp://localhost:2375"), None);
+        assert_eq!(local_pipe("npipe:////./pipe/"), None);
     }
 
     #[test]

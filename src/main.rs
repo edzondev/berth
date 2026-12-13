@@ -9,13 +9,42 @@ use gpui_kit::{
     component::{Theme, ThemeMode},
     *,
 };
+use std::{fs, io::Write, panic};
+
+fn log_failure(message: impl std::fmt::Display) {
+    if let Ok(root) = bridge::home()
+        && fs::create_dir_all(&root).is_ok()
+        && let Ok(mut file) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("berth.log"))
+    {
+        let line = format!("{} {message}\n", chrono::Local::now().to_rfc3339());
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+fn install_panic_hook() {
+    let default = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        let message = info.payload_as_str().unwrap_or("panic sin mensaje");
+        if let Some(location) = info.location() {
+            log_failure(format_args!("panic: {message} ({location})"));
+        } else {
+            log_failure(format_args!("panic: {message}"));
+        }
+        default(info);
+    }));
+}
 
 fn main() {
+    install_panic_hook();
     let (send, commands) = async_channel::unbounded();
     let (events, receive) = async_channel::bounded(32);
     let worker = std::thread::spawn(move || match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime.block_on(docker::run(commands, events)),
-        Err(_) => {
+        Err(error) => {
+            log_failure(format_args!("Tokio: {error}"));
             let _ = events.try_send(docker::Event::ConnectionChanged(
                 Err("Tokio no disponible"),
                 None,
