@@ -227,6 +227,8 @@ pub struct State {
     pub sidebar_width: f32,
     pub refreshing: Option<Instant>,
     pub engine_busy: bool,
+    pub can_install: bool,
+    pub install_progress: Option<&'static str>,
     pub distro: Option<String>,
     pub connection: Result<&'static str, &'static str>,
     pub containers: Vec<Container>,
@@ -315,6 +317,8 @@ impl State {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             refreshing: None,
             engine_busy: false,
+            can_install: false,
+            install_progress: None,
             distro: None,
             commands,
             search,
@@ -332,6 +336,35 @@ impl State {
             query: String::new(),
             error: None,
         }
+    }
+
+    pub fn install_engine(&mut self, cx: &mut Context<Self>) {
+        if self.can_install
+            && !self.engine_busy
+            && self.commands.try_send(Command::InstallEngine).is_ok()
+        {
+            self.engine_busy = true;
+            self.error = None;
+            cx.notify();
+        }
+    }
+
+    pub fn open_folder(&mut self, cx: &mut Context<Self>) {
+        let task = cx.background_executor().spawn(async {
+            std::process::Command::new("explorer.exe")
+                .arg(crate::bridge::home()?)
+                .spawn()
+                .map(|_| ())
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.error = Some(format!("No se pudo abrir la carpeta de Berth · {error}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn set_engine_power(&mut self, start: bool, cx: &mut Context<Self>) {
@@ -635,14 +668,17 @@ impl State {
                 self.accept_logs(batch);
                 return !self.logs.paused;
             }
+            Event::InstallProgress(step) => self.install_progress = Some(step),
             Event::EngineFinished(error) => {
+                self.install_progress = None;
                 self.engine_busy = false;
                 self.error = error;
                 if self.view != View::Containers && self.connection.is_ok() {
                     self.refresh(cx);
                 }
             }
-            Event::ConnectionChanged(status, distro) => {
+            Event::ConnectionChanged(status, distro, can_install) => {
+                self.can_install = can_install;
                 self.distro = distro;
                 if self.connection.is_ok() && status.is_err() {
                     self.error = None;

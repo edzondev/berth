@@ -19,6 +19,7 @@ fn main() {
             let _ = events.try_send(docker::Event::ConnectionChanged(
                 Err("Tokio no disponible"),
                 None,
+                false,
             ));
         }
     });

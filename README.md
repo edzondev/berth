@@ -4,7 +4,9 @@ Cliente de escritorio nativo para gestionar contenedores Docker y seguir sus log
 
 ## Inicio rápido
 
-Necesitas [Rust estable](https://rustup.rs/) con Cargo y las herramientas de compilación de C++ para Windows (MSVC y Windows SDK). Para trabajar con contenedores, inicia Docker Desktop o un Docker Engine accesible desde Windows.
+Si ya tienes `berth.exe`, ábrelo en Windows 10 u 11 x64. Berth puede conectarse a Docker Desktop, a Docker Engine en WSL2 o instalar su propio motor.
+
+Para compilar desde el código fuente, instala [Rust estable](https://rustup.rs/) con Cargo y las herramientas de compilación de C++ para Windows (MSVC y Windows SDK).
 
 ```powershell
 git clone https://github.com/edzondev/berth.git
@@ -12,9 +14,44 @@ cd berth
 cargo run --locked
 ```
 
-Si Docker está apagado, Berth abre la ventana y vuelve a intentar la conexión cada tres segundos.
-
 Para generar el ejecutable optimizado, usa `cargo build --release --locked`. Lo encontrarás en `target/release/berth.exe`.
+
+### Instalar el motor de Berth
+
+1. Comprueba que [WSL2 esté habilitado](https://learn.microsoft.com/es-es/windows/wsl/install) con `wsl --status`. Necesitas conexión a internet para la instalación.
+2. Si Berth no encuentra un motor ni una distribución compatible, pulsa **Instalar motor Berth** en el panel izquierdo. Verás el progreso bajo el botón. Si falla un paso, corrige el problema indicado y vuelve a pulsarlo.
+3. Espera a que **WSL2 · berth-engine** aparezca en verde. Abre una **PowerShell nueva** para que reciba el PATH actualizado y prueba los comandos siguientes.
+
+```powershell
+docker ps
+docker compose version
+docker run --rm hello-world
+```
+
+Para iniciar un proyecto, ejecuta `docker compose up` en la carpeta que contiene su archivo `compose.yaml`. Los comandos usan el canal local `\\.\pipe\docker_engine` con el contexto predeterminado de Docker. Si apuntan a otro motor, revisa `docker context show`, `$env:DOCKER_CONTEXT` y `$env:DOCKER_HOST`.
+
+Berth importa Alpine en una distribución WSL2 llamada `berth-engine` e instala Docker, Compose y socat allí. El instalador verifica las descargas con SHA-256 y reutiliza los componentes instalados en cada reintento.
+
+| Ubicación | Contenido |
+| --- | --- |
+| `%LOCALAPPDATA%\Berth\wsl\berth-engine` | Disco de la distribución con las imágenes, los contenedores y los volúmenes. |
+| `%LOCALAPPDATA%\Berth\cache` | Descargas y estado de la instalación. |
+| `%LOCALAPPDATA%\Berth\bin` | Cliente `docker.exe`. Solo se añade al PATH del usuario. |
+| `%USERPROFILE%\.docker\cli-plugins\docker-compose.exe` | Plugin de Compose para Windows. Se conserva si ya existe. |
+
+Mantén Berth abierto mientras uses su motor. El selector superior permite encenderlo, apagarlo y **Abrir carpeta de Berth**. Al cerrar la aplicación se apagan el motor que inició Berth y su canal local. Cuando vuelvas a abrirla, pulsa **Encender motor** si aparece desconectado.
+
+### Desinstalación manual
+
+1. Guarda los datos que quieras conservar y cierra Berth. Comprueba con `wsl -l -v` que la distribución se llama exactamente `berth-engine`.
+2. **El siguiente comando elimina definitivamente esa distribución y todos sus contenedores, imágenes y volúmenes.** Ejecútalo solo si quieres borrar sus datos.
+
+   ```powershell
+   wsl --unregister berth-engine
+   ```
+
+3. En **Variables de entorno → Variables de usuario → Path**, quita únicamente la entrada de `%LOCALAPPDATA%\Berth\bin` si la añadió Berth.
+4. Elimina la carpeta `%LOCALAPPDATA%\Berth` y el ejecutable de Berth. Elimina `%USERPROFILE%\.docker\cli-plugins\docker-compose.exe` solo si lo instaló Berth y no lo necesitas para otros motores. Conserva el resto de `.docker`.
 
 ## Uso
 
@@ -59,6 +96,8 @@ El proyecto utiliza un único crate. La interfaz recibe eventos por canales así
 | Archivo | Responsabilidad |
 | --- | --- |
 | [main.rs](src/main.rs) | Arranque de GPUI, ventana, canales y runtime de Tokio. |
+| [bridge.rs](src/bridge.rs) | Instalación del motor, control de WSL2 y puente entre el canal de Windows y el socket de Docker. |
+| [build.rs](build.rs) | Integración del ícono de Windows desde `assets/berth.ico`. |
 | [docker.rs](src/docker.rs) | Conexión mediante Bollard, acciones, métricas, suscripciones y procesamiento de logs. |
 | [state.rs](src/state.rs) | Estado de la interfaz, selección, filtros y buffers acotados. |
 | [ui.rs](src/ui.rs) | Paneles, controles, atajos y lista virtualizada de logs. |
@@ -70,5 +109,7 @@ cargo fmt --check
 cargo check --locked
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
-cargo build --locked
+cargo build --release --locked
 ```
+
+La prueba de instalación está desactivada por defecto. En una máquina de pruebas con WSL2 y el canal de Docker libre, cierra Berth y ejecuta `cargo test --locked install_and_run_hello_world -- --ignored --nocapture`. La prueba instala la distribución y los clientes, modifica el PATH de usuario, ejecuta `hello-world` por el canal de Windows y apaga el motor. La instalación permanece en el equipo.

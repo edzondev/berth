@@ -50,6 +50,7 @@ impl GroupAction {
 }
 
 pub enum Command {
+    InstallEngine,
     StartEngine,
     StopEngine,
     Refresh,
@@ -75,7 +76,8 @@ pub enum Command {
 }
 
 pub enum Event {
-    ConnectionChanged(Result<&'static str, &'static str>, Option<String>),
+    ConnectionChanged(Result<&'static str, &'static str>, Option<String>, bool),
+    InstallProgress(&'static str),
     EngineFinished(Option<String>),
     DiskUpdated {
         images: Vec<ImageRow>,
@@ -509,9 +511,15 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
             connect(bridge).await
         };
         let status = match &connected {
-            Some((_, label, distro)) => Event::ConnectionChanged(Ok(label), distro.clone()),
-            None if powered_off => Event::ConnectionChanged(Err("Motor apagado"), bridge.distro()),
-            None => Event::ConnectionChanged(Err("Docker Engine no disponible"), bridge.distro()),
+            Some((_, label, distro)) => Event::ConnectionChanged(Ok(label), distro.clone(), false),
+            None if powered_off => {
+                Event::ConnectionChanged(Err("Motor apagado"), bridge.distro(), false)
+            }
+            None => Event::ConnectionChanged(
+                Err("Docker Engine no disponible"),
+                bridge.distro(),
+                bridge.can_install(),
+            ),
         };
         if events.send(status).await.is_err() {
             return;
@@ -527,6 +535,7 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
                     .send(Event::ConnectionChanged(
                         Err("Sin respuesta del motor"),
                         distro,
+                        false,
                     ))
                     .await;
             } else if distro.is_none() {
@@ -541,12 +550,21 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
             tokio::select! {
                 _ = time::sleep(RETRY), if !powered_off => continue,
                 result = commands.recv() => match result {
-                    Ok(command @ (Command::StartEngine | Command::StopEngine)) => command,
+                    Ok(command @ (Command::StartEngine | Command::StopEngine | Command::InstallEngine)) => command,
                     Ok(_) => continue,
                     Err(_) => return,
                 }
             }
         };
+        if matches!(command, Command::InstallEngine) {
+            let result = bridge
+                .install(|step| {
+                    let _ = events.try_send(Event::InstallProgress(step));
+                })
+                .await;
+            power_result = Some(Event::EngineFinished(result.err()));
+            continue;
+        }
         let start = matches!(command, Command::StartEngine);
         let result = bridge.power(start).await;
         powered_off = !start && result.is_ok();
@@ -556,6 +574,7 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
                 .send(Event::ConnectionChanged(
                     Err("Reconectando…"),
                     bridge.distro(),
+                    false,
                 ))
                 .await;
         }
@@ -798,6 +817,9 @@ async fn session(
             command = commands.recv() => match command {
                 Err(_) => return None,
                 Ok(command @ (Command::StartEngine | Command::StopEngine)) => return Some(command),
+                Ok(Command::InstallEngine) => {
+                    let _ = events.send(Event::EngineFinished(Some("El motor ya está conectado".into()))).await;
+                }
                 Ok(Command::Refresh) => manual_refresh = true,
                 Ok(Command::LoadDisk) => disk_requested = true,
                 Ok(cmd @ (Command::RemoveImage(_) | Command::RemoveVolume(_) | Command::PruneImages | Command::PruneVolumes | Command::Inspect(_))) => {

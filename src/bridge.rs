@@ -1,5 +1,6 @@
 use std::{
-    io,
+    fs, io,
+    path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
     task::{Context, Poll, ready},
@@ -9,14 +10,21 @@ use std::{
 use tokio::{
     io::{AsyncRead, ReadBuf, copy_bidirectional, join, split},
     net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
-    process::Command,
+    process::{Child, Command},
     sync::oneshot,
     task::{JoinHandle, JoinSet},
-    time::timeout,
+    time::{sleep, timeout},
 };
 
 const PIPE: &str = r"\\.\pipe\docker_engine";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const ENGINE: &str = "berth-engine";
+const ALPINE_PATH: &str =
+    "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin;";
+const ALPINE: &str = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64";
+const DOCKER: &str = "https://download.docker.com/win/static/stable/x86_64";
+const COMPOSE: &str =
+    "https://github.com/docker/compose/releases/latest/download/docker-compose-windows-x86_64.exe";
 const PROBE: &str = "grep -qi wsl2 /proc/sys/kernel/osrelease && command -v dockerd && (command -v socat || command -v python3)";
 const START: &str = "systemctl start docker 2>/dev/null || service docker start";
 const STOP: &str = "systemctl stop docker 2>/dev/null || service docker stop";
@@ -43,18 +51,45 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             dst.flush()
 '"#;
 
-fn wsl() -> Command {
-    let mut cmd = Command::new("wsl.exe");
+fn silent(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
     cmd.creation_flags(CREATE_NO_WINDOW)
         .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
+        .stdin(Stdio::null());
     cmd
 }
 
+fn docker_cli(root: &Path) -> Command {
+    let mut cmd = silent(root.join("bin/docker.exe"));
+    cmd.args(["--host", "npipe:////./pipe/docker_engine"]);
+    cmd
+}
+
+fn wsl() -> Command {
+    let mut cmd = silent("wsl.exe");
+    cmd.stderr(Stdio::null());
+    cmd
+}
+
+fn wsl_script(distro: &str, script: &str) -> String {
+    if distro.eq_ignore_ascii_case(ENGINE) {
+        format!("{ALPINE_PATH}{script}")
+    } else {
+        script.to_owned()
+    }
+}
+
 fn shell(distro: &str, script: &str) -> Command {
+    let script = wsl_script(distro, script);
     let mut cmd = wsl();
-    cmd.args(["-d", distro, "-u", "root", "--", "sh", "-c", script])
+    cmd.arg("-d")
+        .arg(distro)
+        .arg("-u")
+        .arg("root")
+        .arg("--exec")
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg(script)
         .stdout(Stdio::null());
     cmd
 }
@@ -76,11 +111,282 @@ fn distros(bytes: &[u8]) -> Vec<String> {
         .filter(|s| !s.is_empty() && !s.contains(char::REPLACEMENT_CHARACTER))
         .map(str::to_owned)
         .collect();
-    names.sort_by_key(|s| !s.eq_ignore_ascii_case("berth-engine"));
+    names.sort_by_key(|s| !s.eq_ignore_ascii_case(ENGINE));
     names
 }
 
+pub fn home() -> io::Result<PathBuf> {
+    Ok(folder("LOCALAPPDATA")?.join("Berth"))
+}
+
+fn folder(key: &str) -> io::Result<PathBuf> {
+    std::env::var_os(key)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| io::Error::other(format!("{key} no disponible")))
+}
+
+fn version(text: &str) -> Option<[u32; 3]> {
+    let mut parts = text.split('.');
+    let mut numbers = [0; 3];
+    for n in &mut numbers {
+        *n = parts.next()?.parse().ok()?;
+    }
+    parts.next().is_none().then_some(numbers)
+}
+
+fn minirootfs(yaml: &str) -> Option<&str> {
+    yaml.lines()
+        .filter_map(|line| {
+            let name = line
+                .trim_start_matches([' ', '-'])
+                .strip_prefix("file:")?
+                .trim()
+                .trim_matches(['\'', '"']);
+            let v = name
+                .strip_prefix("alpine-minirootfs-")?
+                .strip_suffix("-x86_64.tar.gz")?;
+            Some((version(v)?, name))
+        })
+        .max()
+        .map(|(_, name)| name)
+}
+
+fn cli_zip(index: &str) -> Option<&str> {
+    index
+        .split('"')
+        .filter_map(|name| {
+            let stem = name.strip_suffix(".zip")?;
+            let v = stem
+                .strip_prefix("docker-cli_")
+                .or_else(|| stem.strip_prefix("docker-"))?;
+            Some((version(v)?, stem.starts_with("docker-cli_"), name))
+        })
+        .max()
+        .map(|(_, _, name)| name)
+}
+
+async fn checked(cmd: &mut Command) -> io::Result<String> {
+    let program = cmd.as_std().get_program().to_string_lossy().into_owned();
+    let out = timeout(Duration::from_secs(600), cmd.output())
+        .await
+        .map_err(|_| io::Error::other(format!("{program} agotó el tiempo de espera")))?
+        .map_err(|e| io::Error::other(format!("{program} · {e}")))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr
+            .lines()
+            .chain(stdout.lines())
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("falló el comando");
+        return Err(io::Error::other(detail.replace('\0', "")));
+    }
+    Ok(stdout.into_owned())
+}
+
+fn install_error(step: &str, err: impl std::fmt::Display) -> String {
+    let message = err.to_string();
+    let first = message
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or("Error desconocido");
+    format!("{}: {first}", step.trim_end_matches('…'))
+        .chars()
+        .take(160)
+        .collect()
+}
+
+fn curl() -> Command {
+    let mut cmd = silent("curl.exe");
+    cmd.arg("-fsSL")
+        .arg("--retry")
+        .arg("3")
+        .arg("--proto")
+        .arg("=https")
+        .arg("--connect-timeout")
+        .arg("20");
+    cmd
+}
+
+fn certutil_hash(stdout: &str) -> io::Result<String> {
+    let hash = stdout
+        .lines()
+        .nth(1)
+        .unwrap_or_default()
+        .replace(' ', "")
+        .trim()
+        .to_ascii_lowercase();
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::other(
+            "SHA-256 no válido en la salida de certutil",
+        ));
+    }
+    Ok(hash)
+}
+
+async fn file_hash(path: &Path) -> io::Result<String> {
+    let output = checked(
+        silent("certutil.exe")
+            .arg("-hashfile")
+            .arg(path)
+            .arg("SHA256"),
+    )
+    .await?;
+    certutil_hash(&output)
+}
+
+async fn download(url: &str, dest: &Path) -> io::Result<()> {
+    let sum = checked(curl().arg(format!("{url}.sha256"))).await?;
+    let sha = sum
+        .split_whitespace()
+        .next()
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| io::Error::other("SHA-256 publicado no válido"))?
+        .to_ascii_lowercase();
+    if dest.is_file() && file_hash(dest).await? == sha {
+        return Ok(());
+    }
+    let temp = dest.with_added_extension("part");
+    if !temp.is_file() || file_hash(&temp).await? != sha {
+        checked(curl().arg("-o").arg(&temp).arg(url)).await?;
+        if file_hash(&temp).await? != sha {
+            return Err(io::Error::other(format!("SHA-256 incorrecto · {url}")));
+        }
+    }
+    fs::rename(temp, dest)
+}
+
+const SCRIPT: &str = r"
+$ErrorActionPreference = 'Stop'
+$bin = $env:BERTH_BIN.TrimEnd('\')
+$path = [string][Environment]::GetEnvironmentVariable('Path','User')
+foreach ($entry in $path.Split(';')) {
+    if ($entry.Trim().Trim([char]34).TrimEnd('\') -ieq $bin) { exit 0 }
+}
+if ($path.Length -and !$path.EndsWith(';')) { $path += ';' }
+[Environment]::SetEnvironmentVariable('Path', $path + $bin, 'User')
+";
+
+async fn add_to_path(bin: &Path) -> io::Result<()> {
+    checked(
+        silent("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                SCRIPT,
+            ])
+            .env("BERTH_BIN", bin),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn install_cli(root: &Path) -> io::Result<()> {
+    let bin = root.join("bin");
+    let cache = root.join("cache");
+    let plugins = folder("USERPROFILE")?.join(r".docker\cli-plugins");
+    fs::create_dir_all(&bin)?;
+    fs::create_dir_all(&plugins)?;
+    if !bin.join("docker.exe").is_file() {
+        let index = checked(curl().arg(format!("{DOCKER}/"))).await?;
+        let name =
+            cli_zip(&index).ok_or_else(|| io::Error::other("ZIP de Docker no encontrado"))?;
+        let zip = cache.join(name);
+        download(&format!("{DOCKER}/{name}"), &zip).await?;
+        let member = if name.starts_with("docker-cli_") {
+            "bin/docker.exe"
+        } else {
+            "docker/docker.exe"
+        };
+        checked(
+            silent("tar.exe")
+                .arg("-xf")
+                .arg(zip)
+                .arg("-C")
+                .arg(&cache)
+                .args(["--strip-components", "1", member]),
+        )
+        .await?;
+        fs::rename(cache.join("docker.exe"), bin.join("docker.exe"))?;
+    }
+    let compose = plugins.join("docker-compose.exe");
+    if !compose.is_file() {
+        download(COMPOSE, &compose).await?;
+    }
+    add_to_path(&bin).await
+}
+
+async fn install_packages() -> io::Result<()> {
+    const PACKAGES: &str = "docker docker-cli-compose socat";
+    let probe = format!("apk info -e {PACKAGES}");
+    if checked(&mut shell(ENGINE, &probe)).await.is_ok() {
+        return Ok(());
+    }
+    let install = format!("apk update && apk add --no-cache {PACKAGES}");
+    checked(&mut shell(ENGINE, &install)).await?;
+    Ok(())
+}
+
+async fn alpine_tarball(cache: &Path) -> io::Result<PathBuf> {
+    let yaml = checked(curl().arg(format!("{ALPINE}/latest-releases.yaml"))).await?;
+    let name =
+        minirootfs(&yaml).ok_or_else(|| io::Error::other("No se encontró minirootfs x86_64"))?;
+    let tarball = cache.join(name);
+    download(&format!("{ALPINE}/{name}"), &tarball).await?;
+    Ok(tarball)
+}
+
+async fn install_engine(progress: impl Fn(&'static str)) -> Result<(), String> {
+    let mut step = "Descargando Alpine…";
+    progress(step);
+    let result: io::Result<()> = async {
+        let root = home()?;
+        let cache = root.join("cache");
+        fs::create_dir_all(&cache)?;
+        // A registered but half-installed distro must offer Retry even after a restart.
+        fs::write(cache.join("installing"), [])?;
+        let list = timeout(Duration::from_secs(15), wsl().args(["-l", "-q"]).output())
+            .await
+            .map_err(|_| io::Error::other("WSL no responde"))??;
+        if !distros(&list.stdout)
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(ENGINE))
+        {
+            let tarball = alpine_tarball(&cache).await?;
+            step = "Creando berth-engine…";
+            progress(step);
+            let dest = root.join("wsl").join(ENGINE);
+            fs::create_dir_all(&dest)?;
+            checked(
+                silent("wsl.exe")
+                    .args(["--import", ENGINE])
+                    .arg(dest)
+                    .arg(tarball)
+                    .args(["--version", "2"]),
+            )
+            .await?;
+        }
+        step = "Instalando Docker…";
+        progress(step);
+        install_packages().await?;
+        step = "Instalando docker.exe…";
+        progress(step);
+        install_cli(&root).await
+    }
+    .await;
+    result.map_err(|err| install_error(step, err))
+}
+
 async fn discover() -> Option<String> {
+    if home().is_ok_and(|root| root.join("cache/installing").exists()) {
+        return None;
+    }
     let output = timeout(Duration::from_secs(10), wsl().args(["-l", "-q"]).output())
         .await
         .ok()?
@@ -92,6 +398,9 @@ async fn discover() -> Option<String> {
         if matches!(timeout(Duration::from_secs(10), shell(&name, PROBE).status()).await, Ok(Ok(status)) if status.success())
         {
             return Some(name);
+        }
+        if name.eq_ignore_ascii_case(ENGINE) {
+            return None;
         }
     }
     None
@@ -166,10 +475,59 @@ async fn listen(mut pipe: NamedPipeServer, distro: String, mut stop: oneshot::Re
 pub struct Bridge {
     distro: Option<String>,
     external: bool,
+    daemon: Option<Child>,
     listener: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
 }
 
+fn pipe_exists() -> bool {
+    match ClientOptions::new().open(PIPE) {
+        Ok(_) => true,
+        Err(e) => matches!(e.raw_os_error(), Some(5 | 231)),
+    }
+}
+
+async fn socket_ready() -> bool {
+    let probe = shell(
+        ENGINE,
+        "docker -H unix:///var/run/docker.sock version --format '{{.Server.Version}}'",
+    )
+    .status();
+    matches!(timeout(Duration::from_secs(3), probe).await, Ok(Ok(status)) if status.success())
+}
+
 impl Bridge {
+    pub fn can_install(&self) -> bool {
+        !self.external && self.distro.is_none()
+    }
+
+    pub async fn install(&mut self, progress: impl Fn(&'static str)) -> Result<(), String> {
+        if !self.can_install() || pipe_exists() {
+            return Err("Ya hay un motor Docker disponible".into());
+        }
+        install_engine(&progress).await?;
+        progress("Encendiendo motor…");
+        self.distro = Some(ENGINE.to_owned());
+        let result = async {
+            self.power(true).await?;
+            let root = home().map_err(|e| e.to_string())?;
+            timeout(
+                Duration::from_secs(15),
+                checked(docker_cli(&root).args(["version", "--format", "{{.Server.Version}}"])),
+            )
+            .await
+            .map_err(|_| "El canal de Docker no responde")?
+            .map_err(|e| e.to_string())?;
+            fs::remove_file(root.join("cache/installing")).map_err(|e| e.to_string())
+        }
+        .await;
+        if let Err(error) = result {
+            self.close().await;
+            self.distro = None;
+            return Err(install_error("Encendiendo motor…", error));
+        }
+        Ok(())
+    }
+
     fn mark_external(&mut self) {
         if !self.external {
             eprintln!("Berth: {PIPE} externo");
@@ -195,10 +553,11 @@ impl Bridge {
         }
         if self.distro.is_none() {
             // Don't boot WSL distributions when Desktop already provides the pipe.
-            if ClientOptions::new().open(PIPE).is_ok() {
+            if pipe_exists() {
                 self.mark_external();
                 return Ok(());
             }
+            self.external = false;
             self.distro = discover().await;
         }
         let Some(distro) = self.distro.clone() else {
@@ -219,17 +578,85 @@ impl Bridge {
         Ok(())
     }
 
-    pub async fn close(&mut self) {
+    async fn stop_listener(&mut self) {
         if let Some((stop, task)) = self.listener.take() {
             let _ = stop.send(());
             let _ = task.await;
         }
     }
 
+    async fn start_daemon(&mut self) -> Result<(), String> {
+        self.ensure().await.map_err(|e| e.to_string())?;
+        if self.external {
+            return Err("El canal de Docker está ocupado".into());
+        }
+        if socket_ready().await {
+            return Ok(());
+        }
+        let child = shell(ENGINE, "/usr/bin/dockerd")
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        self.daemon = Some(child);
+        let result = timeout(Duration::from_secs(60), async {
+            loop {
+                if let Some(child) = &mut self.daemon
+                    && let Some(status) = child.try_wait().map_err(|e| e.to_string())?
+                {
+                    return Err(format!("dockerd terminó antes de iniciar ({status})"));
+                }
+                if socket_ready().await {
+                    return Ok(());
+                }
+                sleep(Duration::from_millis(300)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Err("dockerd no respondió en 60 s".into()));
+        if result.is_err() {
+            self.close().await;
+        }
+        result
+    }
+
+    async fn stop_daemon(&mut self) -> Result<(), String> {
+        // Killing wsl.exe alone can leave the Linux process running. Ask dockerd
+        // to terminate first, then reap the Windows child even on timeout.
+        let stopped = timeout(Duration::from_secs(15), async {
+            let _ = shell(ENGINE, r#"pid=$(cat /var/run/docker.pid) && [ "$(cat /proc/$pid/comm)" = dockerd ] && kill -TERM "$pid""#)
+                .status().await;
+            if let Some(child) = &mut self.daemon {
+                let _ = child.wait().await;
+            }
+            while socket_ready().await {
+                sleep(Duration::from_millis(250)).await;
+            }
+        }).await;
+        if let Some(mut child) = self.daemon.take() {
+            let _ = child.kill().await;
+        }
+        stopped.map_err(|_| "dockerd no se detuvo en 15 s".into())
+    }
+
+    pub async fn close(&mut self) {
+        self.stop_listener().await;
+        if self.daemon.is_some()
+            && let Err(error) = self.stop_daemon().await
+        {
+            eprintln!("Berth: {error}");
+        }
+    }
+
     pub async fn power(&mut self, start: bool) -> Result<(), String> {
         let name = self.distro().ok_or("Motor WSL2 no disponible")?;
         if !start {
-            self.close().await;
+            self.stop_listener().await;
+        }
+        if name.eq_ignore_ascii_case(ENGINE) {
+            return if start {
+                self.start_daemon().await
+            } else {
+                self.stop_daemon().await
+            };
         }
         let script = if start { START } else { STOP };
         let result = timeout(Duration::from_secs(60), shell(&name, script).status()).await;
@@ -247,6 +674,210 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alpine_index_selects_stable_x86_64_minirootfs() {
+        let yaml = r#"
+- arch: x86_64
+  file: alpine-standard-3.30.0-x86_64.iso
+- file: alpine-minirootfs-3.29.0-aarch64.tar.gz
+- file: alpine-minirootfs-3.19.1-x86_64.tar.gz
+- file: 'alpine-minirootfs-3.20.0-x86_64.tar.gz'
+- file: alpine-minirootfs-3.21.0_rc1-x86_64.tar.gz
+"#;
+        assert_eq!(
+            minirootfs(yaml),
+            Some("alpine-minirootfs-3.20.0-x86_64.tar.gz")
+        );
+        assert_eq!(
+            minirootfs("file: alpine-minirootfs-3.21.0-x86.tar.gz"),
+            None
+        );
+    }
+
+    #[test]
+    fn docker_index_compares_numeric_versions_and_prefers_cli() {
+        let index = r#"<a href="docker-29.9.2.zip"><a href="docker-cli_29.10.0.zip">
+          <a href="docker-29.10.0.zip"><a href="docker-30.0.0.zip.sha256">"#;
+        assert_eq!(cli_zip(index), Some("docker-cli_29.10.0.zip"));
+        assert_eq!(
+            cli_zip(r#"href="docker-28.0.1.zip""#),
+            Some("docker-28.0.1.zip")
+        );
+    }
+
+    #[test]
+    fn certutil_parses_localized_output() {
+        let hash = "81cff13ba0fd72496e347400d2757b659014fdcc9e9efefaaef54549915968db";
+        let output = format!(
+            "SHA256 hash de assets/berth.ico:\r\n{hash}\r\nCertUtil: -hashfile comando completado correctamente.\r\n"
+        );
+        assert_eq!(certutil_hash(&output).expect("SHA256"), hash);
+        assert_eq!(
+            certutil_hash(&output.to_uppercase().replace("81CF", "81 CF ")).expect("spaces"),
+            hash
+        );
+        assert!(certutil_hash("SHA256\n123").is_err());
+    }
+
+    #[test]
+    fn short_install_errors() {
+        assert_eq!(
+            install_error(
+                "Descargando Alpine…",
+                "\r\n  Falló la descarga\n + FullyQualifiedErrorId"
+            ),
+            "Descargando Alpine: Falló la descarga"
+        );
+        assert_eq!(install_error("Paso", "é".repeat(200)).chars().count(), 160);
+    }
+
+    #[tokio::test]
+    async fn user_path_adds_once_and_preserves_other_entries() {
+        // Exercise the same comparison without accessing the user's registry.
+        let script = SCRIPT
+            .split_once("[Environment]::SetEnvironmentVariable")
+            .expect("setter")
+            .0
+            .replace(
+                "[Environment]::GetEnvironmentVariable('Path','User')",
+                "$env:TEST_PATH",
+            )
+            + "[Console]::Write($path + $bin)";
+        let bin = r"C:\Users\Ana Pérez\Berth\bin";
+        let run = |path: &str| {
+            let mut cmd = silent("powershell.exe");
+            cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &script,
+            ])
+            .env("TEST_PATH", path)
+            .env("BERTH_BIN", bin);
+            cmd
+        };
+        let duplicate = r"D:\Tools;C:\USERS\ANA PÉREZ\berth\BIN\;C:\Program Files";
+        assert!(
+            checked(&mut run(duplicate))
+                .await
+                .expect("duplicate")
+                .is_empty()
+        );
+        let long = r"C:\Program Files\Tools;".repeat(80);
+        let output = checked(&mut run(&long)).await.expect("append");
+        assert!(output.starts_with(&long) && output.ends_with(r"\Berth\bin"));
+    }
+
+    #[tokio::test]
+    #[ignore = "Descarga y verifica Alpine sin importar una distro"]
+    async fn verify_alpine_download() -> io::Result<()> {
+        let dir = PathBuf::from("target").join(format!("Alpine test {}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let tarball = alpine_tarball(&dir).await?;
+        eprintln!(
+            "Creando berth-engine… verificado hasta el paso previo a importar {}",
+            tarball.display()
+        );
+        fs::rename(&tarball, tarball.with_added_extension("part"))?;
+        assert_eq!(alpine_tarball(&dir).await?, tarball);
+        fs::remove_file(tarball)?;
+        fs::remove_dir(dir)
+    }
+
+    #[test]
+    fn windows_icon_directory_has_required_sizes_and_valid_offsets() {
+        let ico = include_bytes!("../assets/berth.ico");
+        assert_eq!(&ico[..4], &[0, 0, 1, 0]);
+        let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+        let end = 6 + 16 * count;
+        let mut sizes = Vec::new();
+        for entry in ico[6..end].as_chunks::<16>().0 {
+            assert_eq!(entry[0], entry[1]);
+            let len = u32::from_le_bytes(entry[8..12].try_into().expect("length")) as usize;
+            let offset = u32::from_le_bytes(entry[12..16].try_into().expect("offset")) as usize;
+            assert!(len > 0 && offset >= end && offset + len <= ico.len());
+            sizes.push(if entry[0] == 0 {
+                256
+            } else {
+                u16::from(entry[0])
+            });
+        }
+        assert!([16, 24, 32, 48, 64, 256].iter().all(|n| sizes.contains(n)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "Instala berth-engine y las CLI, modifica el PATH de usuario y descarga hello-world"]
+    async fn install_and_run_hello_world() -> Result<(), String> {
+        let mut bridge = Bridge::default();
+        bridge.install(|step| eprintln!("{step}")).await?;
+        let result = async {
+            let root = home()?;
+            checked(docker_cli(&root).args(["run", "--rm", "hello-world"])).await?;
+            checked(docker_cli(&root).args(["compose", "version"])).await
+        }
+        .await;
+        bridge.power(false).await?;
+        assert!(!socket_ready().await);
+        result.map(|_| ()).map_err(|err| err.to_string())
+    }
+
+    #[test]
+    fn alpine_path_replaces_path_without_inheriting() {
+        assert!(!ALPINE_PATH.contains("$PATH"));
+        assert!(ALPINE_PATH.starts_with("export PATH="));
+    }
+
+    #[test]
+    fn engine_scripts_prefix_alpine_path() {
+        for script in [
+            "apk info -e docker",
+            "/usr/bin/dockerd",
+            PROBE,
+            RELAY,
+            "docker -H unix:///var/run/docker.sock version",
+        ] {
+            let wrapped = wsl_script(ENGINE, script);
+            assert!(
+                wrapped.starts_with(ALPINE_PATH),
+                "script should start with ALPINE_PATH: {script}"
+            );
+        }
+        assert_eq!(wsl_script("Ubuntu", START), START);
+    }
+
+    #[test]
+    fn shell_uses_wsl_exec_bin_sh() {
+        let cmd = shell("Ubuntu", "true");
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "-d",
+                "Ubuntu",
+                "-u",
+                "root",
+                "--exec",
+                "/bin/sh",
+                "-c",
+                "true"
+            ]
+        );
+        let engine = shell(ENGINE, "apk info");
+        let engine_args: Vec<String> = engine
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(engine_args[..7], ["-d", ENGINE, "-u", "root", "--exec", "/bin/sh", "-c"]);
+        assert_eq!(engine_args[7], format!("{ALPINE_PATH}apk info"));
+    }
 
     #[test]
     fn wsl_utf16le_keeps_unicode_and_prioritizes_berth() {

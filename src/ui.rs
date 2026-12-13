@@ -109,6 +109,7 @@ impl State {
                 .into_any_element();
         };
         let label = format!("WSL2 · {distro}");
+        let own_engine = distro.eq_ignore_ascii_case(crate::bridge::ENGINE);
         let online = self.connection.is_ok();
         let action = if online {
             "Apagar motor"
@@ -129,7 +130,18 @@ impl State {
             .dropdown_caret(true)
             .dropdown_menu(move |menu, _, _| {
                 let state = state.clone();
-                menu.min_w(px(195.)).label(label.clone()).separator().item(
+                let menu = menu.min_w(px(195.)).label(label.clone()).separator();
+                let menu = if own_engine {
+                    let state = state.clone();
+                    menu.item(PopupMenuItem::new("Abrir carpeta de Berth").on_click(
+                        move |_, _, cx| {
+                            let _ = state.update(cx, |this, cx| this.open_folder(cx));
+                        },
+                    ))
+                } else {
+                    menu
+                };
+                menu.item(
                     PopupMenuItem::element(move |_, _| {
                         div()
                             .text_color(rgb(if online { AMBER } else { GREEN }))
@@ -882,7 +894,9 @@ impl State {
         }
         if empty {
             let can_start = self.connection.is_err() && self.distro.is_some();
-            let message = if can_start {
+            let message = if self.can_install {
+                "Sin motor Docker"
+            } else if can_start {
                 "Motor desconectado"
             } else if self.connection.is_err() {
                 "Esperando a Docker Engine…"
@@ -899,6 +913,22 @@ impl State {
                     .text_center()
                     .text_color(rgb(MUTED))
                     .child(message)
+                    .when(self.can_install, |d| {
+                        d.child(
+                            Button::new("install-engine")
+                                .primary()
+                                .label("Instalar motor Berth")
+                                .loading(self.engine_busy)
+                                .disabled(self.engine_busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.install_engine(cx))),
+                        )
+                        .child(
+                            div().text_size(px(12.)).px_2().child(
+                                self.install_progress
+                                    .unwrap_or("~60 MB · no toca tus otras distros WSL"),
+                            ),
+                        )
+                    })
                     .when(can_start, |d| {
                         d.child(
                             Button::new("start-engine")
