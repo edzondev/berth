@@ -69,7 +69,7 @@ fn docker_cli(root: &Path) -> Command {
 
 fn wsl() -> Command {
     let mut cmd = silent("wsl.exe");
-    cmd.stderr(Stdio::null());
+    cmd.env_remove("WSL_UTF8").stderr(Stdio::null());
     cmd
 }
 
@@ -96,6 +96,7 @@ fn shell(distro: &str, script: &str) -> Command {
     cmd
 }
 
+// wsl.exe -l -q writes UTF-16LE unless WSL_UTF8=1 (cleared in wsl()).
 fn distros(bytes: &[u8]) -> Vec<String> {
     let units = bytes
         .as_chunks::<2>()
@@ -122,6 +123,24 @@ fn distros(bytes: &[u8]) -> Vec<String> {
         .collect();
     names.sort_by_key(|s| !s.eq_ignore_ascii_case(ENGINE));
     names
+}
+
+fn pick(names: &[String], probes: &[bool]) -> Option<String> {
+    for (name, &ok) in names.iter().zip(probes) {
+        if ok {
+            return Some(name.clone());
+        }
+        if name.eq_ignore_ascii_case(ENGINE) {
+            return Some(ENGINE.to_owned());
+        }
+    }
+    None
+}
+
+fn clear_install_marker() {
+    if let Ok(root) = home() {
+        let _ = fs::remove_file(root.join("cache/installing"));
+    }
 }
 
 pub fn home() -> io::Result<PathBuf> {
@@ -381,10 +400,15 @@ async fn install_engine(progress: impl Fn(&'static str)) -> Result<(), String> {
         if !list.status.success() {
             return Err(io::Error::other(WSL_REQUIRED));
         }
-        if !distros(&list.stdout)
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case(ENGINE))
-        {
+        let names = distros(&list.stdout);
+        if names.iter().any(|s| s.eq_ignore_ascii_case(ENGINE)) {
+            if matches!(
+                timeout(Duration::from_secs(10), shell(ENGINE, PROBE).status()).await,
+                Ok(Ok(status)) if status.success()
+            ) {
+                let _ = fs::remove_file(cache.join("installing"));
+            }
+        } else {
             let tarball = alpine_tarball(&cache).await?;
             step = "Creando berth-engine…";
             progress(step);
@@ -525,9 +549,6 @@ impl Bridge {
 
     pub async fn discover(&mut self) -> io::Result<()> {
         self.wsl_ok = true;
-        if home().is_ok_and(|root| root.join("cache/installing").exists()) {
-            return Ok(());
-        }
         let output = match timeout(Duration::from_secs(10), wsl().args(["-l", "-q"]).output()).await
         {
             Ok(Ok(out)) => out,
@@ -541,22 +562,28 @@ impl Bridge {
         if !output.status.success() {
             return Ok(());
         }
-        for name in distros(&output.stdout) {
-            if matches!(
-                timeout(Duration::from_secs(10), shell(&name, PROBE).status()).await,
+        let names = distros(&output.stdout);
+        let mut probes = Vec::with_capacity(names.len());
+        for name in &names {
+            probes.push(matches!(
+                timeout(Duration::from_secs(10), shell(name, PROBE).status()).await,
                 Ok(Ok(status)) if status.success()
-            ) {
-                self.distro = Some(name);
-                self.external = false;
-                return Ok(());
-            }
-            if name.eq_ignore_ascii_case(ENGINE) {
-                self.distro = Some(ENGINE.to_owned());
-                self.external = false;
-                return Ok(());
-            }
+            ));
         }
-        self.distro = None;
+        if let Some(name) = pick(&names, &probes) {
+            if name.eq_ignore_ascii_case(ENGINE)
+                && probes
+                    .iter()
+                    .zip(&names)
+                    .any(|(&ok, n)| ok && n.eq_ignore_ascii_case(ENGINE))
+            {
+                clear_install_marker();
+            }
+            self.distro = Some(name);
+            self.external = false;
+        } else {
+            self.distro = None;
+        }
         Ok(())
     }
 
@@ -969,6 +996,50 @@ mod tests {
                 .flat_map(u16::to_le_bytes)
                 .collect();
         assert_eq!(distros(&bytes), ["berth-engine", "Ubuntu"]);
+    }
+
+    #[test]
+    fn distros_utf8_is_not_utf16le() {
+        // distros() only understands UTF-16LE from wsl.exe; wsl() clears WSL_UTF8.
+        // UTF-8 bytes mis-decoded here must not yield real distro names.
+        let names = distros(b"Ubuntu\nberth-engine\n");
+        assert!(
+            !names.iter().any(|n| n == "Ubuntu" || n.eq_ignore_ascii_case(ENGINE)),
+            "utf-8 mistaken for utf-16le: {names:?}"
+        );
+    }
+
+    #[test]
+    fn wsl_clears_wsl_utf8_env() {
+        let body = include_str!("bridge.rs");
+        let wsl = body.split("fn wsl()").nth(1).expect("wsl").split("\nfn ").next().expect("wsl body");
+        assert!(wsl.contains(r#"env_remove("WSL_UTF8")"#));
+    }
+
+    #[test]
+    fn pick_prefers_probe_hit_then_berth_engine() {
+        let names = vec!["Ubuntu".into(), ENGINE.into()];
+        assert_eq!(
+            pick(&names, &[true, false]),
+            Some("Ubuntu".into())
+        );
+        assert_eq!(pick(&names, &[false, true]), Some(ENGINE.into()));
+        assert_eq!(pick(&names, &[false, false]), Some(ENGINE.into()));
+        assert_eq!(pick(&["Debian".into()], &[false]), None);
+    }
+
+    #[test]
+    fn discover_does_not_skip_on_install_marker() {
+        let body = include_str!("bridge.rs");
+        let discover = body
+            .split("pub async fn discover")
+            .nth(1)
+            .expect("discover");
+        let discover = discover
+            .split("\n    pub async fn")
+            .next()
+            .expect("discover body");
+        assert!(!discover.contains("installing"));
     }
 
     #[test]
