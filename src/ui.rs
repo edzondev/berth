@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    docker::{Command, Container, Level},
+    docker::{Container, GroupAction, Level},
     state::{self, PendingAction, State},
 };
 
@@ -24,10 +24,13 @@ const MUTED: u32 = 0x949eaf;
 const GREEN: u32 = 0x49dbaa;
 const AMBER: u32 = 0xf5b84b;
 const RED: u32 = 0xfb7883;
-const ACTIONS: f32 = 65.;
+const ACTIONS: f32 = 96.;
 const SPLITTER: f32 = 6.;
 const LIGHT_GRAY: u32 = 0xc8d0de;
 struct SidebarDrag;
+
+// The default GPUI Kit bundle omits Trash. Embed just this additional icon.
+gpui_kit::assets::icon_assets!(ExtraIcons, [Trash]);
 
 fn row() -> Div {
     div().flex().items_center()
@@ -35,6 +38,23 @@ fn row() -> Div {
 
 fn column() -> Div {
     div().flex().flex_col()
+}
+
+fn ghost(label: &'static str, icon: IconName, color: u32) -> Button {
+    let mut glyph = Icon::new(icon);
+    if matches!(icon, IconName::Trash)
+        && let Ok(Some(svg)) = ExtraIcons.load("icons/trash.svg")
+    {
+        glyph = glyph.data(&svg);
+    }
+    Button::new(label)
+        .ghost()
+        .small()
+        .w(px(30.))
+        .px_0()
+        .icon(glyph.text_color(rgb(color)))
+        .accessibility_label(label)
+        .tooltip(label)
 }
 
 fn dot(color: u32, solid: bool) -> Div {
@@ -181,49 +201,176 @@ impl State {
             )
     }
 
-    fn action(&self, item: &Container, command: Command, cx: &Context<Self>) -> Button {
-        let (label, icon, color, pending) = match command {
-            Command::Start(_) => ("Iniciar", IconName::Play, GREEN, PendingAction::Starting),
-            Command::Restart(_) => (
-                "Reiniciar",
-                IconName::RotateCw,
-                0xabbad0,
-                PendingAction::Restarting,
-            ),
-            Command::Stop(_) => (
-                "Detener",
-                IconName::Square,
-                LIGHT_GRAY,
-                PendingAction::Stopping,
-            ),
-            _ => unreachable!(),
+    fn action_button(&self, item: &Container, action: GroupAction, cx: &Context<Self>) -> Button {
+        let (label, icon, color) = match action {
+            GroupAction::Start => ("Iniciar", IconName::Play, GREEN),
+            GroupAction::Restart => ("Reiniciar", IconName::RotateCw, 0xabbad0),
+            GroupAction::Stop => ("Detener", IconName::Square, LIGHT_GRAY),
         };
         let id = item.id.clone();
-        Button::new(SharedString::from(format!("{label}-{id}")))
-            .ghost()
-            .small()
-            .icon(Icon::new(icon).text_color(rgb(color)))
-            .tooltip(label)
-            .disabled(self.engine_busy || self.pending_actions.contains_key(&id))
+        ghost(label, icon, color)
+            .disabled(self.engine_busy)
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                if !this.engine_busy
-                    && !this.pending_actions.contains_key(&id)
-                    && this.commands.try_send(command.clone()).is_ok()
-                {
-                    this.pending_actions.insert(id.clone(), pending);
-                    this.error = None;
-                    cx.notify();
-                }
+                this.run_one(&id, action.into(), cx);
             }))
+    }
+
+    fn group_actions(&self, group: &[Container], cx: &Context<Self>) -> impl IntoElement + use<> {
+        let mut buttons = row()
+            .id("stack-actions")
+            .flex_none()
+            .ml_auto()
+            .on_click(|_, _, cx| cx.stop_propagation());
+        for (action, label, icon, color) in [
+            (GroupAction::Start, "Iniciar stack", IconName::Play, GREEN),
+            (
+                GroupAction::Restart,
+                "Reiniciar stack",
+                IconName::RotateCw,
+                LIGHT_GRAY,
+            ),
+            (
+                GroupAction::Stop,
+                "Detener stack",
+                IconName::Square,
+                LIGHT_GRAY,
+            ),
+        ] {
+            let mut targets = group.iter().filter(|c| action.targets(c)).peekable();
+            if targets.peek().is_none() {
+                continue;
+            }
+            let disabled =
+                self.engine_busy || targets.all(|c| self.pending_actions.contains_key(&c.id));
+            let project = group[0].project.clone();
+            buttons = buttons.child(
+                ghost(label, icon, color)
+                    .disabled(disabled)
+                    .when(disabled, |b| b.opacity(0.4))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.run_group(&project, action, cx);
+                    })),
+            );
+        }
+        buttons
+    }
+
+    fn item_actions(&self, item: &Container, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let id = item.id.clone();
+        let actions = row()
+            .id("actions")
+            .flex_none()
+            .w(px(ACTIONS))
+            .h_full()
+            .cursor_default()
+            .on_click(|_, _, cx| cx.stop_propagation());
+        if let Some(action) = self.pending_actions.get(&id) {
+            let (label, color) = match action {
+                PendingAction::Starting => ("Iniciando…", GREEN),
+                PendingAction::Stopping => ("Parando…", LIGHT_GRAY),
+                PendingAction::Restarting => ("Reiniciando…", AMBER),
+                PendingAction::Removing => ("Eliminando…", RED),
+            };
+            return actions
+                .justify_center()
+                .child(Spinner::new().small().color(rgb(color).into()))
+                .tooltip(move |window, cx| Tooltip::new(label).build(window, cx));
+        }
+        let actions = actions.justify_end();
+        if item.running {
+            actions
+                .child(
+                    ghost("Abrir shell", IconName::SquareTerminal, LIGHT_GRAY)
+                        .disabled(self.engine_busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_shell(&id, cx);
+                        })),
+                )
+                .child(self.action_button(item, GroupAction::Restart, cx))
+                .child(self.action_button(item, GroupAction::Stop, cx))
+        } else if self.confirm_delete.as_deref() == Some(&id) {
+            actions
+                .child(
+                    Button::new("remove")
+                        .ghost()
+                        .small()
+                        .px_1()
+                        .child(div().text_color(rgb(RED)).child("Borrar"))
+                        .tooltip("Confirmar eliminación")
+                        .disabled(self.engine_busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.run_one(&id, PendingAction::Removing, cx);
+                        })),
+                )
+                .child(
+                    Button::new("cancel")
+                        .ghost()
+                        .small()
+                        .px_2()
+                        .label("×")
+                        .tooltip("Cancelar")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.confirm_delete = None;
+                            cx.notify();
+                        })),
+                )
+        } else {
+            actions
+                .child(self.action_button(item, GroupAction::Start, cx))
+                .child(
+                    ghost("Eliminar", IconName::Trash, MUTED)
+                        .disabled(self.engine_busy)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            if !this.engine_busy && !this.pending_actions.contains_key(&id) {
+                                this.confirm_delete = Some(id.clone());
+                                this.focus.focus(window, cx);
+                                cx.notify();
+                            }
+                        })),
+                )
+        }
+    }
+
+    fn subtitle(&self, item: &Container) -> Div {
+        row()
+            .min_w_0()
+            .text_size(px(12.))
+            .text_color(rgb(MUTED))
+            .child(div().min_w_0().truncate().child(item.image.clone()))
+            .when_some(item.port, |d, port| {
+                let port_text = format!(":{port}");
+                let d = d.child(div().flex_none().px_1().child("·"));
+                if item.running && item.public_port == Some(port) {
+                    let url = format!("http://localhost:{port}");
+                    let tip = SharedString::from(format!("Abrir {url}"));
+                    d.child(
+                        div()
+                            .id("port")
+                            .flex_none()
+                            .cursor_pointer()
+                            .text_color(rgb(0x83b6f8))
+                            .hover(|d| d.underline().text_color(rgb(0xb8d8ff)))
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .child(port_text)
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                cx.open_url(&url);
+                            }),
+                    )
+                } else {
+                    d.child(div().flex_none().child(port_text))
+                }
+            })
     }
 
     fn item(&self, item: &Container, cx: &Context<Self>) -> impl IntoElement + use<> {
         let id = item.id.clone();
-        let details = match item.port {
-            Some(port) => format!("{} · :{port}", item.image),
-            None => item.image.clone(),
-        };
         let stats = self.metrics.get(&item.id).filter(|_| item.running);
         let cpu = stats
             .and_then(|s| s.cpu)
@@ -257,6 +404,10 @@ impl State {
                     .min_w_0()
                     .gap_3()
                     .when(self.compact(), |d| {
+                        let details = match item.port {
+                            Some(port) => format!("{} · :{port}", item.image),
+                            None => item.image.clone(),
+                        };
                         let tip = SharedString::from(format!("{details} · CPU {cpu} · RAM {ram}"));
                         d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     })
@@ -284,50 +435,13 @@ impl State {
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(item.name.clone()),
                             )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(MUTED))
-                                    .child(details),
-                            ),
+                            .child(self.subtitle(item)),
                     ),
             )
             .when(!self.compact(), |d| {
                 d.child(metric(58., cpu)).child(metric(76., ram))
             })
-            .child(if let Some(action) = pending {
-                let (label, color) = match action {
-                    PendingAction::Starting => ("Iniciando…", GREEN),
-                    PendingAction::Stopping => ("Parando…", LIGHT_GRAY),
-                    PendingAction::Restarting => ("Reiniciando…", AMBER),
-                };
-                row()
-                    .id(SharedString::from(format!("pending-{}", item.id)))
-                    .flex_none()
-                    .w(px(ACTIONS))
-                    .h_full()
-                    .justify_center()
-                    .cursor_default()
-                    .child(Spinner::new().small().color(rgb(color).into()))
-                    .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .into_any_element()
-            } else {
-                row()
-                    .w(px(ACTIONS))
-                    .flex_none()
-                    .justify_end()
-                    .when_else(
-                        item.running,
-                        |d| {
-                            d.child(self.action(item, Command::Restart(item.id.clone()), cx))
-                                .child(self.action(item, Command::Stop(item.id.clone()), cx))
-                        },
-                        |d| d.child(self.action(item, Command::Start(item.id.clone()), cx)),
-                    )
-                    .into_any_element()
-            })
+            .child(self.item_actions(item, cx))
     }
 
     fn log_panel(&self, cx: &Context<Self>) -> Div {
@@ -624,10 +738,14 @@ impl State {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .text_color(rgb(MUTED))
                             .text_size(px(12.))
                             .child(format!("{}/{}", state::running(group), group.len())),
                     )
+                    .when(name != "standalone", |d| {
+                        d.child(self.group_actions(group, cx))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         state::toggle(&mut this.collapsed, &name);
                         cx.notify();
@@ -678,31 +796,32 @@ impl State {
             .flex_none()
             .bg(rgb(PANEL))
             .child(
-                row()
+                column()
+                    .justify_center()
+                    .gap_1()
                     .flex_none()
                     .h(px(76.))
                     .pl_5()
                     .pr_3()
                     .text_color(rgb(MUTED))
                     .child(
-                        column()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
+                        row()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .truncate()
                                     .text_size(px(16.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(0xf2f4fa))
                                     .child("Contenedores"),
                             )
-                            .child(div().truncate().text_size(px(12.)).child(self.counts())),
+                            .when(!self.compact(), |d| {
+                                d.child(metric(30., "CPU"))
+                                    .child(metric(76., "RAM"))
+                                    .child(div().flex_none().w(px(ACTIONS)))
+                            }),
                     )
-                    .when(!self.compact(), |d| {
-                        d.child(metric(58., "CPU"))
-                            .child(metric(76., "RAM"))
-                            .child(div().flex_none().w(px(ACTIONS)))
-                    }),
+                    .child(div().truncate().text_size(px(12.)).child(self.counts())),
             )
             .when_some(self.error.clone(), |d, error| {
                 d.child(
@@ -726,7 +845,11 @@ impl gpui_kit::Render for crate::state::State {
             .text_size(px(13.))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.modifiers.control && event.keystroke.key == "k" {
+                if event.keystroke.key == "escape" && this.confirm_delete.take().is_some() {
+                    cx.notify();
+                    cx.stop_propagation();
+                    window.prevent_default();
+                } else if event.keystroke.modifiers.control && event.keystroke.key == "k" {
                     this.search.update(cx, |input, cx| input.focus(window, cx));
                     cx.stop_propagation();
                     window.prevent_default();

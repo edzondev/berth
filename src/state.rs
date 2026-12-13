@@ -9,7 +9,9 @@ use gpui_kit::{
     *,
 };
 
-use crate::docker::{Command, Container, Event, Level, Metrics, RawLogLine as LogEntry};
+use crate::docker::{
+    Command, Container, Event, GroupAction, Level, Metrics, RawLogLine as LogEntry,
+};
 
 const COLORS: [u32; 6] = [0x70aaff, 0xf5b84b, 0x54d6a0, 0xb096ff, 0xf58bb9, 0x53dbea];
 const LIMIT: usize = 5000;
@@ -138,11 +140,43 @@ impl Logs {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PendingAction {
     Starting,
     Stopping,
     Restarting,
+    Removing,
+}
+
+impl From<GroupAction> for PendingAction {
+    fn from(action: GroupAction) -> Self {
+        match action {
+            GroupAction::Start => Self::Starting,
+            GroupAction::Stop => Self::Stopping,
+            GroupAction::Restart => Self::Restarting,
+        }
+    }
+}
+
+fn retain_confirmation(confirm: &mut Option<String>, items: &[Container]) {
+    if let Some(id) = confirm.as_deref()
+        && !items.iter().any(|c| c.id == id && !c.running)
+    {
+        *confirm = None;
+    }
+}
+
+fn group_targets(
+    items: &[Container],
+    project: &str,
+    action: GroupAction,
+    pending: &HashMap<String, PendingAction>,
+) -> Vec<String> {
+    items
+        .iter()
+        .filter(|c| c.project == project && action.targets(c) && !pending.contains_key(&c.id))
+        .map(|c| c.id.clone())
+        .collect()
 }
 
 pub struct State {
@@ -155,6 +189,7 @@ pub struct State {
     pub metrics: HashMap<String, Metrics>,
     pub collapsed: HashSet<String>,
     pub pending_actions: HashMap<String, PendingAction>,
+    pub confirm_delete: Option<String>,
     pub selected: HashMap<String, u32>,
     pub logs: Logs,
     pub log_input: Entity<InputState>,
@@ -234,6 +269,7 @@ impl State {
             metrics: HashMap::new(),
             collapsed: HashSet::new(),
             pending_actions: HashMap::new(),
+            confirm_delete: None,
             selected: HashMap::new(),
             logs: Logs::default(),
             log_input,
@@ -289,6 +325,88 @@ impl State {
         .detach();
     }
 
+    pub fn run_group(&mut self, project: &str, action: GroupAction, cx: &mut Context<Self>) {
+        if self.engine_busy || project == "standalone" {
+            return;
+        }
+        // Search only changes the rows shown, never the scope of a stack action.
+        let ids = group_targets(&self.containers, project, action, &self.pending_actions);
+        if ids.is_empty() {
+            return;
+        }
+        let command = Command::Group {
+            ids: ids.clone(),
+            action,
+        };
+        self.dispatch(command, ids, action.into(), cx);
+    }
+
+    pub fn run_one(&mut self, id: &str, pending: PendingAction, cx: &mut Context<Self>) {
+        if self.engine_busy || self.pending_actions.contains_key(id) {
+            return;
+        }
+        let Some(item) = self.containers.iter().find(|c| c.id == id) else {
+            return;
+        };
+        let command = match pending {
+            PendingAction::Starting if !item.running => Command::Start(id.into()),
+            PendingAction::Stopping if item.running => Command::Stop(id.into()),
+            PendingAction::Restarting if item.running => Command::Restart(id.into()),
+            PendingAction::Removing
+                if !item.running && self.confirm_delete.as_deref() == Some(id) =>
+            {
+                Command::Remove(id.into())
+            }
+            _ => return,
+        };
+        self.dispatch(command, [id.into()], pending, cx);
+    }
+
+    fn dispatch(
+        &mut self,
+        command: Command,
+        ids: impl IntoIterator<Item = String>,
+        pending: PendingAction,
+        cx: &mut Context<Self>,
+    ) {
+        if self.commands.try_send(command).is_ok() {
+            for id in ids {
+                if self.confirm_delete.as_ref() == Some(&id) {
+                    self.confirm_delete = None;
+                }
+                self.pending_actions.insert(id, pending);
+            }
+            self.error = None;
+        } else {
+            self.error = Some("No se pudo enviar la acción a Docker".into());
+        }
+        cx.notify();
+    }
+
+    pub fn open_shell(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.engine_busy || self.pending_actions.contains_key(id) {
+            return;
+        }
+        let Some(item) = self.containers.iter().find(|c| c.id == id && c.running) else {
+            return;
+        };
+        let (id, name, distro) = (item.id.clone(), item.name.clone(), self.distro.clone());
+        self.error = None;
+        cx.notify();
+        let launch = cx
+            .background_executor()
+            .spawn(async move { launch_shell(&id, &name, distro.as_deref()) });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = launch.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.error = Some(format!("No se pudo abrir la terminal · {error}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn toggle_logs(&mut self, id: &str) {
         if self.selected.remove(id).is_some() {
             let _ = self.commands.try_send(Command::UnsubscribeLogs(id.into()));
@@ -338,6 +456,7 @@ impl State {
                     self.containers.clear();
                     self.metrics.clear();
                     self.pending_actions.clear();
+                    self.confirm_delete = None;
                 }
             }
             Event::ContainersUpdated {
@@ -352,6 +471,7 @@ impl State {
                     self.pending_actions.remove(&id);
                 }
                 sort(&mut items);
+                retain_confirmation(&mut self.confirm_delete, &items);
                 let ids: HashSet<_> = items.iter().map(|c| &c.id).collect();
                 let removed: Vec<_> = self
                     .selected
@@ -402,6 +522,51 @@ impl State {
     }
 }
 
+const SHELL: &str = "command -v bash >/dev/null && exec bash || exec sh";
+
+fn shell_args<'a>(id: &'a str, distro: Option<&'a str>) -> Vec<&'a str> {
+    let mut args = Vec::new();
+    if let Some(distro) = distro {
+        args.extend(["wsl.exe", "-d", distro, "--"]);
+    }
+    args.extend(["docker", "exec", "-it", id, "sh", "-c", SHELL]);
+    args
+}
+
+fn launch_shell(id: &str, name: &str, distro: Option<&str>) -> std::io::Result<()> {
+    use std::{io, os::windows::process::CommandExt, process::Command};
+
+    // The fallback passes through cmd.exe. Keep engine-supplied values free of
+    // shell metacharacters and Windows Terminal's command separator.
+    if !id.bytes().all(|b| b.is_ascii_hexdigit())
+        || id.is_empty()
+        || [name, distro.unwrap_or_default()].iter().any(|s| {
+            s.chars()
+                .any(|c| !c.is_alphanumeric() && !" ._-".contains(c))
+        })
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Nombre o ID no válido",
+        ));
+    }
+    let title = format!("Berth · {name}");
+    let args = shell_args(id, distro);
+    match Command::new("wt.exe")
+        .args(["new-tab", "--title", &title])
+        .args(&args)
+        .spawn()
+    {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Command::new("cmd.exe")
+            .creation_flags(0x0800_0000)
+            .args(["/D", "/C", "start", &title])
+            .args(&args)
+            .spawn()
+            .map(|_| ()),
+        result => result.map(|_| ()),
+    }
+}
+
 fn sort(items: &mut [Container]) {
     items.sort_by(|a, b| {
         (a.project == "standalone", &a.project, &a.name).cmp(&(
@@ -431,7 +596,63 @@ pub fn toggle(set: &mut HashSet<String>, key: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Container, HashMap, Level, LogEntry, Logs, color_for, matches, running, sort};
+    use super::{
+        Container, GroupAction, HashMap, Level, LogEntry, Logs, PendingAction, SHELL, color_for,
+        group_targets, matches, retain_confirmation, running, shell_args, sort,
+    };
+
+    #[test]
+    fn containers_updated_clears_confirmation_on_removal_or_start() {
+        let mut items = [Container {
+            id: "api".into(),
+            ..Default::default()
+        }];
+        let mut confirm = Some("api".into());
+        retain_confirmation(&mut confirm, &items);
+        assert_eq!(confirm.as_deref(), Some("api"));
+        retain_confirmation(&mut confirm, &[]);
+        assert!(confirm.is_none());
+        confirm = Some("api".into());
+        items[0].running = true;
+        retain_confirmation(&mut confirm, &items);
+        assert!(confirm.is_none());
+    }
+
+    #[test]
+    fn stack_actions_skip_pending_and_other_projects() {
+        let items = [
+            ("web", "app", true),
+            ("api", "app", true),
+            ("job", "app", false),
+            ("db", "other", true),
+            ("test", "other", false),
+        ]
+        .map(|(id, project, running)| Container {
+            id: id.into(),
+            project: project.into(),
+            running,
+            ..Default::default()
+        });
+        let mut pending = HashMap::from([("api".into(), PendingAction::Restarting)]);
+        assert_eq!(
+            group_targets(&items, "app", GroupAction::Start, &pending),
+            ["job"]
+        );
+        for action in [GroupAction::Stop, GroupAction::Restart] {
+            assert_eq!(group_targets(&items, "app", action, &pending), ["web"]);
+        }
+        pending.insert("web".into(), PendingAction::Stopping);
+        assert!(group_targets(&items, "app", GroupAction::Stop, &pending).is_empty());
+    }
+
+    #[test]
+    fn shell_uses_docker_inside_managed_distro_and_keeps_script_together() {
+        let docker = ["docker", "exec", "-it", "abc", "sh", "-c", SHELL];
+        assert_eq!(shell_args("abc", None), docker);
+        let wsl = shell_args("abc", Some("Ubuntu Test"));
+        assert_eq!(&wsl[..4], ["wsl.exe", "-d", "Ubuntu Test", "--"]);
+        assert_eq!(&wsl[4..], docker);
+    }
 
     #[test]
     fn sidebar_width_clamps_at_both_edges() {

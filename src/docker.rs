@@ -7,7 +7,7 @@ use bollard::{
     models::{
         ContainerCpuStats, ContainerStatsResponse, ContainerSummary, ContainerSummaryStateEnum,
     },
-    query_parameters::{ListContainersOptions, LogsOptions, StatsOptions},
+    query_parameters::{ListContainersOptions, LogsOptions, RemoveContainerOptions, StatsOptions},
 };
 use futures_util::{StreamExt, stream};
 use tokio::{
@@ -18,7 +18,27 @@ use tokio::{
 const POLL: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(3);
 
-#[derive(Clone)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupAction {
+    Start,
+    Stop,
+    Restart,
+}
+
+impl GroupAction {
+    pub fn targets(self, item: &Container) -> bool {
+        item.running != (self == Self::Start)
+    }
+
+    pub fn command(self, id: String) -> Command {
+        match self {
+            Self::Start => Command::Start(id),
+            Self::Stop => Command::Stop(id),
+            Self::Restart => Command::Restart(id),
+        }
+    }
+}
+
 pub enum Command {
     StartEngine,
     StopEngine,
@@ -26,7 +46,15 @@ pub enum Command {
     Start(String),
     Stop(String),
     Restart(String),
-    SubscribeLogs { id: String, name: String },
+    Remove(String),
+    Group {
+        ids: Vec<String>,
+        action: GroupAction,
+    },
+    SubscribeLogs {
+        id: String,
+        name: String,
+    },
     UnsubscribeLogs(String),
 }
 
@@ -55,6 +83,7 @@ pub struct Container {
     pub name: String,
     pub image: String,
     pub port: Option<u16>,
+    pub public_port: Option<u16>,
     pub project: String,
     pub running: bool,
 }
@@ -68,10 +97,8 @@ fn container(item: ContainerSummary) -> Option<Container> {
         .map(|s| s.trim_start_matches('/').to_owned())
         .unwrap_or_else(|| id.chars().take(12).collect());
     let ports = item.ports.unwrap_or_default();
-    let port = ports
-        .iter()
-        .find_map(|p| p.public_port)
-        .or_else(|| ports.first().map(|p| p.private_port));
+    let public_port = ports.iter().find_map(|p| p.public_port);
+    let port = public_port.or_else(|| ports.first().map(|p| p.private_port));
     let project = item
         .labels
         .and_then(|mut labels| labels.remove("com.docker.compose.project"))
@@ -82,6 +109,7 @@ fn container(item: ContainerSummary) -> Option<Container> {
         name,
         project,
         port,
+        public_port,
         image: item.image.unwrap_or_default(),
         running: item.state == Some(ContainerSummaryStateEnum::RUNNING),
     })
@@ -439,6 +467,11 @@ async fn session(
                     stopped.remove(&id);
                     batch.retain(|line: &RawLogLine| line.id.as_ref() != id);
                 }
+                Ok(Command::Group { ids, action }) => {
+                    for id in ids {
+                        actions.spawn(act(client.clone(), action.command(id)));
+                    }
+                }
                 Ok(command) => { actions.spawn(act(client.clone(), command)); }
             },
             Ok(line) = lines.recv() => {
@@ -509,6 +542,15 @@ async fn act(client: Docker, command: Command) -> (String, Result<(), String>) {
             client.stop_container(&id, None).await.map(|_| ()),
         ),
         Command::Restart(id) => (id.clone(), client.restart_container(&id, None).await),
+        Command::Remove(id) => {
+            let options = RemoveContainerOptions {
+                force: false,
+                v: false,
+                ..Default::default()
+            };
+            let result = client.remove_container(&id, Some(options)).await;
+            (id, result)
+        }
         _ => unreachable!(),
     };
     (id, result.map_err(|e| e.to_string()))
@@ -715,7 +757,23 @@ mod tests {
         let item = container(summary).expect("valid summary");
         assert_eq!(item.name, "api");
         assert_eq!(item.port, Some(8443));
+        assert_eq!(item.public_port, Some(8443));
         assert_eq!(item.project, "standalone");
+    }
+
+    #[test]
+    fn private_port_is_display_only() {
+        let item = container(ContainerSummary {
+            id: Some("123".into()),
+            ports: Some(vec![PortSummary {
+                private_port: 8080,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        })
+        .expect("valid summary");
+        assert_eq!(item.port, Some(8080));
+        assert_eq!(item.public_port, None);
     }
 
     #[test]
