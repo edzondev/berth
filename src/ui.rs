@@ -12,7 +12,7 @@ use gpui_kit::{
 
 use crate::{
     docker::{Command, Container, Level},
-    state::{self, State},
+    state::{self, PendingAction, State},
 };
 
 const BAR: u32 = 0x16191f;
@@ -106,10 +106,15 @@ impl State {
     }
 
     fn action(&self, item: &Container, command: Command, cx: &Context<Self>) -> Button {
-        let (label, icon, color) = match command {
-            Command::Start(_) => ("Iniciar", IconName::Play, GREEN),
-            Command::Restart(_) => ("Reiniciar", IconName::RotateCw, 0xabbad0),
-            Command::Stop(_) => ("Detener", IconName::Square, RED),
+        let (label, icon, color, pending) = match command {
+            Command::Start(_) => ("Iniciar", IconName::Play, GREEN, PendingAction::Starting),
+            Command::Restart(_) => (
+                "Reiniciar",
+                IconName::RotateCw,
+                0xabbad0,
+                PendingAction::Restarting,
+            ),
+            Command::Stop(_) => ("Detener", IconName::Square, RED, PendingAction::Stopping),
             _ => unreachable!(),
         };
         let id = item.id.clone();
@@ -118,11 +123,13 @@ impl State {
             .small()
             .icon(Icon::new(icon).text_color(rgb(color)))
             .tooltip(label)
-            .disabled(self.busy.contains(&id))
+            .disabled(self.pending_actions.contains_key(&id))
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                if !this.busy.contains(&id) && this.commands.try_send(command.clone()).is_ok() {
-                    this.busy.insert(id.clone());
+                if !this.pending_actions.contains_key(&id)
+                    && this.commands.try_send(command.clone()).is_ok()
+                {
+                    this.pending_actions.insert(id.clone(), pending);
                     this.error = None;
                     cx.notify();
                 }
@@ -187,18 +194,44 @@ impl State {
             )
             .child(metric(58., cpu))
             .child(metric(76., ram))
-            .child(row().w(px(ACTIONS)).flex_none().justify_end().when_else(
-                item.running,
-                |d| {
-                    d.child(self.action(item, Command::Restart(item.id.clone()), cx))
-                        .child(self.action(item, Command::Stop(item.id.clone()), cx))
-                },
-                |d| d.child(self.action(item, Command::Start(item.id.clone()), cx)),
-            ))
+            .child(if let Some(action) = self.pending_actions.get(&item.id) {
+                let label = match action {
+                    PendingAction::Starting => "Iniciando...",
+                    PendingAction::Stopping => "Parando...",
+                    PendingAction::Restarting => "Reiniciando...",
+                };
+                div()
+                    .id(SharedString::from(format!("pending-{}", item.id)))
+                    .flex_none()
+                    .ml_1()
+                    .px_1()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(LINE))
+                    .text_size(px(11.))
+                    .opacity(0.72)
+                    .child(label)
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .into_any_element()
+            } else {
+                row()
+                    .w(px(ACTIONS))
+                    .flex_none()
+                    .justify_end()
+                    .when_else(
+                        item.running,
+                        |d| {
+                            d.child(self.action(item, Command::Restart(item.id.clone()), cx))
+                                .child(self.action(item, Command::Stop(item.id.clone()), cx))
+                        },
+                        |d| d.child(self.action(item, Command::Start(item.id.clone()), cx)),
+                    )
+                    .into_any_element()
+            })
     }
 
     fn log_panel(&self, cx: &Context<Self>) -> Div {
-        let panel = column().flex_1().min_w_0().h_full();
+        let panel = column().flex_1().min_w_0().overflow_hidden().h_full();
         if self.containers.is_empty() || self.selected.is_empty() {
             return panel
                 .items_center()
@@ -273,39 +306,52 @@ impl State {
             .bg(rgb(PANEL))
             .border_b_1()
             .border_color(rgb(LINE))
-            .child(chips)
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(chips.w_full()),
+            )
             .child(
                 row()
                     .gap_2()
                     .flex_none()
-                    .text_size(px(12.))
-                    .text_color(rgb(color))
-                    .child(dot(color, true))
-                    .child(status),
-            )
-            .child(
-                Button::new("pause")
-                    .ghost()
-                    .small()
-                    .icon(Icon::new(icon))
-                    .label(action)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.logs.toggle_pause();
-                        if !this.logs.paused {
-                            this.scroll.scroll_to_bottom();
-                        }
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("clear")
-                    .ghost()
-                    .small()
-                    .label("Limpiar")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.logs.clear();
-                        cx.notify();
-                    })),
+                    .child(
+                        row()
+                            .gap_2()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(rgb(color))
+                            .child(dot(color, true))
+                            .child(status),
+                    )
+                    .child(
+                        Button::new(action)
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(icon))
+                            .label(action)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.logs.toggle_pause();
+                                cx.notify();
+                                if !this.logs.paused {
+                                    this.scroll.scroll_to_bottom();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("clear")
+                            .ghost()
+                            .small()
+                            .label("Limpiar")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.logs.clear();
+                                cx.notify();
+                            })),
+                    ),
             );
         let mut segments = row()
             .flex_none()
@@ -343,6 +389,8 @@ impl State {
             );
         }
         let filters = row()
+            .w_full()
+            .min_w_0()
             .h(px(54.))
             .px_4()
             .gap_4()
@@ -350,12 +398,16 @@ impl State {
             .border_b_1()
             .border_color(rgb(LINE))
             .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&self.log_input).small().prefix(
-                        Icon::new(IconName::Search)
-                            .size(px(14.))
-                            .text_color(rgb(MUTED)),
-                    ),
+                div().flex_1().min_w_0().overflow_hidden().child(
+                    Input::new(&self.log_input)
+                        .w_full()
+                        .min_w_0()
+                        .small()
+                        .prefix(
+                            Icon::new(IconName::Search)
+                                .size(px(14.))
+                                .text_color(rgb(MUTED)),
+                        ),
                 ),
             )
             .child(segments);
@@ -396,7 +448,7 @@ impl State {
                             .child(
                                 div()
                                     .flex_none()
-                                    .w(px(132.))
+                                    .w(px(100.))
                                     .truncate()
                                     .text_color(rgb(color))
                                     .child(line.name.to_string()),

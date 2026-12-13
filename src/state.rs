@@ -33,15 +33,17 @@ pub struct Logs {
     pub query: String,
     // Absolute indices survive eviction at the front without renumbering every row.
     first: usize,
-    visible: VecDeque<usize>,
+    visible: Vec<usize>,
+    head: usize,
 }
 
 impl Logs {
     pub fn len(&self) -> usize {
-        self.visible.len()
+        self.visible.len() - self.head
     }
     pub fn at(&self, index: usize) -> Option<&LogEntry> {
-        self.lines.get(self.visible.get(index)? - self.first)
+        self.lines
+            .get(self.visible.get(self.head + index)? - self.first)
     }
     fn matches(&self, line: &LogEntry) -> bool {
         self.filter.is_none_or(|f| f == line.level)
@@ -51,12 +53,35 @@ impl Logs {
     }
     pub fn refilter(&mut self) {
         self.first = 0;
+        self.head = 0;
         self.visible = self
             .lines
             .iter()
             .enumerate()
             .filter_map(|(i, l)| self.matches(l).then_some(i))
             .collect();
+    }
+    fn append(&mut self, batch: impl IntoIterator<Item = LogEntry>) {
+        let mut dirty = false;
+        for line in batch {
+            if !self.paused
+                && (dirty
+                    || self
+                        .lines
+                        .back()
+                        .is_some_and(|last| last.timestamp_ms > line.timestamp_ms))
+            {
+                dirty = true;
+                self.lines.push_back(line);
+            } else {
+                self.push(line);
+            }
+        }
+        if dirty {
+            self.lines.make_contiguous().sort_by_key(|l| l.timestamp_ms);
+            self.lines.drain(..self.lines.len().saturating_sub(LIMIT));
+            self.refilter();
+        }
     }
     fn push(&mut self, line: LogEntry) {
         if self.paused {
@@ -68,22 +93,26 @@ impl Logs {
         }
         if self.lines.len() == LIMIT {
             self.lines.pop_front();
-            if self.visible.front() == Some(&self.first) {
-                self.visible.pop_front();
+            if self.visible.get(self.head) == Some(&self.first) {
+                self.head += 1;
+                // Compact only after a full buffer of evictions, keeping append amortized O(1).
+                if self.head == LIMIT {
+                    self.visible.drain(..self.head);
+                    self.head = 0;
+                }
             }
             self.first += 1;
         }
         if self.matches(&line) {
-            self.visible.push_back(self.first + self.lines.len());
+            self.visible.push(self.first + self.lines.len());
         }
         self.lines.push_back(line);
     }
     pub fn toggle_pause(&mut self) {
         self.paused = !self.paused;
         if !self.paused {
-            while let Some(line) = self.pending.pop_front() {
-                self.push(line);
-            }
+            let pending = std::mem::take(&mut self.pending);
+            self.append(pending);
         }
     }
     fn remove(&mut self, id: &str) {
@@ -95,8 +124,16 @@ impl Logs {
         self.lines.clear();
         self.pending.clear();
         self.visible.clear();
+        self.head = 0;
         self.first = 0;
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum PendingAction {
+    Starting,
+    Stopping,
+    Restarting,
 }
 
 pub struct State {
@@ -104,7 +141,7 @@ pub struct State {
     pub containers: Vec<Container>,
     pub metrics: HashMap<String, Metrics>,
     pub collapsed: HashSet<String>,
-    pub busy: HashSet<String>,
+    pub pending_actions: HashMap<String, PendingAction>,
     pub selected: HashMap<String, u32>,
     pub logs: Logs,
     pub log_input: Entity<InputState>,
@@ -179,7 +216,7 @@ impl State {
             containers: Vec::new(),
             metrics: HashMap::new(),
             collapsed: HashSet::new(),
-            busy: HashSet::new(),
+            pending_actions: HashMap::new(),
             selected: HashMap::new(),
             logs: Logs::default(),
             log_input,
@@ -208,11 +245,11 @@ impl State {
 
     fn accept_logs(&mut self, batch: Vec<LogEntry>) {
         let follow = self.scroll.is_scrolled_to_end().unwrap_or(true);
-        for line in batch {
-            if self.selected.contains_key(line.id.as_ref()) {
-                self.logs.push(line);
-            }
-        }
+        self.logs.append(
+            batch
+                .into_iter()
+                .filter(|line| self.selected.contains_key(line.id.as_ref())),
+        );
         if follow && !self.logs.paused && self.logs.len() > 0 {
             self.scroll.scroll_to_bottom();
         }
@@ -228,13 +265,13 @@ impl State {
                 if status.is_err() {
                     self.containers.clear();
                     self.metrics.clear();
-                    self.busy.clear();
+                    self.pending_actions.clear();
                     self.error = None;
                 }
             }
             Event::ContainersUpdated(mut items, finished) => {
                 for id in finished {
-                    self.busy.remove(&id);
+                    self.pending_actions.remove(&id);
                 }
                 sort(&mut items);
                 let ids: HashSet<_> = items.iter().map(|c| &c.id).collect();
@@ -262,6 +299,7 @@ impl State {
             }
             Event::StatsUpdated(metrics) => self.metrics = metrics,
             Event::ActionError(id, message) => {
+                self.pending_actions.remove(&id);
                 let name = self
                     .containers
                     .iter()
@@ -323,8 +361,30 @@ mod tests {
             name: name.into(),
             level,
             time: String::new(),
+            timestamp_ms: 0,
+            timestamp_ns: None,
             message: message.into(),
         }
+    }
+
+    #[test]
+    fn late_batches_sort_before_eviction_and_resume() {
+        let mut logs = Logs::default();
+        let entry = |n| {
+            let mut l = line("api", Level::Info, "ok");
+            l.timestamp_ms = n;
+            l
+        };
+        logs.append((1..=5000).map(entry));
+        logs.append([entry(0), entry(5002), entry(5001)]);
+        assert_eq!(logs.at(0).expect("first").timestamp_ms, 3);
+        assert_eq!(logs.at(4999).expect("last").timestamp_ms, 5002);
+        logs.toggle_pause();
+        logs.append([entry(6), entry(5)]);
+        logs.toggle_pause();
+        assert_eq!(logs.at(1).expect("tie").timestamp_ms, 5);
+        logs.append((5003..=16000).map(entry));
+        assert_eq!(logs.at(0).expect("compacted").timestamp_ms, 11001);
     }
 
     #[test]

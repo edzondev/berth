@@ -34,7 +34,7 @@ Los proyectos se agrupan por la etiqueta `com.docker.compose.project`. Los conte
 ### Métricas y logs
 
 - Berth consulta el listado cada dos segundos y solicita CPU y RAM solo para contenedores en ejecución. La CPU puede mostrar `—` hasta disponer de dos muestras.
-- Cada suscripción solicita las últimas 200 líneas del contenedor y sigue recibiendo `stdout` y `stderr`. Las horas se muestran en UTC con precisión de milisegundos.
+- Cada suscripción solicita las últimas 200 líneas del contenedor y sigue recibiendo `stdout` y `stderr`. Las líneas se ordenan cronológicamente y muestran la hora local de Windows con precisión de milisegundos.
 - El nivel se infiere del mensaje. Una línea de `stderr` puede aparecer como **INFO**.
 - El visor conserva las últimas **5.000 líneas** entre todos los contenedores. Durante una pausa guarda hasta **1.000 líneas nuevas**. Al alcanzar cada límite descarta las más antiguas.
 - Los logs y la selección se mantienen en memoria y se pierden al cerrar Berth.

@@ -138,6 +138,8 @@ pub struct RawLogLine {
     pub id: Arc<str>,
     pub name: Arc<str>,
     pub time: String,
+    pub timestamp_ms: i64,
+    pub timestamp_ns: Option<i64>,
     pub level: Level,
     pub message: String,
 }
@@ -190,23 +192,31 @@ fn level(message: &str) -> Level {
 }
 
 fn parse_line(id: &Arc<str>, name: &Arc<str>, text: &str) -> RawLogLine {
-    let (time, body) = match text.split_once(' ') {
-        Some((stamp, body))
-            if stamp.is_ascii()
-                && stamp.ends_with('Z')
-                && stamp.get(10..11) == Some("T")
-                && stamp.get(19..20) == Some(".")
-                && stamp.len() >= 24 =>
-        {
-            (stamp[11..23].to_owned(), body)
-        }
-        _ => (String::new(), text),
-    };
+    let (stamp, body) = text
+        .split_once(' ')
+        .and_then(|(stamp, body)| {
+            chrono::DateTime::parse_from_rfc3339(stamp)
+                .ok()
+                .map(|dt| (Some(dt), body))
+        })
+        .unwrap_or((None, text));
+    let time = stamp
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%H:%M:%S%.3f")
+                .to_string()
+        })
+        .unwrap_or_default();
     let message = strip_ansi(body);
     RawLogLine {
         id: id.clone(),
         name: name.clone(),
         time,
+        timestamp_ms: stamp.map_or_else(
+            || chrono::Utc::now().timestamp_millis(),
+            |dt| dt.timestamp_millis(),
+        ),
+        timestamp_ns: stamp.and_then(|dt| dt.timestamp_nanos_opt()),
         level: level(&message),
         message,
     }
@@ -217,14 +227,14 @@ async fn follow(
     id: Arc<str>,
     name: Arc<str>,
     sender: Sender<RawLogLine>,
-    tail: &str,
+    resume: Option<i64>,
 ) {
     let options = LogsOptions {
         follow: true,
         stdout: true,
         stderr: true,
         timestamps: true,
-        tail: tail.into(),
+        tail: if resume.is_some() { "50" } else { "200" }.into(),
         ..Default::default()
     };
     let mut stream = client.logs(&id, Some(options));
@@ -243,7 +253,13 @@ async fn follow(
             }
         };
         for line in text.lines() {
-            if sender.send(parse_line(&id, &name, line)).await.is_err() {
+            let entry = parse_line(&id, &name, line);
+            if let (Some(last), Some(current)) = (resume, entry.timestamp_ns)
+                && current <= last
+            {
+                continue;
+            }
+            if sender.send(entry).await.is_err() {
                 return;
             }
         }
@@ -260,7 +276,7 @@ impl Streams {
         id: String,
         name: String,
         tx: &Sender<RawLogLine>,
-        tail: &'static str,
+        resume: Option<i64>,
     ) {
         self.cancel(&id);
         let task = tokio::spawn(follow(
@@ -268,7 +284,7 @@ impl Streams {
             Arc::from(id.as_str()),
             Arc::from(name),
             tx.clone(),
-            tail,
+            resume,
         ));
         self.0.insert(id, task.abort_handle());
     }
@@ -295,6 +311,8 @@ async fn session(client: Docker, commands: &Receiver<Command>, events: &Sender<E
     flush.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let (tx, lines) = async_channel::bounded::<RawLogLine>(500);
     let mut streams = Streams::default();
+    let mut latest = HashMap::<Arc<str>, i64>::new();
+    let mut stopped = std::collections::HashSet::<String>::new();
     let mut batch = Vec::with_capacity(100);
     let mut actions = JoinSet::new();
     let mut samples = JoinSet::new();
@@ -328,9 +346,11 @@ async fn session(client: Docker, commands: &Receiver<Command>, events: &Sender<E
             command = commands.recv() => match command {
                 Err(_) => return,
                 Ok(Command::Refresh) => refresh = true,
-                Ok(Command::SubscribeLogs { id, name }) => streams.subscribe(&client, id, name, &tx, "200"),
+                Ok(Command::SubscribeLogs { id, name }) => streams.subscribe(&client, id, name, &tx, None),
                 Ok(Command::UnsubscribeLogs(id)) => {
                     streams.cancel(&id);
+                    latest.remove(id.as_str());
+                    stopped.remove(&id);
                     batch.retain(|line: &RawLogLine| line.id.as_ref() != id);
                 }
                 Ok(command) => { actions.spawn(act(client.clone(), command)); }
@@ -338,6 +358,10 @@ async fn session(client: Docker, commands: &Receiver<Command>, events: &Sender<E
             Ok(line) = lines.recv() => {
                 if streams.0.contains_key(line.id.as_ref()) {
                     if batch.is_empty() { flush.reset(); }
+                    if let Some(ns) = line.timestamp_ns {
+                        let last = latest.entry(line.id.clone()).or_insert(ns);
+                        *last = (*last).max(ns);
+                    }
                     batch.push(line);
                     flush_now = batch.len() == 100;
                 }
@@ -346,9 +370,10 @@ async fn session(client: Docker, commands: &Receiver<Command>, events: &Sender<E
             result = actions.join_next(), if !actions.is_empty() => {
                 let Some(Ok((id, result))) = result else { return };
                 if let Err(error) = result {
-                    let _ = events.send(Event::ActionError(id.clone(), error)).await;
+                    let _ = events.send(Event::ActionError(id, error)).await;
+                } else {
+                    finished.push(id);
                 }
-                finished.push(id);
                 refresh = true;
             }
             result = samples.join_next(), if !samples.is_empty() => {
@@ -362,8 +387,12 @@ async fn session(client: Docker, commands: &Receiver<Command>, events: &Sender<E
                 let items: Vec<_> = items.into_iter().filter_map(container).collect();
                 // A stopped container closes its stream. Follow new output on restart.
                 for item in &items {
-                    if item.running && streams.0.get(&item.id).is_some_and(AbortHandle::is_finished) {
-                        streams.subscribe(&client, item.id.clone(), item.name.clone(), &tx, "0");
+                    let Some(handle) = streams.0.get(&item.id) else {continue};
+                    if !item.running {
+                        stopped.insert(item.id.clone());
+                    } else if stopped.remove(&item.id) || done.contains(&item.id) || handle.is_finished() {
+                        let cursor = latest.get(item.id.as_str()).copied().unwrap_or(i64::MIN);
+                        streams.subscribe(&client, item.id.clone(), item.name.clone(), &tx, Some(cursor));
                     }
                 }
                 if samples.is_empty() {
@@ -489,7 +518,14 @@ mod tests {
             &"web".into(),
             "2026-12-13T01:02:03.004567890Z \x1b[1;31mWARN\x1b[0m: conexión ECONNREFUSED",
         );
-        assert_eq!(line.time, "01:02:03.004");
+        let utc = chrono::DateTime::parse_from_rfc3339("2026-12-13T01:02:03.004Z").expect("UTC");
+        assert_eq!(line.timestamp_ms, utc.timestamp_millis());
+        assert_eq!(
+            line.time,
+            utc.with_timezone(&chrono::Local)
+                .format("%H:%M:%S%.3f")
+                .to_string()
+        );
         assert_eq!(line.message, "WARN: conexión ECONNREFUSED");
         assert_eq!(line.level, Level::Error);
         let plain = parse_line(&"123".into(), &"web".into(), "🚢 sin timestamp");
