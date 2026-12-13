@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    time::{Duration, Instant},
+};
 
 use async_channel::{Receiver, Sender};
 use gpui_kit::{
@@ -11,6 +14,12 @@ use crate::docker::{Command, Container, Event, Level, Metrics, RawLogLine as Log
 const COLORS: [u32; 6] = [0x70aaff, 0xf5b84b, 0x54d6a0, 0xb096ff, 0xf58bb9, 0x53dbea];
 const LIMIT: usize = 5000;
 const PAUSE_LIMIT: usize = 1000;
+pub const DEFAULT_SIDEBAR_WIDTH: f32 = 460.;
+pub const REFRESH_PERIOD: Duration = Duration::from_millis(480);
+
+pub fn sidebar_width(width: f32) -> f32 {
+    width.clamp(250., 560.)
+}
 
 fn color_for(id: &str, selected: &HashMap<String, u32>) -> u32 {
     let hash = id
@@ -137,6 +146,10 @@ pub enum PendingAction {
 }
 
 pub struct State {
+    pub sidebar_width: f32,
+    pub refreshing: Option<Instant>,
+    pub engine_busy: bool,
+    pub distro: Option<String>,
     pub connection: Result<&'static str, &'static str>,
     pub containers: Vec<Container>,
     pub metrics: HashMap<String, Metrics>,
@@ -186,11 +199,11 @@ impl State {
             while let Ok(event) = events.recv().await {
                 if this
                     .update(cx, |state, cx| {
-                        let mut redraw = state.apply(event);
+                        let mut redraw = state.apply(event, cx);
                         // Coalesce bursts so a busy stream cannot starve input and paint.
                         for _ in 0..15 {
                             let Ok(next) = events.try_recv() else { break };
-                            redraw |= state.apply(next);
+                            redraw |= state.apply(next, cx);
                         }
                         if redraw {
                             cx.notify();
@@ -209,6 +222,10 @@ impl State {
         })
         .detach();
         Self {
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            refreshing: None,
+            engine_busy: false,
+            distro: None,
             commands,
             search,
             focus,
@@ -224,6 +241,52 @@ impl State {
             query: String::new(),
             error: None,
         }
+    }
+
+    pub fn set_engine_power(&mut self, start: bool, cx: &mut Context<Self>) {
+        if self.engine_busy || self.distro.is_none() || start == self.connection.is_ok() {
+            return;
+        }
+        let command = if start {
+            Command::StartEngine
+        } else {
+            Command::StopEngine
+        };
+        if self.commands.try_send(command).is_ok() {
+            self.engine_busy = true;
+            self.error = None;
+            cx.notify();
+        }
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.refreshing.is_none()
+            && self.connection.is_ok()
+            && !self.engine_busy
+            && self.commands.try_send(Command::Refresh).is_ok()
+        {
+            self.refreshing = Some(Instant::now());
+            cx.notify();
+        }
+    }
+
+    fn finish_refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(start) = self.refreshing else { return };
+        let remaining = REFRESH_PERIOD.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            self.refreshing = None;
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(remaining).await;
+            let _ = this.update(cx, |state, cx| {
+                if state.refreshing == Some(start) {
+                    state.refreshing = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn toggle_logs(&mut self, id: &str) {
@@ -254,22 +317,37 @@ impl State {
             self.scroll.scroll_to_bottom();
         }
     }
-    fn apply(&mut self, event: Event) -> bool {
+    fn apply(&mut self, event: Event, cx: &mut Context<Self>) -> bool {
         match event {
             Event::LogsBatch(batch) => {
                 self.accept_logs(batch);
                 return !self.logs.paused;
             }
-            Event::ConnectionChanged(status) => {
+            Event::EngineFinished(error) => {
+                self.engine_busy = false;
+                self.error = error;
+            }
+            Event::ConnectionChanged(status, distro) => {
+                self.distro = distro;
+                if self.connection.is_ok() && status.is_err() {
+                    self.error = None;
+                }
                 self.connection = status;
                 if status.is_err() {
+                    self.refreshing = None;
                     self.containers.clear();
                     self.metrics.clear();
                     self.pending_actions.clear();
-                    self.error = None;
                 }
             }
-            Event::ContainersUpdated(mut items, finished) => {
+            Event::ContainersUpdated {
+                mut items,
+                finished,
+                manual,
+            } => {
+                if manual {
+                    self.finish_refresh(cx);
+                }
                 for id in finished {
                     self.pending_actions.remove(&id);
                 }
@@ -354,6 +432,20 @@ pub fn toggle(set: &mut HashSet<String>, key: &str) {
 #[cfg(test)]
 mod tests {
     use super::{Container, HashMap, Level, LogEntry, Logs, color_for, matches, running, sort};
+
+    #[test]
+    fn sidebar_width_clamps_at_both_edges() {
+        for (input, expected) in [
+            (-1., 250.),
+            (250., 250.),
+            (349.5, 349.5),
+            (350., 350.),
+            (430., 430.),
+            (900., 560.),
+        ] {
+            assert_eq!(super::sidebar_width(input), expected);
+        }
+    }
 
     fn line(name: &str, level: Level, message: &str) -> LogEntry {
         LogEntry {

@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 gpui-kit = "0.13"
 bollard = "0.22"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "process", "io-util"] }
 futures-util = "0.3"
 async-channel = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

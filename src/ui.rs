@@ -4,6 +4,8 @@ use gpui_kit::{
         Disableable, Icon, Sizable,
         button::{Button, ButtonVariants},
         input::Input,
+        menu::{DropdownMenu, PopupMenuItem},
+        spinner::Spinner,
         tooltip::Tooltip,
     },
     prelude::FluentBuilder as _,
@@ -23,6 +25,9 @@ const GREEN: u32 = 0x49dbaa;
 const AMBER: u32 = 0xf5b84b;
 const RED: u32 = 0xfb7883;
 const ACTIONS: f32 = 65.;
+const SPLITTER: f32 = 6.;
+const LIGHT_GRAY: u32 = 0xc8d0de;
+struct SidebarDrag;
 
 fn row() -> Div {
     div().flex().items_center()
@@ -52,11 +57,60 @@ fn metric(width: f32, label: impl Into<SharedString>) -> Div {
 }
 
 impl State {
-    fn toolbar(&self, cx: &Context<Self>) -> Div {
-        let (label, color) = match self.connection {
+    fn compact(&self) -> bool {
+        self.sidebar_width < 350.
+    }
+
+    fn engine_selector(&self, cx: &Context<Self>) -> AnyElement {
+        let (status, color) = match self.connection {
             Ok(label) => (label, GREEN),
             Err(reason) => (reason, RED),
         };
+        let Some(distro) = &self.distro else {
+            return row()
+                .gap_2()
+                .min_w_0()
+                .child(dot(color, true))
+                .child(div().truncate().child(status))
+                .into_any_element();
+        };
+        let label = format!("WSL2 · {distro}");
+        let online = self.connection.is_ok();
+        let action = if online {
+            "Apagar motor"
+        } else {
+            "Encender motor"
+        };
+        let state = cx.weak_entity();
+        Button::new("engine-selector")
+            .ghost()
+            .small()
+            .max_w(px(235.))
+            .accessibility_label(label.clone())
+            .tooltip(format!("{label} · {status}"))
+            .loading(self.engine_busy)
+            .disabled(self.engine_busy)
+            .when(!self.engine_busy, |button| button.child(dot(color, true)))
+            .child(div().min_w_0().truncate().child(label.clone()))
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                let state = state.clone();
+                menu.min_w(px(195.)).label(label.clone()).separator().item(
+                    PopupMenuItem::element(move |_, _| {
+                        div()
+                            .text_color(rgb(if online { AMBER } else { GREEN }))
+                            .child(action)
+                    })
+                    .accessibility_label(action)
+                    .on_click(move |_, _, cx| {
+                        let _ = state.update(cx, |this, cx| this.set_engine_power(!online, cx));
+                    }),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn toolbar(&self, cx: &Context<Self>) -> Div {
         row()
             .h(px(64.))
             .flex_none()
@@ -67,9 +121,9 @@ impl State {
             .child(
                 row()
                     .flex_1()
-                    .gap_2()
-                    .child(dot(color, true))
-                    .child(div().truncate().child(label)),
+                    .min_w_0()
+                    .pr_2()
+                    .child(self.engine_selector(cx)),
             )
             .child(
                 div().w(relative(0.4)).max_w(px(490.)).child(
@@ -95,12 +149,34 @@ impl State {
                 row().flex_1().justify_end().child(
                     Button::new("refresh")
                         .ghost()
-                        .icon(Icon::new(IconName::RefreshCw))
+                        .size(px(32.))
+                        .px_0()
+                        .accessibility_label("Actualizar contenedores")
+                        .child({
+                            let icon = Icon::new(IconName::RefreshCw).size(px(16.));
+                            if self.refreshing.is_some() {
+                                icon.text_color(rgb(0xf2f4fa))
+                                    .with_animation(
+                                        "refresh-spin",
+                                        Animation::new(state::REFRESH_PERIOD).repeat(),
+                                        |icon, phase| {
+                                            icon.transform(Transformation::rotate(percentage(
+                                                phase,
+                                            )))
+                                        },
+                                    )
+                                    .into_any_element()
+                            } else {
+                                icon.text_color(rgb(MUTED)).into_any_element()
+                            }
+                        })
                         .tooltip("Actualizar contenedores")
-                        .disabled(self.connection.is_err())
-                        .on_click(cx.listener(|this, _, _, _| {
-                            let _ = this.commands.try_send(Command::Refresh);
-                        })),
+                        .disabled(
+                            self.connection.is_err()
+                                || self.engine_busy
+                                || self.refreshing.is_some(),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                 ),
             )
     }
@@ -114,7 +190,12 @@ impl State {
                 0xabbad0,
                 PendingAction::Restarting,
             ),
-            Command::Stop(_) => ("Detener", IconName::Square, RED, PendingAction::Stopping),
+            Command::Stop(_) => (
+                "Detener",
+                IconName::Square,
+                LIGHT_GRAY,
+                PendingAction::Stopping,
+            ),
             _ => unreachable!(),
         };
         let id = item.id.clone();
@@ -123,10 +204,11 @@ impl State {
             .small()
             .icon(Icon::new(icon).text_color(rgb(color)))
             .tooltip(label)
-            .disabled(self.pending_actions.contains_key(&id))
+            .disabled(self.engine_busy || self.pending_actions.contains_key(&id))
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                if !this.pending_actions.contains_key(&id)
+                if !this.engine_busy
+                    && !this.pending_actions.contains_key(&id)
                     && this.commands.try_send(command.clone()).is_ok()
                 {
                     this.pending_actions.insert(id.clone(), pending);
@@ -138,17 +220,19 @@ impl State {
 
     fn item(&self, item: &Container, cx: &Context<Self>) -> impl IntoElement + use<> {
         let id = item.id.clone();
-        let stats = self.metrics.get(&id).filter(|_| item.running);
+        let details = match item.port {
+            Some(port) => format!("{} · :{port}", item.image),
+            None => item.image.clone(),
+        };
+        let stats = self.metrics.get(&item.id).filter(|_| item.running);
         let cpu = stats
             .and_then(|s| s.cpu)
             .map_or_else(|| "—".into(), |n| format!("{n:.1}%"));
         let ram = stats
             .and_then(|s| s.ram)
             .map_or_else(|| "—".into(), |n| format!("{n} MB"));
-        let details = match item.port {
-            Some(port) => format!("{} · :{port}", item.image),
-            None => item.image.clone(),
-        };
+        let pending = self.pending_actions.get(&item.id);
+        let status = dot(if item.running { GREEN } else { MUTED }, item.running);
         row()
             .id(SharedString::from(id.clone()))
             .h(px(62.))
@@ -168,10 +252,27 @@ impl State {
             .hover(|d| d.bg(rgb(0x202630)))
             .child(
                 row()
+                    .id("telemetry")
                     .flex_1()
                     .min_w_0()
                     .gap_3()
-                    .child(dot(if item.running { GREEN } else { MUTED }, item.running))
+                    .when(self.compact(), |d| {
+                        let tip = SharedString::from(format!("{details} · CPU {cpu} · RAM {ram}"));
+                        d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    })
+                    .child(if pending.is_some() {
+                        status
+                            .with_animation(
+                                "status-pulse",
+                                Animation::new(std::time::Duration::from_millis(1200)).repeat(),
+                                |dot, phase| {
+                                    dot.opacity(0.6 + 0.25 * (phase * std::f32::consts::TAU).cos())
+                                },
+                            )
+                            .into_any_element()
+                    } else {
+                        status.into_any_element()
+                    })
                     .child(
                         column()
                             .flex_1()
@@ -192,25 +293,24 @@ impl State {
                             ),
                     ),
             )
-            .child(metric(58., cpu))
-            .child(metric(76., ram))
-            .child(if let Some(action) = self.pending_actions.get(&item.id) {
-                let label = match action {
-                    PendingAction::Starting => "Iniciando...",
-                    PendingAction::Stopping => "Parando...",
-                    PendingAction::Restarting => "Reiniciando...",
+            .when(!self.compact(), |d| {
+                d.child(metric(58., cpu)).child(metric(76., ram))
+            })
+            .child(if let Some(action) = pending {
+                let (label, color) = match action {
+                    PendingAction::Starting => ("Iniciando…", GREEN),
+                    PendingAction::Stopping => ("Parando…", LIGHT_GRAY),
+                    PendingAction::Restarting => ("Reiniciando…", AMBER),
                 };
-                div()
+                row()
                     .id(SharedString::from(format!("pending-{}", item.id)))
                     .flex_none()
-                    .ml_1()
-                    .px_1()
-                    .py_1()
-                    .rounded_md()
-                    .bg(rgb(LINE))
-                    .text_size(px(11.))
-                    .opacity(0.72)
-                    .child(label)
+                    .w(px(ACTIONS))
+                    .h_full()
+                    .justify_center()
+                    .cursor_default()
+                    .child(Spinner::new().small().color(rgb(color).into()))
+                    .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .into_any_element()
             } else {
@@ -538,7 +638,10 @@ impl State {
             }
         }
         if empty {
-            let message = if self.connection.is_err() {
+            let can_start = self.connection.is_err() && self.distro.is_some();
+            let message = if can_start {
+                "Motor desconectado"
+            } else if self.connection.is_err() {
                 "Esperando a Docker Engine…"
             } else if self.query.is_empty() {
                 "Sin contenedores"
@@ -546,21 +649,34 @@ impl State {
                 "Sin coincidencias"
             };
             list = list.child(
-                div()
+                column()
                     .mt_8()
+                    .items_center()
+                    .gap_3()
                     .text_center()
                     .text_color(rgb(MUTED))
-                    .child(message),
+                    .child(message)
+                    .when(can_start, |d| {
+                        d.child(
+                            Button::new("start-engine")
+                                .primary()
+                                .small()
+                                .label("Encender motor")
+                                .loading(self.engine_busy)
+                                .disabled(self.engine_busy)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.set_engine_power(true, cx)),
+                                ),
+                        )
+                    }),
             );
         }
         column()
-            .w(relative(0.34))
-            .min_w(px(390.))
+            .w(px(self.sidebar_width))
+            .overflow_hidden()
             .h_full()
             .flex_none()
             .bg(rgb(PANEL))
-            .border_r_1()
-            .border_color(rgb(LINE))
             .child(
                 row()
                     .flex_none()
@@ -571,6 +687,7 @@ impl State {
                     .child(
                         column()
                             .flex_1()
+                            .min_w_0()
                             .gap_1()
                             .child(
                                 div()
@@ -579,11 +696,13 @@ impl State {
                                     .text_color(rgb(0xf2f4fa))
                                     .child("Contenedores"),
                             )
-                            .child(div().text_size(px(12.)).child(self.counts())),
+                            .child(div().truncate().text_size(px(12.)).child(self.counts())),
                     )
-                    .child(metric(58., "CPU"))
-                    .child(metric(76., "RAM"))
-                    .child(div().w(px(ACTIONS))),
+                    .when(!self.compact(), |d| {
+                        d.child(metric(58., "CPU"))
+                            .child(metric(76., "RAM"))
+                            .child(div().flex_none().w(px(ACTIONS)))
+                    }),
             )
             .when_some(self.error.clone(), |d, error| {
                 d.child(
@@ -619,6 +738,49 @@ impl gpui_kit::Render for crate::state::State {
                     .flex_1()
                     .min_h_0()
                     .child(self.sidebar(cx))
+                    .child(
+                        div()
+                            .id("sidebar-splitter")
+                            .group("splitter")
+                            .w(px(SPLITTER))
+                            .flex_none()
+                            .h_full()
+                            .flex()
+                            .justify_center()
+                            .cursor_col_resize()
+                            .child(
+                                div()
+                                    .w(px(1.))
+                                    .h_full()
+                                    .group_hover("splitter", |d| d.bg(rgb(0x849dc0)))
+                                    .when(
+                                        cx.active_drag_cursor_style()
+                                            == Some(CursorStyle::ResizeColumn),
+                                        |d| d.bg(rgb(0x849dc0)),
+                                    ),
+                            )
+                            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                                if event.click_count() == 2 {
+                                    this.sidebar_width = state::DEFAULT_SIDEBAR_WIDTH;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_drag(SidebarDrag, |_, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.new(|_| EmptyView)
+                            })
+                            .on_drag_move(cx.listener(
+                                |this, e: &DragMoveEvent<SidebarDrag>, _, cx| {
+                                    let width = state::sidebar_width(
+                                        f32::from(e.event.position.x) - SPLITTER / 2.,
+                                    );
+                                    if this.sidebar_width != width {
+                                        this.sidebar_width = width;
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                    )
                     .child(self.log_panel(cx)),
             )
     }

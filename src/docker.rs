@@ -1,5 +1,6 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
+use crate::bridge::Bridge;
 use async_channel::{Receiver, Sender};
 use bollard::{
     API_DEFAULT_VERSION, Docker,
@@ -19,6 +20,8 @@ const RETRY: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 pub enum Command {
+    StartEngine,
+    StopEngine,
     Refresh,
     Start(String),
     Stop(String),
@@ -28,8 +31,13 @@ pub enum Command {
 }
 
 pub enum Event {
-    ConnectionChanged(Result<&'static str, &'static str>),
-    ContainersUpdated(Vec<Container>, Vec<String>),
+    ConnectionChanged(Result<&'static str, &'static str>, Option<String>),
+    EngineFinished(Option<String>),
+    ContainersUpdated {
+        items: Vec<Container>,
+        finished: Vec<String>,
+        manual: bool,
+    },
     LogsBatch(Vec<RawLogLine>),
     StatsUpdated(HashMap<String, Metrics>),
     ActionError(String, String),
@@ -90,12 +98,19 @@ async fn validated(client: Result<Docker, bollard::errors::Error>) -> Option<Doc
     Some(client)
 }
 
-async fn connect() -> Option<(Docker, &'static str)> {
+async fn connect(bridge: &Bridge) -> Option<(Docker, &'static str, Option<String>)> {
     let host = std::env::var_os("DOCKER_HOST");
     if host.is_some()
         && let Some(client) = validated(Docker::connect_with_defaults()).await
     {
-        return Some((client, "DOCKER_HOST · Docker Engine"));
+        let managed = host
+            .as_ref()
+            .is_some_and(|h| h == "npipe:////./pipe/docker_engine");
+        return Some((
+            client,
+            "DOCKER_HOST · Docker Engine",
+            bridge.distro().filter(|_| managed),
+        ));
     }
     // Bollard's pipe defaults also honor a custom npipe host, which just failed.
     let pipe = if host.is_some_and(|h| h.to_string_lossy().starts_with("npipe://")) {
@@ -104,25 +119,88 @@ async fn connect() -> Option<(Docker, &'static str)> {
         Docker::connect_with_named_pipe_defaults()
     };
     if let Some(client) = validated(pipe).await {
-        return Some((client, "Docker Engine · Windows"));
+        return Some((client, "Docker Engine · Windows", bridge.distro()));
     }
     let http = Docker::connect_with_http("http://127.0.0.1:2375", 5, API_DEFAULT_VERSION);
     validated(http)
         .await
-        .map(|client| (client, "Docker Engine · localhost"))
+        .map(|client| (client, "Docker Engine · localhost", None))
 }
+
 pub async fn run(commands: Receiver<Command>, events: Sender<Event>) {
-    while !events.is_closed() {
-        let reason = if let Some((client, label)) = connect().await {
-            let _ = events.send(Event::ConnectionChanged(Ok(label))).await;
-            session(client, &commands, &events).await;
-            "Sin respuesta del motor"
+    let mut bridge = Bridge::default();
+    tokio::select! {
+        _ = events.closed() => {},
+        _ = worker(&mut bridge, &commands, &events) => {},
+    }
+    bridge.close().await;
+}
+
+async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Sender<Event>) {
+    let mut powered_off = false;
+    let mut power_result = None;
+    loop {
+        // After a deliberate stop, probing docker.sock could reactivate systemd's socket.
+        let connected = if powered_off {
+            None
         } else {
-            "Docker Engine no disponible"
+            if let Err(error) = bridge.ensure().await {
+                eprintln!("Berth: {error}");
+            }
+            connect(bridge).await
         };
-        let _ = events.send(Event::ConnectionChanged(Err(reason))).await;
-        while commands.try_recv().is_ok() {}
-        time::sleep(RETRY).await;
+        let status = match &connected {
+            Some((_, label, distro)) => Event::ConnectionChanged(Ok(label), distro.clone()),
+            None if powered_off => Event::ConnectionChanged(Err("Motor apagado"), bridge.distro()),
+            None => Event::ConnectionChanged(Err("Docker Engine no disponible"), bridge.distro()),
+        };
+        if events.send(status).await.is_err() {
+            return;
+        }
+        if let Some(event) = power_result.take() {
+            let _ = events.send(event).await;
+        }
+        let mut command = None;
+        if let Some((client, _, distro)) = connected {
+            command = session(client, commands, events).await;
+            if command.is_none() {
+                let _ = events
+                    .send(Event::ConnectionChanged(
+                        Err("Sin respuesta del motor"),
+                        distro,
+                    ))
+                    .await;
+            } else if distro.is_none() {
+                power_result = Some(Event::EngineFinished(Some("Motor externo".into())));
+                continue;
+            }
+        }
+        // Accept power commands even while waiting for a disconnected daemon.
+        let command = if let Some(command) = command {
+            command
+        } else {
+            tokio::select! {
+                _ = time::sleep(RETRY), if !powered_off => continue,
+                result = commands.recv() => match result {
+                    Ok(command @ (Command::StartEngine | Command::StopEngine)) => command,
+                    Ok(_) => continue,
+                    Err(_) => return,
+                }
+            }
+        };
+        let start = matches!(command, Command::StartEngine);
+        let result = bridge.power(start).await;
+        powered_off = !start && result.is_ok();
+        if !start && result.is_err() {
+            // Reset subscriptions before the new session even if dockerd refused to stop.
+            let _ = events
+                .send(Event::ConnectionChanged(
+                    Err("Reconectando…"),
+                    bridge.distro(),
+                ))
+                .await;
+        }
+        power_result = Some(Event::EngineFinished(result.err()));
     }
 }
 
@@ -304,7 +382,11 @@ impl Drop for Streams {
     }
 }
 
-async fn session(client: Docker, commands: &Receiver<Command>, events: &Sender<Event>) {
+async fn session(
+    client: Docker,
+    commands: &Receiver<Command>,
+    events: &Sender<Event>,
+) -> Option<Command> {
     let mut ticker = time::interval(POLL);
     ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut flush = time::interval(Duration::from_millis(50));
@@ -319,10 +401,13 @@ async fn session(client: Docker, commands: &Receiver<Command>, events: &Sender<E
     let mut listings = JoinSet::new();
     let mut previous = HashMap::new();
     let mut refresh = false;
+    let mut manual_refresh = false;
     let mut finished = Vec::new();
     loop {
-        if refresh && listings.is_empty() {
+        if (refresh || manual_refresh) && listings.is_empty() {
             refresh = false;
+            // An earlier poll may still be in flight when the user clicks Refresh.
+            let manual = std::mem::take(&mut manual_refresh);
             let done = std::mem::take(&mut finished);
             let docker = client.clone();
             listings.spawn(async move {
@@ -337,15 +422,16 @@ async fn session(client: Docker, commands: &Receiver<Command>, events: &Sender<E
                 .await
                 .ok()?
                 .ok()?;
-                Some((items, done))
+                Some((items, done, manual))
             });
         }
         let mut flush_now = false;
         tokio::select! {
             _ = ticker.tick() => refresh = true,
             command = commands.recv() => match command {
-                Err(_) => return,
-                Ok(Command::Refresh) => refresh = true,
+                Err(_) => return None,
+                Ok(command @ (Command::StartEngine | Command::StopEngine)) => return Some(command),
+                Ok(Command::Refresh) => manual_refresh = true,
                 Ok(Command::SubscribeLogs { id, name }) => streams.subscribe(&client, id, name, &tx, None),
                 Ok(Command::UnsubscribeLogs(id)) => {
                     streams.cancel(&id);
@@ -368,7 +454,7 @@ async fn session(client: Docker, commands: &Receiver<Command>, events: &Sender<E
             }
             _ = flush.tick(), if !batch.is_empty() => flush_now = true,
             result = actions.join_next(), if !actions.is_empty() => {
-                let Some(Ok((id, result))) = result else { return };
+                let Some(Ok((id, result))) = result else { return None };
                 if let Err(error) = result {
                     let _ = events.send(Event::ActionError(id, error)).await;
                 } else {
@@ -383,7 +469,7 @@ async fn session(client: Docker, commands: &Receiver<Command>, events: &Sender<E
                 }
             }
             result = listings.join_next(), if !listings.is_empty() => {
-                let Some(Ok(Some((items, done)))) = result else { return };
+                let Some(Ok(Some((items, done, manual)))) = result else { return None };
                 let items: Vec<_> = items.into_iter().filter_map(container).collect();
                 // A stopped container closes its stream. Follow new output on restart.
                 for item in &items {
@@ -399,13 +485,13 @@ async fn session(client: Docker, commands: &Receiver<Command>, events: &Sender<E
                     let running = items.iter().filter(|c| c.running).map(|c| c.id.clone()).collect();
                     samples.spawn(sample(client.clone(), running, std::mem::take(&mut previous)));
                 }
-                if events.send(Event::ContainersUpdated(items, done)).await.is_err() { return }
+                if events.send(Event::ContainersUpdated { items, finished: done, manual }).await.is_err() { return None }
             }
         }
         if flush_now {
             let logs = std::mem::replace(&mut batch, Vec::with_capacity(100));
             if events.send(Event::LogsBatch(logs)).await.is_err() {
-                return;
+                return None;
             }
         }
     }
@@ -510,6 +596,48 @@ async fn sample(
 mod tests {
     use super::*;
     use bollard::models::{ContainerCpuUsage, ContainerMemoryStats, PortSummary};
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "Requires WSL2 with Docker, a running container emitting logs and a free pipe"]
+    async fn wsl_pipe_live_logs() {
+        let mut bridge = Bridge::default();
+        bridge.ensure().await.expect("listen");
+        let distro = bridge.distro().expect("expected a Berth-owned pipe");
+        let mut other = Bridge::default();
+        other.ensure().await.expect("external pipe");
+        assert!(other.distro().is_none());
+        other.close().await;
+        let client = validated(Docker::connect_with_named_pipe(
+            "npipe:////./pipe/docker_engine",
+            5,
+            API_DEFAULT_VERSION,
+        ))
+        .await
+        .expect("ping through named pipe");
+        let items = client.list_containers(None).await.expect("list");
+        eprintln!("{distro}: {} running", items.len());
+        let mut logs = stream::select_all(items.into_iter().filter_map(container).map(|item| {
+            client.logs(
+                &item.id,
+                Some(LogsOptions {
+                    stdout: true,
+                    stderr: true,
+                    follow: true,
+                    tail: "0".into(),
+                    ..Default::default()
+                }),
+            )
+        }));
+        let frame = timeout(Duration::from_secs(15), logs.next())
+            .await
+            .expect("fresh output")
+            .expect("running container")
+            .expect("log frame");
+        assert!(!frame.into_bytes().is_empty());
+        client.ping().await.expect("ping while streaming");
+        bridge.close().await;
+        assert!(client.ping().await.is_err());
+    }
 
     #[test]
     fn parses_docker_timestamp_and_ansi() {
