@@ -2,6 +2,7 @@
 name = "berth"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.91.0"
 
 [dependencies]
 gpui-kit = "0.13"

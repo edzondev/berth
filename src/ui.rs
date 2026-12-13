@@ -894,7 +894,9 @@ impl State {
         }
         if empty {
             let can_start = self.connection.is_err() && self.distro.is_some();
-            let message = if self.can_install {
+            let message = if matches!(self.connection, Err(crate::bridge::WSL_REQUIRED)) {
+                crate::bridge::WSL_REQUIRED
+            } else if self.can_install {
                 "Sin motor Docker"
             } else if can_start {
                 "Motor desconectado"

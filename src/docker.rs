@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use crate::bridge::Bridge;
+use crate::bridge::{Bridge, WSL_REQUIRED};
 use async_channel::{Receiver, Sender};
 use bollard::{
     API_DEFAULT_VERSION, Docker,
@@ -498,14 +498,20 @@ pub async fn run(commands: Receiver<Command>, events: Sender<Event>) {
 }
 
 async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Sender<Event>) {
-    let mut powered_off = false;
+    if let Err(error) = bridge.discover().await {
+        eprintln!("Berth: {error}");
+    }
+    let mut powered_off = bridge.engine_stopped().await;
     let mut power_result = None;
     loop {
         // After a deliberate stop, probing docker.sock could reactivate systemd's socket.
         let connected = if powered_off {
             None
         } else {
-            if let Err(error) = bridge.ensure().await {
+            bridge.touch_external();
+            if bridge.distro().is_some()
+                && let Err(error) = bridge.ensure().await
+            {
                 eprintln!("Berth: {error}");
             }
             connect(bridge).await
@@ -516,7 +522,11 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
                 Event::ConnectionChanged(Err("Motor apagado"), bridge.distro(), false)
             }
             None => Event::ConnectionChanged(
-                Err("Docker Engine no disponible"),
+                Err(if bridge.wsl_available() {
+                    "Docker Engine no disponible"
+                } else {
+                    WSL_REQUIRED
+                }),
                 bridge.distro(),
                 bridge.can_install(),
             ),
@@ -551,6 +561,12 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
                 _ = time::sleep(RETRY), if !powered_off => continue,
                 result = commands.recv() => match result {
                     Ok(command @ (Command::StartEngine | Command::StopEngine | Command::InstallEngine)) => command,
+                    Ok(Command::Refresh) => {
+                        if let Err(error) = bridge.discover().await {
+                            eprintln!("Berth: {error}");
+                        }
+                        continue;
+                    }
                     Ok(_) => continue,
                     Err(_) => return,
                 }
@@ -562,8 +578,19 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
                     let _ = events.try_send(Event::InstallProgress(step));
                 })
                 .await;
+            if result.is_ok() {
+                powered_off = false;
+                if let Err(error) = bridge.discover().await {
+                    eprintln!("Berth: {error}");
+                }
+            }
             power_result = Some(Event::EngineFinished(result.err()));
             continue;
+        }
+        if matches!(command, Command::StartEngine)
+            && let Err(error) = bridge.discover().await
+        {
+            eprintln!("Berth: {error}");
         }
         let start = matches!(command, Command::StartEngine);
         let result = bridge.power(start).await;
@@ -1056,6 +1083,23 @@ mod tests {
         });
         sort_images(&mut images);
         assert_eq!(images.map(|i| i.size), [500, 234, 123, 0]);
+    }
+
+    #[test]
+    fn disconnected_retry_poll_does_not_probe_wsl() {
+        let worker = include_str!("docker.rs");
+        let worker = worker
+            .split("async fn worker")
+            .nth(1)
+            .expect("worker");
+        let retry = worker
+            .split("time::sleep(RETRY)")
+            .nth(1)
+            .expect("retry arm");
+        let retry = retry.split("continue,").next().expect("retry branch");
+        assert!(!retry.contains("discover("));
+        assert!(!retry.contains("wsl.exe"));
+        assert!(!retry.contains("ensure("));
     }
 
     #[tokio::test]

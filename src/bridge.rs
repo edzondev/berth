@@ -19,6 +19,8 @@ use tokio::{
 const PIPE: &str = r"\\.\pipe\docker_engine";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const ENGINE: &str = "berth-engine";
+pub const WSL_REQUIRED: &str =
+    "WSL2 no está habilitado. Ejecuta `wsl --install` como administrador y reinicia.";
 const ALPINE_PATH: &str =
     "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin;";
 const ALPINE: &str = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64";
@@ -108,7 +110,14 @@ fn distros(bytes: &[u8]) -> Vec<String> {
         .trim_start_matches('\u{feff}')
         .lines()
         .map(|s| s.trim_matches(|c: char| c.is_whitespace() || c == '\0'))
-        .filter(|s| !s.is_empty() && !s.contains(char::REPLACEMENT_CHARACTER))
+        .filter(|s| {
+            !s.is_empty()
+                && !s.contains(char::REPLACEMENT_CHARACTER)
+                && !s
+                    .to_ascii_lowercase()
+                    .starts_with("docker-desktop")
+                && !s.to_ascii_lowercase().starts_with("rancher-desktop")
+        })
         .map(str::to_owned)
         .collect();
     names.sort_by_key(|s| !s.eq_ignore_ascii_case(ENGINE));
@@ -342,10 +351,25 @@ async fn alpine_tarball(cache: &Path) -> io::Result<PathBuf> {
     Ok(tarball)
 }
 
+async fn ensure_wsl() -> io::Result<()> {
+    match wsl().arg("--status").output().await {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(io::Error::other(WSL_REQUIRED)),
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(_) => match wsl().args(["-l", "-q"]).output().await {
+            // --status may fail while -l -q still works (empty distro list is OK).
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(io::Error::other(WSL_REQUIRED)),
+            Ok(list) if list.status.success() => Ok(()),
+            _ => Err(io::Error::other(WSL_REQUIRED)),
+        },
+        Err(_) => Err(io::Error::other(WSL_REQUIRED)),
+    }
+}
+
 async fn install_engine(progress: impl Fn(&'static str)) -> Result<(), String> {
     let mut step = "Descargando Alpine…";
     progress(step);
     let result: io::Result<()> = async {
+        ensure_wsl().await?;
         let root = home()?;
         let cache = root.join("cache");
         fs::create_dir_all(&cache)?;
@@ -354,6 +378,9 @@ async fn install_engine(progress: impl Fn(&'static str)) -> Result<(), String> {
         let list = timeout(Duration::from_secs(15), wsl().args(["-l", "-q"]).output())
             .await
             .map_err(|_| io::Error::other("WSL no responde"))??;
+        if !list.status.success() {
+            return Err(io::Error::other(WSL_REQUIRED));
+        }
         if !distros(&list.stdout)
             .iter()
             .any(|s| s.eq_ignore_ascii_case(ENGINE))
@@ -383,28 +410,6 @@ async fn install_engine(progress: impl Fn(&'static str)) -> Result<(), String> {
     result.map_err(|err| install_error(step, err))
 }
 
-async fn discover() -> Option<String> {
-    if home().is_ok_and(|root| root.join("cache/installing").exists()) {
-        return None;
-    }
-    let output = timeout(Duration::from_secs(10), wsl().args(["-l", "-q"]).output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    for name in distros(&output.stdout) {
-        if matches!(timeout(Duration::from_secs(10), shell(&name, PROBE).status()).await, Ok(Ok(status)) if status.success())
-        {
-            return Some(name);
-        }
-        if name.eq_ignore_ascii_case(ENGINE) {
-            return None;
-        }
-    }
-    None
-}
 
 // Neither a Windows pipe nor Tokio's ChildStdin supports half-close. End the
 // whole copy on the first EOF, including when a client abandons a log stream.
@@ -471,12 +476,24 @@ async fn listen(mut pipe: NamedPipeServer, distro: String, mut stop: oneshot::Re
     clients.shutdown().await;
 }
 
-#[derive(Default)]
 pub struct Bridge {
     distro: Option<String>,
     external: bool,
+    wsl_ok: bool,
     daemon: Option<Child>,
     listener: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
+}
+
+impl Default for Bridge {
+    fn default() -> Self {
+        Self {
+            distro: None,
+            external: false,
+            wsl_ok: true,
+            daemon: None,
+            listener: None,
+        }
+    }
 }
 
 fn pipe_exists() -> bool {
@@ -496,8 +513,63 @@ async fn socket_ready() -> bool {
 }
 
 impl Bridge {
+    pub fn wsl_available(&self) -> bool {
+        self.wsl_ok
+    }
+
+    pub fn touch_external(&mut self) {
+        if self.distro.is_none() && pipe_exists() {
+            self.mark_external();
+        }
+    }
+
+    pub async fn discover(&mut self) -> io::Result<()> {
+        self.wsl_ok = true;
+        if home().is_ok_and(|root| root.join("cache/installing").exists()) {
+            return Ok(());
+        }
+        let output = match timeout(Duration::from_secs(10), wsl().args(["-l", "-q"]).output()).await
+        {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => {
+                self.wsl_ok = false;
+                self.distro = None;
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        if !output.status.success() {
+            return Ok(());
+        }
+        for name in distros(&output.stdout) {
+            if matches!(
+                timeout(Duration::from_secs(10), shell(&name, PROBE).status()).await,
+                Ok(Ok(status)) if status.success()
+            ) {
+                self.distro = Some(name);
+                self.external = false;
+                return Ok(());
+            }
+            if name.eq_ignore_ascii_case(ENGINE) {
+                self.distro = Some(ENGINE.to_owned());
+                self.external = false;
+                return Ok(());
+            }
+        }
+        self.distro = None;
+        Ok(())
+    }
+
+    pub async fn engine_stopped(&self) -> bool {
+        self.distro
+            .as_ref()
+            .is_some_and(|d| d.eq_ignore_ascii_case(ENGINE))
+            && !pipe_exists()
+            && !socket_ready().await
+    }
+
     pub fn can_install(&self) -> bool {
-        !self.external && self.distro.is_none()
+        self.wsl_ok && !self.external && self.distro.is_none()
     }
 
     pub async fn install(&mut self, progress: impl Fn(&'static str)) -> Result<(), String> {
@@ -551,15 +623,7 @@ impl Bridge {
         {
             return Ok(());
         }
-        if self.distro.is_none() {
-            // Don't boot WSL distributions when Desktop already provides the pipe.
-            if pipe_exists() {
-                self.mark_external();
-                return Ok(());
-            }
-            self.external = false;
-            self.distro = discover().await;
-        }
+        self.touch_external();
         let Some(distro) = self.distro.clone() else {
             return Ok(());
         };
@@ -634,7 +698,15 @@ impl Bridge {
         if let Some(mut child) = self.daemon.take() {
             let _ = child.kill().await;
         }
-        stopped.map_err(|_| "dockerd no se detuvo en 15 s".into())
+        if stopped.is_err() {
+            return Err("dockerd no se detuvo en 15 s".into());
+        }
+        let _ = silent("wsl.exe")
+            .arg("--terminate")
+            .arg(ENGINE)
+            .status()
+            .await;
+        Ok(())
     }
 
     pub async fn close(&mut self) {
@@ -887,5 +959,30 @@ mod tests {
             .collect();
         assert_eq!(distros(&bytes), ["berth-engine", "Ubuntu", "Debian-🦀"]);
         assert!(distros(&[0, 0, 1]).is_empty());
+    }
+
+    #[test]
+    fn distros_skip_desktop_helpers() {
+        let bytes: Vec<_> =
+            "Ubuntu\r\ndocker-desktop\r\ndocker-desktop-data\r\nberth-engine\r\n"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+        assert_eq!(distros(&bytes), ["berth-engine", "Ubuntu"]);
+    }
+
+    #[test]
+    fn ensure_does_not_probe_wsl_distros() {
+        let body = include_str!("bridge.rs");
+        let ensure = body
+            .split("pub async fn ensure")
+            .nth(1)
+            .expect("ensure");
+        let ensure = ensure
+            .split("\n    pub async fn")
+            .next()
+            .expect("ensure body");
+        assert!(!ensure.contains("discover("));
+        assert!(!ensure.contains("-l"));
     }
 }
