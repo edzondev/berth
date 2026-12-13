@@ -1,0 +1,587 @@
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
+use async_channel::{Receiver, Sender};
+use bollard::{
+    API_DEFAULT_VERSION, Docker,
+    models::{
+        ContainerCpuStats, ContainerStatsResponse, ContainerSummary, ContainerSummaryStateEnum,
+    },
+    query_parameters::{ListContainersOptions, LogsOptions, StatsOptions},
+};
+use futures_util::{StreamExt, stream};
+use tokio::{
+    task::{AbortHandle, JoinSet},
+    time::{self, timeout},
+};
+
+const POLL: Duration = Duration::from_secs(2);
+const RETRY: Duration = Duration::from_secs(3);
+
+#[derive(Clone)]
+pub enum Command {
+    Refresh,
+    Start(String),
+    Stop(String),
+    Restart(String),
+    SubscribeLogs { id: String, name: String },
+    UnsubscribeLogs(String),
+}
+
+pub enum Event {
+    ConnectionChanged(Result<&'static str, &'static str>),
+    ContainersUpdated(Vec<Container>, Vec<String>),
+    LogsBatch(Vec<RawLogLine>),
+    StatsUpdated(HashMap<String, Metrics>),
+    ActionError(String, String),
+}
+
+#[derive(Default, Debug)]
+pub struct Metrics {
+    pub cpu: Option<f64>,
+    pub ram: Option<u64>,
+}
+
+#[derive(Default)]
+pub struct Container {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub port: Option<u16>,
+    pub project: String,
+    pub running: bool,
+}
+
+fn container(item: ContainerSummary) -> Option<Container> {
+    let id = item.id?;
+    let name = item
+        .names
+        .as_ref()
+        .and_then(|names| names.first())
+        .map(|s| s.trim_start_matches('/').to_owned())
+        .unwrap_or_else(|| id.chars().take(12).collect());
+    let ports = item.ports.unwrap_or_default();
+    let port = ports
+        .iter()
+        .find_map(|p| p.public_port)
+        .or_else(|| ports.first().map(|p| p.private_port));
+    let project = item
+        .labels
+        .and_then(|mut labels| labels.remove("com.docker.compose.project"))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "standalone".into());
+    Some(Container {
+        id,
+        name,
+        project,
+        port,
+        image: item.image.unwrap_or_default(),
+        running: item.state == Some(ContainerSummaryStateEnum::RUNNING),
+    })
+}
+
+async fn validated(client: Result<Docker, bollard::errors::Error>) -> Option<Docker> {
+    let client = client.ok()?;
+    // Explicit HTTP clients pin the library version, even for ping. Negotiate first.
+    let client = match timeout(POLL, client.clone().negotiate_version()).await {
+        Ok(Ok(negotiated)) => negotiated,
+        _ => client,
+    };
+    timeout(POLL, client.ping()).await.ok()?.ok()?;
+    Some(client)
+}
+
+async fn connect() -> Option<(Docker, &'static str)> {
+    let host = std::env::var_os("DOCKER_HOST");
+    if host.is_some()
+        && let Some(client) = validated(Docker::connect_with_defaults()).await
+    {
+        return Some((client, "DOCKER_HOST · Docker Engine"));
+    }
+    // Bollard's pipe defaults also honor a custom npipe host, which just failed.
+    let pipe = if host.is_some_and(|h| h.to_string_lossy().starts_with("npipe://")) {
+        Docker::connect_with_named_pipe("npipe:////./pipe/docker_engine", 5, API_DEFAULT_VERSION)
+    } else {
+        Docker::connect_with_named_pipe_defaults()
+    };
+    if let Some(client) = validated(pipe).await {
+        return Some((client, "Docker Engine · Windows"));
+    }
+    let http = Docker::connect_with_http("http://127.0.0.1:2375", 5, API_DEFAULT_VERSION);
+    validated(http)
+        .await
+        .map(|client| (client, "Docker Engine · localhost"))
+}
+pub async fn run(commands: Receiver<Command>, events: Sender<Event>) {
+    while !events.is_closed() {
+        let reason = if let Some((client, label)) = connect().await {
+            let _ = events.send(Event::ConnectionChanged(Ok(label))).await;
+            session(client, &commands, &events).await;
+            "Sin respuesta del motor"
+        } else {
+            "Docker Engine no disponible"
+        };
+        let _ = events.send(Event::ConnectionChanged(Err(reason))).await;
+        while commands.try_recv().is_ok() {}
+        time::sleep(RETRY).await;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Debug)]
+pub struct RawLogLine {
+    pub id: Arc<str>,
+    pub name: Arc<str>,
+    pub time: String,
+    pub level: Level,
+    pub message: String,
+}
+
+fn strip_ansi(text: &str) -> String {
+    let mut clean = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.next_if_eq(&'[').is_some() {
+            for code in chars.by_ref() {
+                if ('@'..='~').contains(&code) {
+                    break;
+                }
+            }
+        } else {
+            clean.push(c);
+        }
+    }
+    clean
+}
+
+fn level(message: &str) -> Level {
+    // Docker services commonly send ordinary diagnostics to stderr as well.
+    let mut level = Level::Info;
+    for token in message.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if token.is_empty() {
+            continue;
+        }
+        if [
+            "error",
+            "fatal",
+            "panic",
+            "exception",
+            "econnreset",
+            "econnrefused",
+        ]
+        .iter()
+        .any(|s| token.eq_ignore_ascii_case(s))
+        {
+            return Level::Error;
+        }
+        if ["warn", "warning", "timeout", "slow"]
+            .iter()
+            .any(|s| token.eq_ignore_ascii_case(s))
+        {
+            level = Level::Warn;
+        }
+    }
+    level
+}
+
+fn parse_line(id: &Arc<str>, name: &Arc<str>, text: &str) -> RawLogLine {
+    let (time, body) = match text.split_once(' ') {
+        Some((stamp, body))
+            if stamp.is_ascii()
+                && stamp.ends_with('Z')
+                && stamp.get(10..11) == Some("T")
+                && stamp.get(19..20) == Some(".")
+                && stamp.len() >= 24 =>
+        {
+            (stamp[11..23].to_owned(), body)
+        }
+        _ => (String::new(), text),
+    };
+    let message = strip_ansi(body);
+    RawLogLine {
+        id: id.clone(),
+        name: name.clone(),
+        time,
+        level: level(&message),
+        message,
+    }
+}
+
+async fn follow(
+    client: Docker,
+    id: Arc<str>,
+    name: Arc<str>,
+    sender: Sender<RawLogLine>,
+    tail: &str,
+) {
+    let options = LogsOptions {
+        follow: true,
+        stdout: true,
+        stderr: true,
+        timestamps: true,
+        tail: tail.into(),
+        ..Default::default()
+    };
+    let mut stream = client.logs(&id, Some(options));
+    while let Some(frame) = stream.next().await {
+        let text = match frame {
+            Ok(output) => output.to_string(),
+            Err(err) => {
+                let _ = sender
+                    .send(parse_line(
+                        &id,
+                        &name,
+                        &format!("Error al leer logs: {err}"),
+                    ))
+                    .await;
+                break;
+            }
+        };
+        for line in text.lines() {
+            if sender.send(parse_line(&id, &name, line)).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Streams(HashMap<String, AbortHandle>);
+
+impl Streams {
+    fn subscribe(
+        &mut self,
+        client: &Docker,
+        id: String,
+        name: String,
+        tx: &Sender<RawLogLine>,
+        tail: &'static str,
+    ) {
+        self.cancel(&id);
+        let task = tokio::spawn(follow(
+            client.clone(),
+            Arc::from(id.as_str()),
+            Arc::from(name),
+            tx.clone(),
+            tail,
+        ));
+        self.0.insert(id, task.abort_handle());
+    }
+
+    fn cancel(&mut self, id: &str) {
+        if let Some(task) = self.0.remove(id) {
+            task.abort()
+        }
+    }
+}
+
+impl Drop for Streams {
+    fn drop(&mut self) {
+        for (_, task) in self.0.drain() {
+            task.abort()
+        }
+    }
+}
+
+async fn session(client: Docker, commands: &Receiver<Command>, events: &Sender<Event>) {
+    let mut ticker = time::interval(POLL);
+    ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut flush = time::interval(Duration::from_millis(50));
+    flush.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let (tx, lines) = async_channel::bounded::<RawLogLine>(500);
+    let mut streams = Streams::default();
+    let mut batch = Vec::with_capacity(100);
+    let mut actions = JoinSet::new();
+    let mut samples = JoinSet::new();
+    let mut listings = JoinSet::new();
+    let mut previous = HashMap::new();
+    let mut refresh = false;
+    let mut finished = Vec::new();
+    loop {
+        if refresh && listings.is_empty() {
+            refresh = false;
+            let done = std::mem::take(&mut finished);
+            let docker = client.clone();
+            listings.spawn(async move {
+                let options = ListContainersOptions {
+                    all: true,
+                    ..Default::default()
+                };
+                let items = timeout(
+                    Duration::from_secs(5),
+                    docker.list_containers(Some(options)),
+                )
+                .await
+                .ok()?
+                .ok()?;
+                Some((items, done))
+            });
+        }
+        let mut flush_now = false;
+        tokio::select! {
+            _ = ticker.tick() => refresh = true,
+            command = commands.recv() => match command {
+                Err(_) => return,
+                Ok(Command::Refresh) => refresh = true,
+                Ok(Command::SubscribeLogs { id, name }) => streams.subscribe(&client, id, name, &tx, "200"),
+                Ok(Command::UnsubscribeLogs(id)) => {
+                    streams.cancel(&id);
+                    batch.retain(|line: &RawLogLine| line.id.as_ref() != id);
+                }
+                Ok(command) => { actions.spawn(act(client.clone(), command)); }
+            },
+            Ok(line) = lines.recv() => {
+                if streams.0.contains_key(line.id.as_ref()) {
+                    if batch.is_empty() { flush.reset(); }
+                    batch.push(line);
+                    flush_now = batch.len() == 100;
+                }
+            }
+            _ = flush.tick(), if !batch.is_empty() => flush_now = true,
+            result = actions.join_next(), if !actions.is_empty() => {
+                let Some(Ok((id, result))) = result else { return };
+                if let Err(error) = result {
+                    let _ = events.send(Event::ActionError(id.clone(), error)).await;
+                }
+                finished.push(id);
+                refresh = true;
+            }
+            result = samples.join_next(), if !samples.is_empty() => {
+                if let Some(Ok((metrics, counters))) = result {
+                    previous = counters;
+                    let _ = events.send(Event::StatsUpdated(metrics)).await;
+                }
+            }
+            result = listings.join_next(), if !listings.is_empty() => {
+                let Some(Ok(Some((items, done)))) = result else { return };
+                let items: Vec<_> = items.into_iter().filter_map(container).collect();
+                // A stopped container closes its stream. Follow new output on restart.
+                for item in &items {
+                    if item.running && streams.0.get(&item.id).is_some_and(AbortHandle::is_finished) {
+                        streams.subscribe(&client, item.id.clone(), item.name.clone(), &tx, "0");
+                    }
+                }
+                if samples.is_empty() {
+                    let running = items.iter().filter(|c| c.running).map(|c| c.id.clone()).collect();
+                    samples.spawn(sample(client.clone(), running, std::mem::take(&mut previous)));
+                }
+                if events.send(Event::ContainersUpdated(items, done)).await.is_err() { return }
+            }
+        }
+        if flush_now {
+            let logs = std::mem::replace(&mut batch, Vec::with_capacity(100));
+            if events.send(Event::LogsBatch(logs)).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+async fn act(client: Docker, command: Command) -> (String, Result<(), String>) {
+    let client = client.with_timeout(Duration::from_secs(60));
+    let (id, result) = match command {
+        Command::Start(id) => (
+            id.clone(),
+            client.start_container(&id, None).await.map(|_| ()),
+        ),
+        Command::Stop(id) => (
+            id.clone(),
+            client.stop_container(&id, None).await.map(|_| ()),
+        ),
+        Command::Restart(id) => (id.clone(), client.restart_container(&id, None).await),
+        _ => unreachable!(),
+    };
+    (id, result.map_err(|e| e.to_string()))
+}
+
+// One-shot responses often omit precpu_stats. Keep the previous counters per ID.
+type Counters = (u64, u64);
+
+fn counters(cpu: &ContainerCpuStats) -> Option<Counters> {
+    Some((cpu.cpu_usage.as_ref()?.total_usage?, cpu.system_cpu_usage?))
+}
+
+fn cpu_percent(cpu: &ContainerCpuStats, previous: Counters) -> Option<f64> {
+    let (total, system) = counters(cpu)?;
+    let cores = cpu
+        .online_cpus
+        .filter(|&n| n > 0)
+        .or_else(|| Some(cpu.cpu_usage.as_ref()?.percpu_usage.as_ref()?.len() as u32))?;
+    let elapsed = system.checked_sub(previous.1)?;
+    if elapsed == 0 || cores == 0 {
+        return None;
+    }
+    Some(total.checked_sub(previous.0)? as f64 / elapsed as f64 * cores as f64 * 100.)
+}
+
+fn memory_mb(stats: &ContainerStatsResponse) -> Option<u64> {
+    let mem = stats.memory_stats.as_ref()?;
+    let cache = mem
+        .stats
+        .as_ref()
+        .and_then(|s| {
+            s.get("cache")
+                .or_else(|| s.get("total_inactive_file"))
+                .or_else(|| s.get("inactive_file"))
+        })
+        .copied()
+        .unwrap_or_default();
+    Some(mem.usage?.saturating_sub(cache) / 1_048_576)
+}
+
+async fn sample(
+    client: Docker,
+    ids: Vec<String>,
+    previous: HashMap<String, Counters>,
+) -> (HashMap<String, Metrics>, HashMap<String, Counters>) {
+    let mut results = stream::iter(ids)
+        .map(|id| {
+            let client = client.clone();
+            async move {
+                let options = StatsOptions {
+                    stream: false,
+                    one_shot: true,
+                };
+                let result = timeout(POLL, client.stats(&id, Some(options)).next()).await;
+                (id, result)
+            }
+        })
+        .buffer_unordered(6);
+    let mut metrics = HashMap::new();
+    let mut next = HashMap::new();
+    while let Some((id, response)) = results.next().await {
+        let Ok(Some(Ok(stats))) = response else {
+            continue;
+        };
+        let cpu = stats.cpu_stats.as_ref().and_then(|cpu| {
+            next.insert(id.clone(), counters(cpu)?);
+            let prev = previous
+                .get(&id)
+                .copied()
+                .or_else(|| counters(stats.precpu_stats.as_ref()?).filter(|p| p.1 > 0))?;
+            cpu_percent(cpu, prev)
+        });
+        metrics.insert(
+            id,
+            Metrics {
+                cpu,
+                ram: memory_mb(&stats),
+            },
+        );
+    }
+    (metrics, next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bollard::models::{ContainerCpuUsage, ContainerMemoryStats, PortSummary};
+
+    #[test]
+    fn parses_docker_timestamp_and_ansi() {
+        let line = parse_line(
+            &"123".into(),
+            &"web".into(),
+            "2026-12-13T01:02:03.004567890Z \x1b[1;31mWARN\x1b[0m: conexión ECONNREFUSED",
+        );
+        assert_eq!(line.time, "01:02:03.004");
+        assert_eq!(line.message, "WARN: conexión ECONNREFUSED");
+        assert_eq!(line.level, Level::Error);
+        let plain = parse_line(&"123".into(), &"web".into(), "🚢 sin timestamp");
+        assert_eq!(plain.message, "🚢 sin timestamp");
+        assert!(plain.time.is_empty());
+    }
+
+    #[test]
+    fn severity_matches_whole_tokens() {
+        for token in [
+            "[ERROR]",
+            "Fatal:",
+            "panic!",
+            "exception",
+            "ECONNRESET",
+            "ECONNREFUSED",
+        ] {
+            assert_eq!(level(token), Level::Error);
+        }
+        for token in ["Warn", "WARNING:", "timeout", "[Slow]"] {
+            assert_eq!(level(token), Level::Warn);
+        }
+        assert_eq!(level("notice: started 3 workers, errors=0"), Level::Info);
+    }
+
+    #[tokio::test]
+    async fn cancelling_one_stream_preserves_the_other_until_disconnect() {
+        let a = tokio::spawn(std::future::pending::<()>());
+        let b = tokio::spawn(std::future::pending::<()>());
+        let mut streams = Streams::default();
+        streams.0.insert("a".into(), a.abort_handle());
+        streams.0.insert("b".into(), b.abort_handle());
+        streams.cancel("a");
+        assert!(!streams.0.contains_key("a"));
+        assert!(a.await.is_err_and(|e| e.is_cancelled()));
+        assert!(!b.is_finished());
+        drop(streams);
+        assert!(b.await.is_err_and(|e| e.is_cancelled()));
+    }
+
+    #[test]
+    fn prefer_published_port_and_strip_name_prefix() {
+        let summary = ContainerSummary {
+            id: Some("123".into()),
+            names: Some(vec!["/api".into()]),
+            ports: Some(vec![
+                PortSummary {
+                    private_port: 80,
+                    ..Default::default()
+                },
+                PortSummary {
+                    private_port: 443,
+                    public_port: Some(8443),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        let item = container(summary).expect("valid summary");
+        assert_eq!(item.name, "api");
+        assert_eq!(item.port, Some(8443));
+        assert_eq!(item.project, "standalone");
+    }
+
+    #[test]
+    fn cpu_requires_valid_deltas() {
+        let cpu = ContainerCpuStats {
+            cpu_usage: Some(ContainerCpuUsage {
+                total_usage: Some(102),
+                ..Default::default()
+            }),
+            system_cpu_usage: Some(2000),
+            online_cpus: Some(8),
+            ..Default::default()
+        };
+        assert_eq!(cpu_percent(&cpu, (100, 1000)), Some(1.6));
+        assert_eq!(cpu_percent(&cpu, (100, 2000)), None);
+        assert_eq!(cpu_percent(&cpu, (103, 1000)), None);
+        assert_eq!(cpu_percent(&ContainerCpuStats::default(), (0, 0)), None);
+    }
+
+    #[test]
+    fn memory_excludes_cache() {
+        let stats = ContainerStatsResponse {
+            memory_stats: Some(ContainerMemoryStats {
+                usage: Some(150 << 20),
+                stats: Some(HashMap::from([("cache".into(), 8 << 20)])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(memory_mb(&stats), Some(142));
+        assert_eq!(memory_mb(&ContainerStatsResponse::default()), None);
+    }
+}

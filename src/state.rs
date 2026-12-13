@@ -1,0 +1,409 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use async_channel::{Receiver, Sender};
+use gpui_kit::{
+    component::input::{InputEvent, InputState},
+    *,
+};
+
+use crate::docker::{Command, Container, Event, Level, Metrics, RawLogLine as LogEntry};
+
+const COLORS: [u32; 6] = [0x70aaff, 0xf5b84b, 0x54d6a0, 0xb096ff, 0xf58bb9, 0x53dbea];
+const LIMIT: usize = 5000;
+const PAUSE_LIMIT: usize = 1000;
+
+fn color_for(id: &str, selected: &HashMap<String, u32>) -> u32 {
+    let hash = id
+        .bytes()
+        .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+    let first = hash as usize % COLORS.len();
+    // Resolve collisions without changing the colors of existing chips.
+    (0..COLORS.len())
+        .map(|i| COLORS[(first + i) % COLORS.len()])
+        .find(|color| !selected.values().any(|used| used == color))
+        .unwrap_or(COLORS[first])
+}
+
+#[derive(Default)]
+pub struct Logs {
+    lines: VecDeque<LogEntry>,
+    pending: VecDeque<LogEntry>,
+    pub paused: bool,
+    pub filter: Option<Level>,
+    pub query: String,
+    // Absolute indices survive eviction at the front without renumbering every row.
+    first: usize,
+    visible: VecDeque<usize>,
+}
+
+impl Logs {
+    pub fn len(&self) -> usize {
+        self.visible.len()
+    }
+    pub fn at(&self, index: usize) -> Option<&LogEntry> {
+        self.lines.get(self.visible.get(index)? - self.first)
+    }
+    fn matches(&self, line: &LogEntry) -> bool {
+        self.filter.is_none_or(|f| f == line.level)
+            && (self.query.is_empty()
+                || line.message.to_lowercase().contains(&self.query)
+                || line.name.to_lowercase().contains(&self.query))
+    }
+    pub fn refilter(&mut self) {
+        self.first = 0;
+        self.visible = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| self.matches(l).then_some(i))
+            .collect();
+    }
+    fn push(&mut self, line: LogEntry) {
+        if self.paused {
+            if self.pending.len() == PAUSE_LIMIT {
+                self.pending.pop_front();
+            }
+            self.pending.push_back(line);
+            return;
+        }
+        if self.lines.len() == LIMIT {
+            self.lines.pop_front();
+            if self.visible.front() == Some(&self.first) {
+                self.visible.pop_front();
+            }
+            self.first += 1;
+        }
+        if self.matches(&line) {
+            self.visible.push_back(self.first + self.lines.len());
+        }
+        self.lines.push_back(line);
+    }
+    pub fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        if !self.paused {
+            while let Some(line) = self.pending.pop_front() {
+                self.push(line);
+            }
+        }
+    }
+    fn remove(&mut self, id: &str) {
+        self.lines.retain(|line| line.id.as_ref() != id);
+        self.pending.retain(|line| line.id.as_ref() != id);
+        self.refilter();
+    }
+    pub fn clear(&mut self) {
+        self.lines.clear();
+        self.pending.clear();
+        self.visible.clear();
+        self.first = 0;
+    }
+}
+
+pub struct State {
+    pub connection: Result<&'static str, &'static str>,
+    pub containers: Vec<Container>,
+    pub metrics: HashMap<String, Metrics>,
+    pub collapsed: HashSet<String>,
+    pub busy: HashSet<String>,
+    pub selected: HashMap<String, u32>,
+    pub logs: Logs,
+    pub log_input: Entity<InputState>,
+    pub scroll: UniformListScrollHandle,
+    pub search: Entity<InputState>,
+    pub query: String,
+    pub error: Option<String>,
+    pub focus: FocusHandle,
+    pub commands: Sender<Command>,
+}
+
+impl State {
+    pub fn new(
+        commands: Sender<Command>,
+        events: Receiver<Event>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Buscar contenedores o proyectos...")
+        });
+        cx.subscribe(&search, |this, input, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.query = input.read(cx).value().trim().to_lowercase();
+                cx.notify();
+            }
+        })
+        .detach();
+        let log_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filtrar en logs..."));
+        cx.subscribe(&log_input, |this, input, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.logs.query = input.read(cx).value().trim().to_lowercase();
+                this.logs.refilter();
+                this.scroll.scroll_to_bottom();
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv().await {
+                if this
+                    .update(cx, |state, cx| {
+                        let mut redraw = state.apply(event);
+                        // Coalesce bursts so a busy stream cannot starve input and paint.
+                        for _ in 0..15 {
+                            let Ok(next) = events.try_recv() else { break };
+                            redraw |= state.apply(next);
+                        }
+                        if redraw {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                if !events.is_empty() {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(8))
+                        .await;
+                }
+            }
+        })
+        .detach();
+        Self {
+            commands,
+            search,
+            focus,
+            connection: Err("Conectando…"),
+            containers: Vec::new(),
+            metrics: HashMap::new(),
+            collapsed: HashSet::new(),
+            busy: HashSet::new(),
+            selected: HashMap::new(),
+            logs: Logs::default(),
+            log_input,
+            scroll: UniformListScrollHandle::new(),
+            query: String::new(),
+            error: None,
+        }
+    }
+
+    pub fn toggle_logs(&mut self, id: &str) {
+        if self.selected.remove(id).is_some() {
+            let _ = self.commands.try_send(Command::UnsubscribeLogs(id.into()));
+            self.logs.remove(id);
+            if self.selected.is_empty() {
+                self.logs.paused = false;
+            }
+        } else if let Some(item) = self.containers.iter().find(|c| c.id == id) {
+            self.selected
+                .insert(id.into(), color_for(id, &self.selected));
+            let _ = self.commands.try_send(Command::SubscribeLogs {
+                id: id.into(),
+                name: item.name.clone(),
+            });
+        }
+    }
+
+    fn accept_logs(&mut self, batch: Vec<LogEntry>) {
+        let follow = self.scroll.is_scrolled_to_end().unwrap_or(true);
+        for line in batch {
+            if self.selected.contains_key(line.id.as_ref()) {
+                self.logs.push(line);
+            }
+        }
+        if follow && !self.logs.paused && self.logs.len() > 0 {
+            self.scroll.scroll_to_bottom();
+        }
+    }
+    fn apply(&mut self, event: Event) -> bool {
+        match event {
+            Event::LogsBatch(batch) => {
+                self.accept_logs(batch);
+                return !self.logs.paused;
+            }
+            Event::ConnectionChanged(status) => {
+                self.connection = status;
+                if status.is_err() {
+                    self.containers.clear();
+                    self.metrics.clear();
+                    self.busy.clear();
+                    self.error = None;
+                }
+            }
+            Event::ContainersUpdated(mut items, finished) => {
+                for id in finished {
+                    self.busy.remove(&id);
+                }
+                sort(&mut items);
+                let ids: HashSet<_> = items.iter().map(|c| &c.id).collect();
+                let removed: Vec<_> = self
+                    .selected
+                    .keys()
+                    .filter(|id| !ids.contains(id))
+                    .cloned()
+                    .collect();
+                for id in removed {
+                    self.toggle_logs(&id);
+                }
+                if self.containers.is_empty() && !self.selected.is_empty() {
+                    self.logs.clear();
+                    for c in &items {
+                        if self.selected.contains_key(&c.id) {
+                            let _ = self.commands.try_send(Command::SubscribeLogs {
+                                id: c.id.clone(),
+                                name: c.name.clone(),
+                            });
+                        }
+                    }
+                }
+                self.containers = items;
+            }
+            Event::StatsUpdated(metrics) => self.metrics = metrics,
+            Event::ActionError(id, message) => {
+                let name = self
+                    .containers
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map_or(&id, |c| &c.name);
+                self.error = Some(format!("{name} · {message}"));
+            }
+        }
+        true
+    }
+
+    pub fn groups(&self) -> impl Iterator<Item = &[Container]> {
+        self.containers.chunk_by(|a, b| a.project == b.project)
+    }
+
+    pub fn counts(&self) -> String {
+        let active = running(&self.containers);
+        format!(
+            "{active} running · {} stopped",
+            self.containers.len() - active
+        )
+    }
+}
+
+fn sort(items: &mut [Container]) {
+    items.sort_by(|a, b| {
+        (a.project == "standalone", &a.project, &a.name).cmp(&(
+            b.project == "standalone",
+            &b.project,
+            &b.name,
+        ))
+    });
+}
+
+pub fn running(items: &[Container]) -> usize {
+    items.iter().filter(|c| c.running).count()
+}
+
+pub fn matches(c: &Container, query: &str) -> bool {
+    query.is_empty()
+        || [&c.project, &c.name, &c.image]
+            .iter()
+            .any(|s| s.to_lowercase().contains(query))
+}
+
+pub fn toggle(set: &mut HashSet<String>, key: &str) {
+    if !set.remove(key) {
+        set.insert(key.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Container, HashMap, Level, LogEntry, Logs, color_for, matches, running, sort};
+
+    fn line(name: &str, level: Level, message: &str) -> LogEntry {
+        LogEntry {
+            id: name.into(),
+            name: name.into(),
+            level,
+            time: String::new(),
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn live_and_paused_buffers_keep_newest_lines() {
+        let mut logs = Logs::default();
+        for i in 0..5100 {
+            logs.push(line("a", Level::Info, &i.to_string()));
+        }
+        assert_eq!(logs.len(), 5000);
+        assert_eq!(logs.at(0).expect("oldest").message, "100");
+        logs.toggle_pause();
+        for i in 5100..6200 {
+            logs.push(line("b", Level::Warn, &i.to_string()));
+        }
+        assert_eq!(logs.pending.len(), 1000);
+        assert_eq!(logs.at(4999).expect("frozen").message, "5099");
+        logs.toggle_pause();
+        assert_eq!(logs.len(), 5000);
+        assert_eq!(logs.at(4000).expect("resumed").message, "5200");
+        assert_eq!(logs.at(4999).expect("latest").message, "6199");
+    }
+
+    #[test]
+    fn exact_filters_removal_and_clear_while_paused() {
+        let mut logs = Logs::default();
+        logs.push(line("API", Level::Warn, "Slow"));
+        logs.push(line("API", Level::Error, "Timeout ERROR"));
+        logs.push(line("worker", Level::Info, "Ready"));
+        logs.query = "api".into();
+        logs.filter = Some(Level::Warn);
+        logs.refilter();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs.at(0).expect("warn").message, "Slow");
+        logs.filter = Some(Level::Error);
+        logs.query = "timeout".into();
+        logs.refilter();
+        assert_eq!(logs.len(), 1);
+        logs.toggle_pause();
+        logs.push(line("API", Level::Error, "timeout"));
+        logs.remove("API");
+        assert_eq!(logs.len(), 0);
+        assert_eq!(logs.lines.len(), 1);
+        assert!(logs.pending.is_empty());
+        logs.push(line("worker", Level::Error, "timeout"));
+        logs.clear();
+        logs.toggle_pause();
+        assert!(logs.lines.is_empty());
+        logs.push(line("worker", Level::Error, "TIMEOUT"));
+        assert_eq!(logs.len(), 1);
+    }
+
+    #[test]
+    fn palette_avoids_collisions_until_exhausted() {
+        let mut selected = HashMap::new();
+        for id in ["a", "g", "m", "s", "y", "z"] {
+            let color = color_for(id, &selected);
+            assert!(!selected.values().any(|v| *v == color));
+            selected.insert(id.to_owned(), color);
+        }
+    }
+
+    #[test]
+    fn groups_and_search() {
+        let mut items = ["standalone", "zeta", "alpha", "zeta"].map(|project| Container {
+            project: project.into(),
+            ..Default::default()
+        });
+        items[1].running = true;
+        items[1].name = "Backend".into();
+        items[1].image = "MyImage:1".into();
+        sort(&mut items);
+        assert_eq!(
+            items.each_ref().map(|c| c.project.as_str()),
+            ["alpha", "zeta", "zeta", "standalone"]
+        );
+        assert_eq!(running(&items[1..3]), 1);
+        for query in ["zeta", "back", "image:1"] {
+            assert!(matches(&items[2], query));
+        }
+        assert!(!matches(&items[2], "unknown"));
+    }
+}
