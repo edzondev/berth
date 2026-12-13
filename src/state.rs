@@ -10,7 +10,8 @@ use gpui_kit::{
 };
 
 use crate::docker::{
-    Command, Container, Event, GroupAction, Level, Metrics, RawLogLine as LogEntry,
+    Command, Container, Event, GroupAction, ImageRow, Inspection, Level, Metrics,
+    RawLogLine as LogEntry, VolumeRow,
 };
 
 const COLORS: [u32; 6] = [0x70aaff, 0xf5b84b, 0x54d6a0, 0xb096ff, 0xf58bb9, 0x53dbea];
@@ -18,6 +19,39 @@ const LIMIT: usize = 5000;
 const PAUSE_LIMIT: usize = 1000;
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 460.;
 pub const REFRESH_PERIOD: Duration = Duration::from_millis(480);
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    #[default]
+    Containers,
+    Images,
+    Volumes,
+}
+
+impl View {
+    fn refresh(self) -> Command {
+        match self {
+            Self::Containers => Command::Refresh,
+            Self::Images | Self::Volumes => Command::LoadDisk,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub enum DiskJob {
+    Load,
+    Remove(View, String),
+    Prune(View),
+}
+
+pub fn masked_env(line: &str) -> Option<String> {
+    let (key, _) = line.split_once('=')?;
+    let upper = key.to_ascii_uppercase();
+    ["PASSWORD", "SECRET", "TOKEN", "KEY"]
+        .iter()
+        .any(|part| upper.contains(part))
+        .then(|| format!("{key}=••••••"))
+}
 
 pub fn sidebar_width(width: f32) -> f32 {
     width.clamp(250., 560.)
@@ -180,6 +214,16 @@ fn group_targets(
 }
 
 pub struct State {
+    pub view: View,
+    pub images: Vec<ImageRow>,
+    pub volumes: Vec<VolumeRow>,
+    pub disk_indices: Vec<usize>,
+    pub disk_size: Option<u64>,
+    pub disk_job: Option<DiskJob>,
+    pub notice: Option<(String, Instant)>,
+    pub inspecting: Option<String>,
+    pub inspection: Option<Inspection>,
+    pub revealed: HashSet<usize>,
     pub sidebar_width: f32,
     pub refreshing: Option<Instant>,
     pub engine_busy: bool,
@@ -216,6 +260,7 @@ impl State {
         cx.subscribe(&search, |this, input, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.query = input.read(cx).value().trim().to_lowercase();
+                this.filter_disk();
                 cx.notify();
             }
         })
@@ -257,6 +302,16 @@ impl State {
         })
         .detach();
         Self {
+            view: View::default(),
+            images: Vec::new(),
+            volumes: Vec::new(),
+            disk_indices: Vec::new(),
+            disk_size: None,
+            disk_job: None,
+            notice: None,
+            inspecting: None,
+            inspection: None,
+            revealed: HashSet::new(),
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             refreshing: None,
             engine_busy: false,
@@ -295,15 +350,154 @@ impl State {
         }
     }
 
+    // Live logs can redraw the sidebar many times per second. Only rebuild
+    // disk indexes on a new snapshot, a tab change or a search edit.
+    fn filter_disk(&mut self) {
+        self.disk_indices.clear();
+        let query = self.query.as_str();
+        self.disk_size = match self.view {
+            View::Containers => None,
+            View::Images => {
+                for (i, image) in self.images.iter().enumerate() {
+                    if query.is_empty()
+                        || image.short_id().contains(query)
+                        || image.id.starts_with(query)
+                        || image
+                            .tags
+                            .iter()
+                            .any(|tag| tag.to_lowercase().contains(query))
+                    {
+                        self.disk_indices.push(i);
+                    }
+                }
+                Some(self.images.iter().map(|i| i.size).sum())
+            }
+            View::Volumes => {
+                for (i, volume) in self.volumes.iter().enumerate() {
+                    if query.is_empty() || volume.name.to_lowercase().contains(query) {
+                        self.disk_indices.push(i);
+                    }
+                }
+                self.volumes.iter().map(|v| v.size).sum()
+            }
+        };
+    }
+
+    pub fn switch_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view == view {
+            return;
+        }
+        self.view = view;
+        self.filter_disk();
+        self.confirm_delete = None;
+        self.close_inspection();
+        self.refreshing = None;
+        let hint = match view {
+            View::Containers => "Buscar contenedores o proyectos...",
+            View::Images => "Buscar imágenes por tag o ID...",
+            View::Volumes => "Buscar volúmenes...",
+        };
+        self.search
+            .update(cx, |input, cx| input.set_placeholder(hint, window, cx));
+        if view != View::Containers {
+            self.refresh(cx);
+        }
+        cx.notify();
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.refreshing.is_none()
             && self.connection.is_ok()
             && !self.engine_busy
-            && self.commands.try_send(Command::Refresh).is_ok()
+            && (self.view == View::Containers || self.disk_job.is_none())
+            && self.commands.try_send(self.view.refresh()).is_ok()
         {
+            if self.view != View::Containers {
+                self.disk_job = Some(DiskJob::Load);
+                self.error = None;
+            }
             self.refreshing = Some(Instant::now());
             cx.notify();
         }
+    }
+
+    pub fn confirm_removal(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.engine_busy || self.confirm_delete.as_deref() != Some(id) {
+            return;
+        }
+        if self.view == View::Containers {
+            self.run_one(id, PendingAction::Removing, cx);
+            return;
+        }
+        if self.disk_job.is_some() {
+            return;
+        }
+        // Docker IDs and volume names are nonempty. The empty key is the header confirmation.
+        let command = match self.view {
+            View::Images if id.is_empty() => Command::PruneImages,
+            View::Volumes if id.is_empty() => Command::PruneVolumes,
+            View::Images if self.images.iter().any(|i| i.id == id && !i.in_use) => {
+                Command::RemoveImage(id.into())
+            }
+            View::Volumes if self.volumes.iter().any(|v| v.name == id && !v.in_use) => {
+                Command::RemoveVolume(id.into())
+            }
+            _ => return,
+        };
+        self.confirm_delete = None;
+        self.notice = None;
+        self.error = None;
+        if self.commands.try_send(command).is_ok() {
+            self.disk_job = Some(if id.is_empty() {
+                DiskJob::Prune(self.view)
+            } else {
+                DiskJob::Remove(self.view, id.into())
+            });
+        } else {
+            self.error = Some("No se pudo enviar la acción a Docker".into());
+        }
+        cx.notify();
+    }
+
+    fn close_inspection(&mut self) {
+        self.inspecting = None;
+        self.inspection = None;
+        self.revealed.clear();
+    }
+
+    pub fn inspect(&mut self, id: &str, open: bool, cx: &mut Context<Self>) {
+        if !open && self.inspecting.as_deref() != Some(id) {
+            return;
+        }
+        self.close_inspection();
+        if open {
+            self.confirm_delete = None;
+            if self.commands.try_send(Command::Inspect(id.into())).is_ok() {
+                self.inspecting = Some(id.into());
+            } else {
+                self.error = Some("No se pudo consultar el contenedor".into());
+            }
+        }
+        cx.notify();
+    }
+
+    fn show_freed(&mut self, bytes: Option<u64>, cx: &mut Context<Self>) {
+        let message = match bytes {
+            Some(bytes) => format!("Liberados {:.1} MB", bytes as f64 / 1_000_000.),
+            None => "Volumen eliminado · espacio liberado desconocido".into(),
+        };
+        let start = Instant::now();
+        self.notice = Some((message, start));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            let _ = this.update(cx, |state, cx| {
+                if state.notice.as_ref().is_some_and(|(_, t)| *t == start) {
+                    state.notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn finish_refresh(&mut self, cx: &mut Context<Self>) {
@@ -444,6 +638,9 @@ impl State {
             Event::EngineFinished(error) => {
                 self.engine_busy = false;
                 self.error = error;
+                if self.view != View::Containers && self.connection.is_ok() {
+                    self.refresh(cx);
+                }
             }
             Event::ConnectionChanged(status, distro) => {
                 self.distro = distro;
@@ -452,11 +649,19 @@ impl State {
                 }
                 self.connection = status;
                 if status.is_err() {
+                    self.close_inspection();
+                    self.images.clear();
+                    self.volumes.clear();
+                    self.filter_disk();
+                    self.disk_job = None;
+                    self.notice = None;
                     self.refreshing = None;
                     self.containers.clear();
                     self.metrics.clear();
                     self.pending_actions.clear();
                     self.confirm_delete = None;
+                } else if self.view != View::Containers {
+                    self.refresh(cx);
                 }
             }
             Event::ContainersUpdated {
@@ -464,15 +669,20 @@ impl State {
                 finished,
                 manual,
             } => {
-                if manual {
+                if manual && self.view == View::Containers {
                     self.finish_refresh(cx);
                 }
                 for id in finished {
                     self.pending_actions.remove(&id);
                 }
                 sort(&mut items);
-                retain_confirmation(&mut self.confirm_delete, &items);
+                if self.view == View::Containers {
+                    retain_confirmation(&mut self.confirm_delete, &items);
+                }
                 let ids: HashSet<_> = items.iter().map(|c| &c.id).collect();
+                if self.inspecting.as_ref().is_some_and(|id| !ids.contains(id)) {
+                    self.close_inspection();
+                }
                 let removed: Vec<_> = self
                     .selected
                     .keys()
@@ -494,6 +704,63 @@ impl State {
                     }
                 }
                 self.containers = items;
+            }
+            Event::DiskUpdated { images, volumes } => {
+                if let Some(DiskJob::Remove(View::Volumes, name)) = &self.disk_job
+                    && self
+                        .volumes
+                        .iter()
+                        .chain(&volumes)
+                        .any(|v| v.size.is_none())
+                {
+                    // A daemon without detailed df data cannot quantify a DELETE.
+                    let size = self
+                        .volumes
+                        .iter()
+                        .find(|v| v.name == *name)
+                        .and_then(|v| v.size);
+                    self.show_freed(size, cx);
+                }
+                self.disk_job = None;
+                self.images = images;
+                self.volumes = volumes;
+                self.filter_disk();
+                if self.view != View::Containers {
+                    self.confirm_delete = None;
+                    self.finish_refresh(cx);
+                }
+            }
+            Event::DiskFreed { reclaimed } => self.show_freed(Some(reclaimed), cx),
+            Event::DiskError(message) => {
+                self.error = Some(match self.disk_job.take() {
+                    Some(DiskJob::Remove(view, id)) => {
+                        let name = if view == View::Images {
+                            self.images
+                                .iter()
+                                .find(|i| i.id == id)
+                                .map(|i| i.tags.first().map_or(i.short_id(), String::as_str))
+                                .unwrap_or(&id)
+                        } else {
+                            &id
+                        };
+                        format!("{name} {message}")
+                    }
+                    _ => message,
+                });
+                if self.view != View::Containers {
+                    self.finish_refresh(cx);
+                }
+            }
+            Event::Inspected(data) => {
+                if self.inspecting.as_ref() == Some(&data.id) {
+                    self.inspection = Some(data);
+                }
+            }
+            Event::InspectError(id, message) => {
+                if self.inspecting.as_ref() == Some(&id) {
+                    self.close_inspection();
+                    self.error = Some(message);
+                }
             }
             Event::StatsUpdated(metrics) => self.metrics = metrics,
             Event::ActionError(id, message) => {
@@ -583,6 +850,7 @@ pub fn running(items: &[Container]) -> usize {
 
 pub fn matches(c: &Container, query: &str) -> bool {
     query.is_empty()
+        || c.id.starts_with(query)
         || [&c.project, &c.name, &c.image]
             .iter()
             .any(|s| s.to_lowercase().contains(query))
@@ -600,6 +868,18 @@ mod tests {
         Container, GroupAction, HashMap, Level, LogEntry, Logs, PendingAction, SHELL, color_for,
         group_targets, matches, retain_confirmation, running, shell_args, sort,
     };
+
+    #[test]
+    fn secrets_are_detected_only_in_the_key() {
+        for name in ["db_PassWord", "secret_id", "ApiToken", "PRIVATE_KEY"] {
+            assert_eq!(
+                super::masked_env(&format!("{name}=abc=xyz")),
+                Some(format!("{name}=••••••"))
+            );
+        }
+        assert_eq!(super::masked_env("MESSAGE=key or token"), None);
+        assert_eq!(super::masked_env("PORT=3000"), None);
+    }
 
     #[test]
     fn containers_updated_clears_confirmation_on_removal_or_start() {

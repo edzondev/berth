@@ -5,6 +5,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         input::Input,
         menu::{DropdownMenu, PopupMenuItem},
+        popover::Popover,
         spinner::Spinner,
         tooltip::Tooltip,
     },
@@ -14,7 +15,7 @@ use gpui_kit::{
 
 use crate::{
     docker::{Container, GroupAction, Level},
-    state::{self, PendingAction, State},
+    state::{self, DiskJob, PendingAction, State, View},
 };
 
 const BAR: u32 = 0x16191f;
@@ -29,8 +30,7 @@ const SPLITTER: f32 = 6.;
 const LIGHT_GRAY: u32 = 0xc8d0de;
 struct SidebarDrag;
 
-// The default GPUI Kit bundle omits Trash. Embed just this additional icon.
-gpui_kit::assets::icon_assets!(ExtraIcons, [Trash]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [Trash, Container, Layers]);
 
 fn row() -> Div {
     div().flex().items_center()
@@ -40,21 +40,35 @@ fn column() -> Div {
     div().flex().flex_col()
 }
 
-fn ghost(label: &'static str, icon: IconName, color: u32) -> Button {
+fn glyph(icon: IconName) -> Icon {
     let mut glyph = Icon::new(icon);
-    if matches!(icon, IconName::Trash)
-        && let Ok(Some(svg)) = ExtraIcons.load("icons/trash.svg")
-    {
+    if let Ok(Some(svg)) = ExtraIcons.load(&icon.path()) {
         glyph = glyph.data(&svg);
     }
+    glyph
+}
+
+fn ghost(label: &'static str, icon: IconName, color: u32) -> Button {
     Button::new(label)
         .ghost()
         .small()
         .w(px(30.))
         .px_0()
-        .icon(glyph.text_color(rgb(color)))
+        .icon(glyph(icon).text_color(rgb(color)))
         .accessibility_label(label)
         .tooltip(label)
+}
+
+fn size_text(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.1} GB", bytes as f64 / 1_000_000_000.)
+    } else {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.)
+    }
+}
+
+fn size_label(bytes: Option<u64>) -> String {
+    bytes.map_or_else(|| "—".into(), size_text)
 }
 
 fn dot(color: u32, solid: bool) -> Div {
@@ -131,6 +145,11 @@ impl State {
     }
 
     fn toolbar(&self, cx: &Context<Self>) -> Div {
+        let refresh_label = match self.view {
+            View::Containers => "Actualizar contenedores",
+            View::Images => "Actualizar imágenes",
+            View::Volumes => "Actualizar volúmenes",
+        };
         row()
             .h(px(64.))
             .flex_none()
@@ -171,7 +190,7 @@ impl State {
                         .ghost()
                         .size(px(32.))
                         .px_0()
-                        .accessibility_label("Actualizar contenedores")
+                        .accessibility_label(refresh_label)
                         .child({
                             let icon = Icon::new(IconName::RefreshCw).size(px(16.));
                             if self.refreshing.is_some() {
@@ -190,10 +209,11 @@ impl State {
                                 icon.text_color(rgb(MUTED)).into_any_element()
                             }
                         })
-                        .tooltip("Actualizar contenedores")
+                        .tooltip(refresh_label)
                         .disabled(
                             self.connection.is_err()
                                 || self.engine_busy
+                                || (self.view != View::Containers && self.disk_job.is_some())
                                 || self.refreshing.is_some(),
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
@@ -209,6 +229,7 @@ impl State {
         };
         let id = item.id.clone();
         ghost(label, icon, color)
+            .w(px(24.))
             .disabled(self.engine_busy)
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
@@ -257,6 +278,144 @@ impl State {
         buttons
     }
 
+    fn delete_control(&self, id: &str, cx: &Context<Self>) -> Div {
+        let prune = id.is_empty();
+        let disabled = self.engine_busy
+            || self.connection.is_err()
+            || (self.view != View::Containers && self.disk_job.is_some());
+        let id = id.to_owned();
+        let controls = row().flex_none().justify_end();
+        if self.confirm_delete.as_ref() == Some(&id) {
+            return controls
+                .child(
+                    Button::new("remove")
+                        .ghost()
+                        .small()
+                        .px_1()
+                        .child(div().text_color(rgb(RED)).child(if prune {
+                            "Limpiar"
+                        } else {
+                            "Borrar"
+                        }))
+                        .tooltip("Confirmar eliminación")
+                        .disabled(disabled)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.confirm_removal(&id, cx);
+                        })),
+                )
+                .child(
+                    Button::new("cancel")
+                        .ghost()
+                        .small()
+                        .px_2()
+                        .label("×")
+                        .tooltip("Cancelar")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.confirm_delete = None;
+                            cx.notify();
+                        })),
+                );
+        }
+        let button = if prune {
+            let tip = if self.view == View::Images {
+                "Solo imágenes sin etiqueta y sin uso"
+            } else {
+                "Todos los volúmenes sin uso, incluidos los que tienen nombre"
+            };
+            Button::new("prune")
+                .ghost()
+                .small()
+                .px_1()
+                .label("Limpiar sin usar")
+                .tooltip(tip)
+        } else {
+            ghost("Eliminar", IconName::Trash, MUTED)
+        };
+        controls.child(button.disabled(disabled).on_click(cx.listener(
+            move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.confirm_delete = Some(id.clone());
+                this.focus.focus(window, cx);
+                cx.notify();
+            },
+        )))
+    }
+
+    fn info_button(&self, id: &str, cx: &Context<Self>) -> Popover {
+        let open = self.inspecting.as_deref() == Some(id);
+        let id = id.to_owned();
+        let state = cx.weak_entity();
+        Popover::new("inspection")
+            .open(open)
+            .w(px(360.))
+            .bg(rgb(BAR))
+            .trigger(ghost("Inspeccionar", IconName::Info, MUTED).w(px(24.)))
+            .on_open_change(move |open, _, cx| {
+                cx.stop_propagation();
+                let _ = state.update(cx, |this, cx| this.inspect(&id, *open, cx));
+            })
+            .when(open, |popup| popup.child(self.inspection_panel(cx)))
+    }
+
+    fn inspection_panel(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let mut content = column()
+            .id("inspect-content")
+            .max_h(px(340.))
+            .overflow_y_scroll()
+            .gap_1()
+            .font_family("Consolas")
+            .text_size(px(12.))
+            .text_color(rgb(LIGHT_GRAY))
+            .cursor_default()
+            .on_click(|_, _, cx| cx.stop_propagation());
+        let Some(data) = &self.inspection else {
+            return content.child("Inspeccionando…");
+        };
+        for (title, values) in [
+            ("Puertos", &data.ports),
+            ("Entorno", &data.env),
+            ("Montajes", &data.mounts),
+        ] {
+            content = content.child(
+                div()
+                    .flex_none()
+                    .py_1()
+                    .text_color(rgb(MUTED))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            );
+            if values.is_empty() {
+                content = content.child("—");
+            }
+            for (i, value) in values.iter().enumerate() {
+                let line = div().flex_none().w_full();
+                if title == "Entorno"
+                    && let Some(mask) = state::masked_env(value)
+                {
+                    let visible = self.revealed.contains(&i);
+                    content = content.child(
+                        line.id(("secret", i))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(rgb(LINE)))
+                            .child(if visible { value.clone() } else { mask })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if !this.revealed.remove(&i) {
+                                    this.revealed.insert(i);
+                                }
+                                cx.notify();
+                            })),
+                    );
+                } else {
+                    content = content.child(line.child(value.clone()));
+                }
+            }
+        }
+        content
+    }
+
     fn item_actions(&self, item: &Container, cx: &Context<Self>) -> impl IntoElement + use<> {
         let id = item.id.clone();
         let actions = row()
@@ -279,10 +438,15 @@ impl State {
                 .tooltip(move |window, cx| Tooltip::new(label).build(window, cx));
         }
         let actions = actions.justify_end();
+        if self.confirm_delete.as_ref() == Some(&id) && !item.running {
+            return actions.child(self.delete_control(&id, cx));
+        }
+        let actions = actions.when(!self.compact(), |d| d.child(self.info_button(&id, cx)));
         if item.running {
             actions
                 .child(
                     ghost("Abrir shell", IconName::SquareTerminal, LIGHT_GRAY)
+                        .w(px(24.))
                         .disabled(self.engine_busy)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -291,49 +455,10 @@ impl State {
                 )
                 .child(self.action_button(item, GroupAction::Restart, cx))
                 .child(self.action_button(item, GroupAction::Stop, cx))
-        } else if self.confirm_delete.as_deref() == Some(&id) {
-            actions
-                .child(
-                    Button::new("remove")
-                        .ghost()
-                        .small()
-                        .px_1()
-                        .child(div().text_color(rgb(RED)).child("Borrar"))
-                        .tooltip("Confirmar eliminación")
-                        .disabled(self.engine_busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.run_one(&id, PendingAction::Removing, cx);
-                        })),
-                )
-                .child(
-                    Button::new("cancel")
-                        .ghost()
-                        .small()
-                        .px_2()
-                        .label("×")
-                        .tooltip("Cancelar")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.confirm_delete = None;
-                            cx.notify();
-                        })),
-                )
         } else {
             actions
                 .child(self.action_button(item, GroupAction::Start, cx))
-                .child(
-                    ghost("Eliminar", IconName::Trash, MUTED)
-                        .disabled(self.engine_busy)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            if !this.engine_busy && !this.pending_actions.contains_key(&id) {
-                                this.confirm_delete = Some(id.clone());
-                                this.focus.focus(window, cx);
-                                cx.notify();
-                            }
-                        })),
-                )
+                .child(self.delete_control(&id, cx))
         }
     }
 
@@ -696,7 +821,7 @@ impl State {
         panel.child(header).child(filters).child(list)
     }
 
-    fn sidebar(&self, cx: &Context<Self>) -> Div {
+    fn container_list(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let mut list = column()
             .id("containers")
             .flex_1()
@@ -789,6 +914,205 @@ impl State {
                     }),
             );
         }
+        list
+    }
+
+    fn tabs(&self, cx: &Context<Self>) -> Div {
+        let mut tabs = row().gap_2().h(px(28.));
+        for (view, title, icon) in [
+            (View::Containers, "Contenedores", IconName::Container),
+            (View::Images, "Imágenes", IconName::Layers),
+            (View::Volumes, "Volúmenes", IconName::HardDrive),
+        ] {
+            let active = self.view == view;
+            let color = if active { 0xf2f4fa } else { MUTED };
+            if !self.compact() && view != View::Containers {
+                tabs = tabs.child("·");
+            }
+            tabs = tabs.child(
+                row()
+                    .id(title)
+                    .h_full()
+                    .cursor_pointer()
+                    .text_color(rgb(color))
+                    .hover(|d| d.text_color(rgb(0xf2f4fa)))
+                    .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .when(self.compact(), |d| {
+                        d.w(px(30.))
+                            .justify_center()
+                            .rounded_md()
+                            .when(active, |d| d.bg(rgb(LINE)))
+                            .child(glyph(icon).size(px(16.)).text_color(rgb(color)))
+                            .tooltip(move |window, cx| Tooltip::new(title).build(window, cx))
+                    })
+                    .when(!self.compact(), |d| d.child(title))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.switch_view(view, window, cx)),
+                    ),
+            );
+        }
+        tabs
+    }
+
+    fn summary(&self, cx: &Context<Self>) -> Div {
+        let bar = row().text_size(px(12.)).h(px(28.));
+        if self.view == View::Containers {
+            return bar
+                .child(div().flex_1().truncate().child(self.counts()))
+                .when(!self.compact(), |d| {
+                    d.child(metric(30., "CPU"))
+                        .child(metric(76., "RAM"))
+                        .child(div().flex_none().w(px(ACTIONS)))
+                });
+        }
+        let (count, kind) = if self.view == View::Images {
+            (
+                self.images.len(),
+                if self.images.len() == 1 {
+                    "imagen"
+                } else {
+                    "imágenes"
+                },
+            )
+        } else {
+            (
+                self.volumes.len(),
+                if self.volumes.len() == 1 {
+                    "volumen"
+                } else {
+                    "volúmenes"
+                },
+            )
+        };
+        let summary =
+            if self.connection.is_err() || (count == 0 && self.disk_job == Some(DiskJob::Load)) {
+                "—".to_string()
+            } else {
+                let size = size_label(self.disk_size);
+                if self.compact() {
+                    format!("{count} · {size}")
+                } else {
+                    format!("{count} {kind} · {size}")
+                }
+            };
+        bar.child(div().flex_1().truncate().child(summary))
+            .when(self.connection.is_ok(), |d| {
+                if self.disk_job == Some(DiskJob::Prune(self.view)) {
+                    d.child(Spinner::new().small().color(rgb(RED).into()))
+                } else {
+                    d.child(self.delete_control("", cx))
+                }
+            })
+    }
+
+    fn disk_row(&self, index: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let (id, label, size, in_use) = if self.view == View::Images {
+            let image = &self.images[index];
+            let name = image
+                .tags
+                .first()
+                .cloned()
+                .unwrap_or_else(|| format!("<none> · {}", image.short_id()));
+            (&image.id, name, Some(image.size), image.in_use)
+        } else {
+            let volume = &self.volumes[index];
+            (
+                &volume.name,
+                volume.name.clone(),
+                volume.size,
+                volume.in_use,
+            )
+        };
+        let removing = matches!(&self.disk_job, Some(DiskJob::Remove(view, key)) if *view == self.view && key == id);
+        let tip = SharedString::from(label.clone());
+        row()
+            .id(SharedString::from(id.clone()))
+            .h(px(48.))
+            .w_full()
+            .pl_3()
+            .pr_2()
+            .gap_2()
+            .hover(|d| d.bg(rgb(0x202630)))
+            .child(
+                div()
+                    .id("name")
+                    .flex_1()
+                    .truncate()
+                    .child(label)
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+            )
+            .when(in_use, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .rounded_md()
+                        .px_1()
+                        .py(px(2.))
+                        .bg(rgb(0x21262e))
+                        .text_color(rgb(MUTED))
+                        .text_size(px(11.))
+                        .child("en uso"),
+                )
+            })
+            .child(metric(66., size_label(size)).text_color(rgb(LIGHT_GRAY)))
+            .when(in_use, |d| d.child(div().w(px(30.)).flex_none()))
+            .when(!in_use, |d| {
+                if removing {
+                    d.child(
+                        row()
+                            .id("removing")
+                            .w(px(30.))
+                            .justify_center()
+                            .flex_none()
+                            .child(Spinner::new().small().color(rgb(RED).into()))
+                            .tooltip(|window, cx| Tooltip::new("Eliminando…").build(window, cx)),
+                    )
+                } else {
+                    d.child(self.delete_control(id, cx))
+                }
+            })
+    }
+
+    fn disk_list(&self, cx: &Context<Self>) -> AnyElement {
+        let images = self.view == View::Images;
+        if self.disk_indices.is_empty() {
+            let message = if self.disk_job.is_some() {
+                "Cargando…"
+            } else if !self.query.is_empty() {
+                "Sin coincidencias"
+            } else if images {
+                "Sin imágenes"
+            } else {
+                "Sin volúmenes"
+            };
+            return div()
+                .mt_8()
+                .text_center()
+                .text_color(rgb(MUTED))
+                .child(message)
+                .into_any_element();
+        }
+        uniform_list(
+            if images { "images" } else { "volumes" },
+            self.disk_indices.len(),
+            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|i| this.disk_row(this.disk_indices[i], cx))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .into_any_element()
+    }
+
+    fn sidebar(&self, cx: &Context<Self>) -> Div {
+        let message = self
+            .error
+            .as_ref()
+            .map(|s| (RED, s))
+            .or_else(|| self.notice.as_ref().map(|(s, _)| (GREEN, s)));
         column()
             .w(px(self.sidebar_width))
             .overflow_hidden()
@@ -801,38 +1125,29 @@ impl State {
                     .gap_1()
                     .flex_none()
                     .h(px(76.))
-                    .pl_5()
+                    .pl_4()
                     .pr_3()
                     .text_color(rgb(MUTED))
-                    .child(
-                        row()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_size(px(16.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xf2f4fa))
-                                    .child("Contenedores"),
-                            )
-                            .when(!self.compact(), |d| {
-                                d.child(metric(30., "CPU"))
-                                    .child(metric(76., "RAM"))
-                                    .child(div().flex_none().w(px(ACTIONS)))
-                            }),
-                    )
-                    .child(div().truncate().text_size(px(12.)).child(self.counts())),
+                    .child(self.tabs(cx))
+                    .child(self.summary(cx)),
             )
-            .when_some(self.error.clone(), |d, error| {
+            .when_some(message, |d, (color, text)| {
                 d.child(
                     div()
                         .px_4()
                         .py_2()
-                        .text_color(rgb(RED))
-                        .child(error.chars().take(180).collect::<String>()),
+                        .text_size(px(12.))
+                        .text_color(rgb(color))
+                        .child(text.chars().take(180).collect::<String>()),
                 )
             })
-            .child(list)
+            .child(
+                if self.view == View::Containers || self.connection.is_err() {
+                    self.container_list(cx).into_any_element()
+                } else {
+                    self.disk_list(cx)
+                },
+            )
     }
 }
 
@@ -906,5 +1221,18 @@ impl gpui_kit::Render for crate::state::State {
                     )
                     .child(self.log_panel(cx)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{size_label, size_text};
+
+    #[test]
+    fn decimal_sizes_and_unknown_usage() {
+        assert_eq!(size_text(0), "0.0 MB");
+        assert_eq!(size_text(999_999), "1.0 MB");
+        assert_eq!(size_text(1_500_000_000), "1.5 GB");
+        assert_eq!(size_label(None), "—");
     }
 }

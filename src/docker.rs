@@ -1,13 +1,23 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use crate::bridge::Bridge;
 use async_channel::{Receiver, Sender};
 use bollard::{
     API_DEFAULT_VERSION, Docker,
+    errors::Error,
     models::{
-        ContainerCpuStats, ContainerStatsResponse, ContainerSummary, ContainerSummaryStateEnum,
+        ContainerCpuStats, ContainerInspectResponse, ContainerStatsResponse, ContainerSummary,
+        ContainerSummaryStateEnum,
     },
-    query_parameters::{ListContainersOptions, LogsOptions, RemoveContainerOptions, StatsOptions},
+    query_parameters::{
+        DataUsageOptions, ListContainersOptions, ListImagesOptions, ListVolumesOptions,
+        LogsOptions, PruneImagesOptions, PruneVolumesOptions, RemoveContainerOptions,
+        RemoveImageOptions, RemoveVolumeOptions, StatsOptions,
+    },
 };
 use futures_util::{StreamExt, stream};
 use tokio::{
@@ -43,6 +53,12 @@ pub enum Command {
     StartEngine,
     StopEngine,
     Refresh,
+    LoadDisk,
+    RemoveImage(String),
+    RemoveVolume(String),
+    PruneImages,
+    PruneVolumes,
+    Inspect(String),
     Start(String),
     Stop(String),
     Restart(String),
@@ -61,6 +77,16 @@ pub enum Command {
 pub enum Event {
     ConnectionChanged(Result<&'static str, &'static str>, Option<String>),
     EngineFinished(Option<String>),
+    DiskUpdated {
+        images: Vec<ImageRow>,
+        volumes: Vec<VolumeRow>,
+    },
+    DiskFreed {
+        reclaimed: u64,
+    },
+    DiskError(String),
+    Inspected(Inspection),
+    InspectError(String, String),
     ContainersUpdated {
         items: Vec<Container>,
         finished: Vec<String>,
@@ -69,6 +95,311 @@ pub enum Event {
     LogsBatch(Vec<RawLogLine>),
     StatsUpdated(HashMap<String, Metrics>),
     ActionError(String, String),
+}
+
+#[derive(Default)]
+pub struct ImageRow {
+    pub id: String,
+    pub tags: Vec<String>,
+    pub size: u64,
+    pub created: i64,
+    pub in_use: bool,
+}
+
+impl ImageRow {
+    pub fn short_id(&self) -> &str {
+        let id = self.id.trim_start_matches("sha256:");
+        id.get(..12).unwrap_or(id)
+    }
+}
+
+pub struct VolumeRow {
+    pub name: String,
+    pub size: Option<u64>,
+    pub in_use: bool,
+}
+
+pub struct Inspection {
+    pub id: String,
+    pub ports: Vec<String>,
+    pub env: Vec<String>,
+    pub mounts: Vec<String>,
+}
+
+fn inspection(id: String, data: ContainerInspectResponse) -> Inspection {
+    let mut ports = Vec::new();
+    for (private, bindings) in data
+        .network_settings
+        .and_then(|n| n.ports)
+        .unwrap_or_default()
+    {
+        let bindings = bindings.unwrap_or_default();
+        if bindings.is_empty() {
+            ports.push(private);
+            continue;
+        }
+        for binding in bindings {
+            let host = match binding.host_ip.as_deref() {
+                None | Some("") => "0.0.0.0".to_owned(),
+                Some(ip) if ip.contains(':') => format!("[{ip}]"),
+                Some(ip) => ip.to_owned(),
+            };
+            let public = binding.host_port.as_deref().unwrap_or("—");
+            ports.push(format!("{host}:{public} → {private}"));
+        }
+    }
+    ports.sort();
+    let mut env = data.config.and_then(|c| c.env).unwrap_or_default();
+    env.sort();
+    let mounts = data
+        .mounts
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| {
+            let source = m.source.or(m.name).unwrap_or_else(|| "—".into());
+            let target = m.destination.unwrap_or_default();
+            let mode = if m.rw == Some(true) { "rw" } else { "ro" };
+            format!("{source} → {target} ({mode})")
+        })
+        .collect();
+    Inspection {
+        id,
+        ports,
+        env,
+        mounts,
+    }
+}
+
+#[derive(Default)]
+struct References {
+    images: HashSet<String>,
+    volumes: HashSet<String>,
+}
+
+impl References {
+    fn update(&mut self, items: &[ContainerSummary]) {
+        self.images.clear();
+        self.volumes.clear();
+        for item in items {
+            if let Some(id) = &item.image_id {
+                self.images.insert(id.clone());
+            }
+            for mount in item.mounts.iter().flatten() {
+                if let Some(name) = &mount.name {
+                    self.volumes.insert(name.clone());
+                }
+            }
+        }
+    }
+
+    fn mark(&self, images: &mut [ImageRow], volumes: &mut [VolumeRow]) {
+        for image in images {
+            image.in_use |= self.images.contains(&image.id);
+        }
+        for volume in volumes {
+            volume.in_use |= self.volumes.contains(&volume.name);
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Totals {
+    images: u64,
+    volumes: Option<u64>,
+}
+
+struct Disk {
+    images: Vec<ImageRow>,
+    volumes: Vec<VolumeRow>,
+    totals: Totals,
+}
+
+async fn load_disk(client: &Docker) -> Result<Disk, Error> {
+    // API 1.57 returns untyped Items only with verbose=true. Older daemons
+    // can omit either section, so keep the regular listings as a fallback.
+    let usage = client
+        .df(Some(DataUsageOptions {
+            verbose: true,
+            ..Default::default()
+        }))
+        .await
+        .unwrap_or_default();
+    let image_usage = usage.image_usage.unwrap_or_default();
+    let volume_usage = usage.volume_usage.unwrap_or_default();
+    let mut images: Vec<ImageRow> = if let Some(items) = image_usage.items {
+        items
+            .into_iter()
+            .filter_map(|item| {
+                Some(ImageRow {
+                    id: item.get("Id")?.as_str()?.to_owned(),
+                    tags: item
+                        .get("RepoTags")
+                        .and_then(|v| v.as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|tag| tag.as_str().map(str::to_owned))
+                        .collect(),
+                    size: item.get("Size")?.as_u64()?,
+                    created: item
+                        .get("Created")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or_default(),
+                    in_use: item
+                        .get("Containers")
+                        .and_then(|v| v.as_u64())
+                        .is_some_and(|n| n > 0),
+                })
+            })
+            .collect()
+    } else {
+        client
+            .list_images(None::<ListImagesOptions>)
+            .await?
+            .into_iter()
+            .map(|item| ImageRow {
+                id: item.id,
+                tags: item.repo_tags,
+                size: item.size.max(0) as u64,
+                created: item.created,
+                in_use: item.containers > 0,
+            })
+            .collect()
+    };
+    for image in &mut images {
+        image.tags.retain(|s| !s.is_empty() && s != "<none>:<none>");
+    }
+    let mut volumes: Vec<VolumeRow> = if let Some(items) = volume_usage.items {
+        items
+            .into_iter()
+            .filter_map(|item| {
+                let usage = &item["UsageData"];
+                Some(VolumeRow {
+                    name: item.get("Name")?.as_str()?.to_owned(),
+                    size: usage.get("Size").and_then(|v| v.as_u64()),
+                    in_use: usage
+                        .get("RefCount")
+                        .and_then(|v| v.as_u64())
+                        .is_some_and(|n| n > 0),
+                })
+            })
+            .collect()
+    } else {
+        client
+            .list_volumes(None::<ListVolumesOptions>)
+            .await?
+            .volumes
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| VolumeRow {
+                name: v.name,
+                size: None,
+                in_use: false,
+            })
+            .collect()
+    };
+    sort_images(&mut images);
+    volumes.sort_by_key(|v| std::cmp::Reverse(v.size));
+    let totals = Totals {
+        images: image_usage
+            .total_size
+            .and_then(|n| n.try_into().ok())
+            .unwrap_or_else(|| images.iter().map(|i| i.size).sum()),
+        volumes: volume_usage
+            .total_size
+            .and_then(|n| n.try_into().ok())
+            .or_else(|| volumes.iter().map(|v| v.size).sum()),
+    };
+    Ok(Disk {
+        images,
+        volumes,
+        totals,
+    })
+}
+
+fn sort_images(images: &mut [ImageRow]) {
+    images.sort_by_key(|i| std::cmp::Reverse((i.size, i.created)));
+}
+
+enum Completed {
+    Container(String, Result<(), String>),
+    Disk(Disk, Option<u64>),
+    Notify(Event),
+}
+
+async fn disk_action(
+    client: &Docker,
+    command: Command,
+    before: Totals,
+) -> Result<Completed, Error> {
+    let pruned = match &command {
+        Command::LoadDisk => None,
+        Command::RemoveImage(id) => {
+            let options = RemoveImageOptions {
+                force: false,
+                ..Default::default()
+            };
+            client.remove_image(id, Some(options), None).await?;
+            None
+        }
+        Command::RemoveVolume(name) => {
+            client
+                .remove_volume(name, Some(RemoveVolumeOptions { force: false }))
+                .await?;
+            None
+        }
+        Command::PruneImages => {
+            let options = PruneImagesOptions {
+                filters: Some(HashMap::from([("dangling".into(), vec!["true".into()])])),
+            };
+            client.prune_images(Some(options)).await?.space_reclaimed
+        }
+        Command::PruneVolumes => {
+            let options = PruneVolumesOptions {
+                filters: Some(HashMap::from([("all".into(), vec!["true".into()])])),
+            };
+            client.prune_volumes(Some(options)).await?.space_reclaimed
+        }
+        _ => unreachable!(),
+    };
+    // DELETE has no SpaceReclaimed field. Compare daemon totals to avoid
+    // counting shared image layers as freed space.
+    let disk = load_disk(client).await?;
+    let reclaimed = match command {
+        Command::RemoveImage(_) => Some(before.images.saturating_sub(disk.totals.images)),
+        Command::RemoveVolume(_) => before
+            .volumes
+            .zip(disk.totals.volumes)
+            .map(|(old, new)| old.saturating_sub(new)),
+        Command::PruneImages | Command::PruneVolumes => {
+            Some(pruned.unwrap_or_default().max(0) as u64)
+        }
+        _ => None,
+    };
+    Ok(Completed::Disk(disk, reclaimed))
+}
+
+async fn resource_action(client: Docker, command: Command, before: Totals) -> Completed {
+    let limit = Duration::from_secs(60);
+    let client = client.with_timeout(limit);
+    let expired = "Docker no respondió en 60 s";
+    if let Command::Inspect(id) = command {
+        return Completed::Notify(
+            match timeout(limit, client.inspect_container(&id, None)).await {
+                Ok(Ok(data)) => Event::Inspected(inspection(id, data)),
+                Ok(Err(e)) => Event::InspectError(id, e.to_string()),
+                Err(_) => Event::InspectError(id, expired.into()),
+            },
+        );
+    }
+    let error = match timeout(limit, disk_action(&client, command, before)).await {
+        Ok(Ok(done)) => return done,
+        Ok(Err(Error::DockerResponseServerError {
+            status_code: 409, ..
+        })) => "está en uso".into(),
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => expired.into(),
+    };
+    Completed::Notify(Event::DiskError(error))
 }
 
 #[derive(Default, Debug)]
@@ -425,6 +756,10 @@ async fn session(
     let mut stopped = std::collections::HashSet::<String>::new();
     let mut batch = Vec::with_capacity(100);
     let mut actions = JoinSet::new();
+    let mut references = References::default();
+    let mut totals = Totals::default();
+    let mut listed = false;
+    let mut disk_requested = false;
     let mut samples = JoinSet::new();
     let mut listings = JoinSet::new();
     let mut previous = HashMap::new();
@@ -432,6 +767,10 @@ async fn session(
     let mut manual_refresh = false;
     let mut finished = Vec::new();
     loop {
+        if disk_requested && listed {
+            disk_requested = false;
+            actions.spawn(resource_action(client.clone(), Command::LoadDisk, totals));
+        }
         if (refresh || manual_refresh) && listings.is_empty() {
             refresh = false;
             // An earlier poll may still be in flight when the user clicks Refresh.
@@ -460,6 +799,10 @@ async fn session(
                 Err(_) => return None,
                 Ok(command @ (Command::StartEngine | Command::StopEngine)) => return Some(command),
                 Ok(Command::Refresh) => manual_refresh = true,
+                Ok(Command::LoadDisk) => disk_requested = true,
+                Ok(cmd @ (Command::RemoveImage(_) | Command::RemoveVolume(_) | Command::PruneImages | Command::PruneVolumes | Command::Inspect(_))) => {
+                    actions.spawn(resource_action(client.clone(), cmd, totals));
+                }
                 Ok(Command::SubscribeLogs { id, name }) => streams.subscribe(&client, id, name, &tx, None),
                 Ok(Command::UnsubscribeLogs(id)) => {
                     streams.cancel(&id);
@@ -487,13 +830,26 @@ async fn session(
             }
             _ = flush.tick(), if !batch.is_empty() => flush_now = true,
             result = actions.join_next(), if !actions.is_empty() => {
-                let Some(Ok((id, result))) = result else { return None };
-                if let Err(error) = result {
-                    let _ = events.send(Event::ActionError(id, error)).await;
-                } else {
-                    finished.push(id);
+                let Some(Ok(result)) = result else { return None };
+                match result {
+                    Completed::Container(id, result) => {
+                        if let Err(error) = result {
+                            let _ = events.send(Event::ActionError(id, error)).await;
+                        } else {
+                            finished.push(id);
+                        }
+                        refresh = true;
+                    }
+                    Completed::Disk(mut disk, reclaimed) => {
+                        totals = disk.totals;
+                        references.mark(&mut disk.images, &mut disk.volumes);
+                        let _ = events.send(Event::DiskUpdated { images: disk.images, volumes: disk.volumes }).await;
+                        if let Some(reclaimed) = reclaimed {
+                            let _ = events.send(Event::DiskFreed { reclaimed }).await;
+                        }
+                    }
+                    Completed::Notify(event) => { let _ = events.send(event).await; }
                 }
-                refresh = true;
             }
             result = samples.join_next(), if !samples.is_empty() => {
                 if let Some(Ok((metrics, counters))) = result {
@@ -503,6 +859,8 @@ async fn session(
             }
             result = listings.join_next(), if !listings.is_empty() => {
                 let Some(Ok(Some((items, done, manual)))) = result else { return None };
+                listed = true;
+                references.update(&items);
                 let items: Vec<_> = items.into_iter().filter_map(container).collect();
                 // A stopped container closes its stream. Follow new output on restart.
                 for item in &items {
@@ -530,7 +888,7 @@ async fn session(
     }
 }
 
-async fn act(client: Docker, command: Command) -> (String, Result<(), String>) {
+async fn act(client: Docker, command: Command) -> Completed {
     let client = client.with_timeout(Duration::from_secs(60));
     let (id, result) = match command {
         Command::Start(id) => (
@@ -553,7 +911,7 @@ async fn act(client: Docker, command: Command) -> (String, Result<(), String>) {
         }
         _ => unreachable!(),
     };
-    (id, result.map_err(|e| e.to_string()))
+    Completed::Container(id, result.map_err(|e| e.to_string()))
 }
 
 // One-shot responses often omit precpu_stats. Keep the previous counters per ID.
@@ -638,6 +996,113 @@ async fn sample(
 mod tests {
     use super::*;
     use bollard::models::{ContainerCpuUsage, ContainerMemoryStats, PortSummary};
+
+    #[test]
+    fn stopped_containers_protect_images_and_named_volumes() {
+        let mut refs = References::default();
+        refs.update(&[ContainerSummary {
+            state: Some(ContainerSummaryStateEnum::EXITED),
+            image_id: Some("sha256:abc".into()),
+            mounts: Some(vec![bollard::models::MountPoint {
+                name: Some("data".into()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }]);
+        let mut images = [
+            ImageRow {
+                id: "sha256:abc".into(),
+                ..Default::default()
+            },
+            ImageRow::default(),
+        ];
+        let mut volumes = [VolumeRow {
+            name: "data".into(),
+            size: None,
+            in_use: false,
+        }];
+        refs.mark(&mut images, &mut volumes);
+        assert!(images[0].in_use && volumes[0].in_use);
+        assert!(!images[1].in_use);
+    }
+
+    #[test]
+    fn largest_images_first() {
+        let mut images = [123, 500, 0, 234].map(|size| ImageRow {
+            size,
+            ..Default::default()
+        });
+        sort_images(&mut images);
+        assert_eq!(images.map(|i| i.size), [500, 234, 123, 0]);
+    }
+
+    #[tokio::test]
+    async fn container_polls_and_refresh_do_not_request_df() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let server = TcpListener::bind("127.0.0.1:0").await.expect("mock socket");
+        let host = format!("http://{}", server.local_addr().expect("mock address"));
+        let client = Docker::connect_with_http(&host, 5, API_DEFAULT_VERSION).expect("client");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let mock = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = server.accept().await {
+                let mut buffer = [0; 2048];
+                let n = socket.read(&mut buffer).await.expect("request");
+                let request = String::from_utf8_lossy(&buffer[..n]);
+                let body = if request.contains("/system/df") {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    assert!(request.contains("verbose=true"));
+                    r#"{"ImageUsage":{"Items":[{"Id":"sha256:1","Size":23}]},"VolumeUsage":{"Items":[{"Name":"db","UsageData":{"Size":42,"RefCount":1}},{"Name":"temp","UsageData":{"Size":-1}}]}}"#
+                } else {
+                    assert!(request.contains("/containers/json"));
+                    "[]"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("response");
+            }
+        });
+        let (tx, commands) = async_channel::unbounded();
+        let (events, rx) = async_channel::unbounded();
+        let worker = tokio::spawn(async move { session(client, &commands, &events).await });
+        timeout(Duration::from_secs(6), async {
+            let mut polls = 0;
+            while polls < 2 {
+                if let Event::ContainersUpdated { .. } = rx.recv().await.expect("container event") {
+                    polls += 1;
+                    if polls == 1 {
+                        tx.send(Command::Refresh).await.expect("refresh");
+                    }
+                }
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            tx.send(Command::LoadDisk).await.expect("load");
+            while let Ok(event) = rx.recv().await {
+                if let Event::DiskUpdated { images, volumes } = event {
+                    assert_eq!(calls.load(Ordering::SeqCst), 1);
+                    assert_eq!(images[0].size, 23);
+                    assert_eq!(volumes[0].size, Some(42));
+                    assert!(volumes[0].in_use);
+                    assert_eq!(volumes[1].size, None);
+                    return;
+                }
+            }
+            panic!("missing disk update");
+        })
+        .await
+        .expect("mock Docker timed out");
+        worker.abort();
+        mock.abort();
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "Requires WSL2 with Docker, a running container emitting logs and a free pipe"]
