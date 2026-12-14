@@ -14,6 +14,7 @@ use gpui_kit::{
 };
 
 use crate::{
+    consts::STANDALONE,
     docker::{Container, GroupAction, Level},
     state::{self, DiskJob, PendingAction, State, UpdateState, View},
     strings, update,
@@ -335,10 +336,8 @@ impl State {
                             })
                             .tooltip(refresh_label)
                             .disabled(
-                                matches!(
-                                    self.connection,
-                                    Err(strings::ENGINE_OFF | strings::CONNECTING)
-                                ) || self.engine_busy
+                                !self.can_refresh
+                                    || self.engine_busy
                                     || (self.view != View::Containers && self.disk_job.is_some())
                                     || self.refreshing.is_some(),
                             )
@@ -505,10 +504,10 @@ impl State {
         let Some(data) = &self.inspection else {
             return content.child(strings::INSPECTING);
         };
-        for (title, values) in [
-            (strings::PORTS, &data.ports),
-            (strings::ENVIRONMENT, &data.env),
-            (strings::MOUNTS, &data.mounts),
+        for (title, values, mask_secrets) in [
+            (strings::PORTS, &data.ports, false),
+            (strings::ENVIRONMENT, &data.env, true),
+            (strings::MOUNTS, &data.mounts, false),
         ] {
             content = content.child(
                 div()
@@ -523,9 +522,7 @@ impl State {
             }
             for (i, value) in values.iter().enumerate() {
                 let line = div().flex_none().w_full();
-                if title == strings::ENVIRONMENT
-                    && let Some(mask) = state::masked_env(value)
-                {
+                if mask_secrets && let Some(mask) = state::masked_env(value) {
                     let visible = self.revealed.contains(&i);
                     content = content.child(
                         line.id(("secret", i))
@@ -1008,7 +1005,7 @@ impl State {
                             .text_size(px(12.))
                             .child(strings::running_count(state::running(group), group.len())),
                     )
-                    .when(name != strings::STANDALONE, |d| {
+                    .when(name != STANDALONE, |d| {
                         d.child(self.group_actions(group, cx))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1022,7 +1019,7 @@ impl State {
         }
         if empty {
             let can_start = self.connection.is_err() && self.distro.is_some();
-            let message = if matches!(self.connection, Err(strings::WSL_REQUIRED)) {
+            let message = if self.wsl_required {
                 strings::WSL_REQUIRED
             } else if self.can_install {
                 strings::NO_ENGINE

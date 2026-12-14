@@ -10,7 +10,7 @@ use std::{
 use crate::bridge::{Bridge, PIPE, handle_owner_trusted};
 use crate::consts::{
     ENGINE_HOST, ENGINE_POOL_SIZE, ENGINE_TIMEOUT_SECS, INITIAL_RETRY, MAX_RETRY, NS_PER_MS,
-    PIPE_BUSY_RETRY,
+    PIPE_BUSY_RETRY, STANDALONE,
 };
 use crate::strings::{self, WSL_REQUIRED};
 use crate::{strings::UNTRUSTED_PIPE, timestamp};
@@ -40,7 +40,7 @@ use tokio::{
     time::{self, timeout},
 };
 use tower_service::Service;
-use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY};
 
 const POLL: Duration = Duration::from_secs(2);
 
@@ -97,7 +97,13 @@ pub enum Command {
 }
 
 pub enum Event {
-    ConnectionChanged(Result<&'static str, &'static str>, Option<String>, bool),
+    ConnectionChanged {
+        status: Result<&'static str, &'static str>,
+        distro: Option<String>,
+        can_install: bool,
+        can_refresh: bool,
+        wsl_required: bool,
+    },
     InstallProgress(&'static str),
     EngineFinished(Option<String>),
     DiskUpdated {
@@ -464,7 +470,7 @@ fn container(item: ContainerSummary) -> Option<Container> {
         .labels
         .and_then(|mut labels| labels.remove("com.docker.compose.project"))
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| strings::STANDALONE.into());
+        .unwrap_or_else(|| STANDALONE.into());
     Some(Container {
         id,
         name,
@@ -504,25 +510,41 @@ impl<Uri> Service<Uri> for PipeConnector {
                     Err(e) => return Err(e),
                 }
             };
-            if !handle_owner_trusted(&pipe)? {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    UNTRUSTED_PIPE,
-                ));
-            }
+            check_owner(handle_owner_trusted(&pipe))?;
             Ok(TokioIo::new(pipe))
         })
     }
 }
 
-fn permission_denied(error: &Error) -> bool {
+fn check_owner(trusted: io::Result<bool>) -> io::Result<()> {
+    if trusted? {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            UNTRUSTED_PIPE,
+        ))
+    }
+}
+
+fn permission_denied(io: &io::Error) -> bool {
+    io.kind() == io::ErrorKind::PermissionDenied && io.raw_os_error().is_none()
+}
+
+fn check_pipe_access(error: &Error) -> Result<(), &'static str> {
     let mut cause: &(dyn std::error::Error + 'static) = error;
     loop {
         if let Some(io) = cause.downcast_ref::<io::Error>() {
-            return io.kind() == io::ErrorKind::PermissionDenied;
+            if permission_denied(io) {
+                return Err(UNTRUSTED_PIPE);
+            }
+            if io.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+                return Err(strings::ENGINE_UNAVAILABLE);
+            }
+            return Ok(());
         }
         let Some(next) = cause.source() else {
-            return false;
+            return Ok(());
         };
         cause = next;
     }
@@ -532,13 +554,19 @@ async fn validated(client: Result<Docker, Error>) -> Result<Option<Docker>, &'st
     let Ok(client) = client else { return Ok(None) };
     let client = match timeout(POLL, client.clone().negotiate_version()).await {
         Ok(Ok(negotiated)) => negotiated,
-        Ok(Err(e)) if permission_denied(&e) => return Err(UNTRUSTED_PIPE),
-        _ => client,
+        Ok(Err(e)) => {
+            check_pipe_access(&e)?;
+            client
+        }
+        Err(_) => client,
     };
     match timeout(POLL, client.ping()).await {
         Ok(Ok(_)) => Ok(Some(client)),
-        Ok(Err(e)) if permission_denied(&e) => Err(UNTRUSTED_PIPE),
-        _ => Ok(None),
+        Ok(Err(e)) => {
+            check_pipe_access(&e)?;
+            Ok(None)
+        }
+        Err(_) => Ok(None),
     }
 }
 
@@ -634,25 +662,23 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
             }
             connect(bridge).await
         };
-        let status = match &connected {
-            Err(error) => Event::ConnectionChanged(Err(error), bridge.distro(), false),
-            Ok(Some((_, label, distro))) => {
-                Event::ConnectionChanged(Ok(label), distro.clone(), false)
-            }
-            Ok(None) if powered_off => {
-                Event::ConnectionChanged(Err(strings::ENGINE_OFF), bridge.distro(), false)
-            }
-            Ok(None) => Event::ConnectionChanged(
-                Err(if bridge.wsl_available() {
-                    strings::ENGINE_UNAVAILABLE
-                } else {
-                    WSL_REQUIRED
-                }),
-                bridge.distro(),
-                bridge.can_install(),
-            ),
+        let unavailable = !powered_off && matches!(connected, Ok(None));
+        let wsl_required = unavailable && !bridge.wsl_available();
+        let (status, distro) = match &connected {
+            Err(error) => (Err(*error), bridge.distro()),
+            Ok(Some((_, label, distro))) => (Ok(*label), distro.clone()),
+            Ok(None) if powered_off => (Err(strings::ENGINE_OFF), bridge.distro()),
+            Ok(None) if wsl_required => (Err(WSL_REQUIRED), bridge.distro()),
+            Ok(None) => (Err(strings::ENGINE_UNAVAILABLE), bridge.distro()),
         };
-        if events.send(status).await.is_err() {
+        let event = Event::ConnectionChanged {
+            status,
+            distro,
+            can_install: unavailable && bridge.can_install(),
+            can_refresh: !powered_off,
+            wsl_required,
+        };
+        if events.send(event).await.is_err() {
             return;
         }
         if let Some(event) = power_result.take() {
@@ -664,11 +690,13 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
             command = session(client, commands, events).await;
             if command.is_none() {
                 let _ = events
-                    .send(Event::ConnectionChanged(
-                        Err(strings::ENGINE_TIMEOUT),
+                    .send(Event::ConnectionChanged {
+                        status: Err(strings::ENGINE_TIMEOUT),
                         distro,
-                        false,
-                    ))
+                        can_install: false,
+                        can_refresh: true,
+                        wsl_required: false,
+                    })
                     .await;
             } else if distro.is_none() {
                 power_result = Some(Event::EngineFinished(Some(strings::EXTERNAL_ENGINE.into())));
@@ -724,11 +752,13 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
         if !start && result.is_err() {
             // Reset subscriptions before the new session even if dockerd refused to stop.
             let _ = events
-                .send(Event::ConnectionChanged(
-                    Err(strings::RECONNECTING),
-                    bridge.distro(),
-                    false,
-                ))
+                .send(Event::ConnectionChanged {
+                    status: Err(strings::RECONNECTING),
+                    distro: bridge.distro(),
+                    can_install: false,
+                    can_refresh: true,
+                    wsl_required: false,
+                })
                 .await;
         }
         power_result = Some(Event::EngineFinished(result.err()));
@@ -1225,6 +1255,15 @@ mod tests {
         assert!(pipe_name("tcp://localhost:2375").is_none());
     }
 
+    #[test]
+    fn only_an_untrusted_owner_produces_the_connector_denial() {
+        let error = check_owner(Ok(false)).unwrap_err();
+        assert!(permission_denied(&error));
+        assert_eq!(error.to_string(), UNTRUSTED_PIPE);
+        let system = io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
+        assert!(!permission_denied(&check_owner(Err(system)).unwrap_err()));
+    }
+
     #[tokio::test]
     async fn denied_pipe_does_not_fall_back() -> io::Result<()> {
         use tokio::net::windows::named_pipe::ServerOptions;
@@ -1235,7 +1274,7 @@ mod tests {
             .create(&name)?;
         assert!(matches!(
             validated(engine_client(&name)).await,
-            Err(UNTRUSTED_PIPE)
+            Err(strings::ENGINE_UNAVAILABLE)
         ));
         Ok(())
     }

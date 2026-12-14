@@ -10,6 +10,7 @@ use gpui_kit::{
 };
 
 use crate::bridge::system32;
+use crate::consts::STANDALONE;
 use crate::docker::{
     Command, Container, Event, GroupAction, ImageRow, Inspection, Level, Metrics,
     RawLogLine as LogEntry, VolumeRow,
@@ -261,6 +262,8 @@ pub struct State {
     pub refreshing: Option<Instant>,
     pub engine_busy: bool,
     pub can_install: bool,
+    pub can_refresh: bool,
+    pub wsl_required: bool,
     pub install_progress: Option<&'static str>,
     pub distro: Option<String>,
     pub connection: Result<&'static str, &'static str>,
@@ -358,6 +361,8 @@ impl State {
             refreshing: None,
             engine_busy: false,
             can_install: false,
+            can_refresh: false,
+            wsl_required: false,
             install_progress: None,
             distro: None,
             commands,
@@ -577,12 +582,14 @@ impl State {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.connection.is_err() && !self.engine_busy {
+        if !self.can_refresh || self.engine_busy {
+            return;
+        }
+        if self.connection.is_err() {
             let _ = self.commands.try_send(Command::Refresh);
             return;
         }
         if self.refreshing.is_none()
-            && !self.engine_busy
             && (self.view == View::Containers || self.disk_job.is_none())
             && self.commands.try_send(self.view.refresh()).is_ok()
         {
@@ -694,7 +701,7 @@ impl State {
     }
 
     pub fn run_group(&mut self, project: &str, action: GroupAction, cx: &mut Context<Self>) {
-        if self.engine_busy || project == strings::STANDALONE {
+        if self.engine_busy || project == STANDALONE {
             return;
         }
         // Search only changes the rows shown, never the scope of a stack action.
@@ -818,8 +825,16 @@ impl State {
                     self.refresh(cx);
                 }
             }
-            Event::ConnectionChanged(status, distro, can_install) => {
+            Event::ConnectionChanged {
+                status,
+                distro,
+                can_install,
+                can_refresh,
+                wsl_required,
+            } => {
                 self.can_install = can_install;
+                self.can_refresh = can_refresh;
+                self.wsl_required = wsl_required;
                 self.distro = distro;
                 if self.connection.is_ok() && status.is_err() {
                     self.error = None;
@@ -1049,8 +1064,8 @@ fn launch_shell(id: &str, name: &str, distro: Option<&str>) -> std::io::Result<(
 
 fn sort(items: &mut [Container]) {
     items.sort_by(|a, b| {
-        (a.project == strings::STANDALONE, &a.project, &a.name).cmp(&(
-            b.project == strings::STANDALONE,
+        (a.project == STANDALONE, &a.project, &a.name).cmp(&(
+            b.project == STANDALONE,
             &b.project,
             &b.name,
         ))

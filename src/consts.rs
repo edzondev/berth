@@ -1,3 +1,4 @@
+pub const STANDALONE: &str = "standalone";
 pub const INITIAL_RETRY: std::time::Duration = std::time::Duration::from_secs(3);
 pub const MAX_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 pub const WSL_RUNNING: [&str; 3] = ["-l", "--running", "-q"];

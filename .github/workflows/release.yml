@@ -68,7 +68,7 @@ jobs:
           public=$(cat ../assets/update-public-key.hex)
           [[ "$public" =~ ^[0-9a-fA-F]{64}$ ]]
           # Ed25519 SubjectPublicKeyInfo header followed by the raw public key.
-          printf '302a300506032b6570032100%s' "$public" | xxd -r -p > public.der
+          python3 -c 'import sys;sys.stdout.buffer.write(bytes.fromhex(sys.argv[1]))' "302a300506032b6570032100$public" > public.der
           openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey public.der \
             -in checksums.txt -sigfile checksums.txt.sig
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2

@@ -45,7 +45,6 @@ pub const ERROR: &str = "Error";
 pub const LOG_INFO: &str = "INFO";
 pub const LOG_WARN: &str = "WARN";
 pub const LOG_ERROR: &str = "ERROR";
-pub const STANDALONE: &str = "standalone";
 pub const NO_ENGINE: &str = "No Docker engine";
 pub const DISCONNECTED: &str = "Engine disconnected";
 pub const WAITING: &str = "Waiting for Docker Engine…";

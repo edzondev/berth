@@ -53,11 +53,13 @@ fn main() {
             Ok(runtime) => runtime.block_on(docker::run(commands, events)),
             Err(error) => {
                 log_failure(format_args!("Tokio: {error}"));
-                let _ = events.try_send(docker::Event::ConnectionChanged(
-                    Err(strings::TOKIO_UNAVAILABLE),
-                    None,
-                    false,
-                ));
+                let _ = events.try_send(docker::Event::ConnectionChanged {
+                    status: Err(strings::TOKIO_UNAVAILABLE),
+                    distro: None,
+                    can_install: false,
+                    can_refresh: false,
+                    wsl_required: false,
+                });
             }
         }
     });
