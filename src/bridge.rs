@@ -527,7 +527,7 @@ pub(crate) fn pipe_owner_trusted(name: &str) -> io::Result<bool> {
 }
 
 fn instance(name: &str, first: bool) -> io::Result<NamedPipeServer> {
-    let sddl: Vec<u16> = format!("D:P(A;;GA;;;SY)(A;;GA;;;{})\0", current_user_sid()?)
+    let sddl: Vec<u16> = format!("D:P(A;;GA;;;SY)(A;;GRGW;;;{})\0", current_user_sid()?)
         .encode_utf16()
         .collect();
     let mut descriptor = null_mut();
@@ -915,6 +915,7 @@ mod tests {
 
         let name = format!(r"\\.\pipe\berth-test-{}", std::process::id());
         let pipe = instance(&name, true)?;
+        let _second = instance(&name, false)?;
         let mut descriptor = null_mut();
         let mut text = null_mut();
         let mut len = 0;
@@ -959,10 +960,10 @@ mod tests {
         let sddl = sddl.trim_end_matches('\0');
         println!("SDDL: {sddl}");
         let sid = current_user_sid()?;
-        // Windows maps generic all (GA) to file all access (FA) for named pipes.
+        // Windows reports GA as FA and GRGW as 0x12019f for named pipes.
         // Windows prints the built-in local Administrator (RID 500) as the SDDL alias LA.
         let user = if sid.starts_with("S-1-5-21-") && sid.ends_with("-500") { "LA" } else { sid };
-        assert_eq!(sddl, format!("D:P(A;;FA;;;SY)(A;;FA;;;{user})"));
+        assert_eq!(sddl, format!("D:P(A;;FA;;;SY)(A;;0x12019f;;;{user})"));
         Ok(())
     }
 
