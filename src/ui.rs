@@ -62,14 +62,14 @@ fn ghost(label: &'static str, icon: IconName, color: u32) -> Button {
 
 fn size_text(bytes: u64) -> String {
     if bytes >= 1_000_000_000 {
-        format!("{:.1} GB", bytes as f64 / 1_000_000_000.)
+        strings::decimal_size(bytes as f64 / 1_000_000_000., strings::GB)
     } else {
-        format!("{:.1} MB", bytes as f64 / 1_000_000.)
+        strings::decimal_size(bytes as f64 / 1_000_000., strings::MB)
     }
 }
 
 fn size_label(bytes: Option<u64>) -> String {
-    bytes.map_or_else(|| "—".into(), size_text)
+    bytes.map_or_else(|| strings::UNKNOWN.into(), size_text)
 }
 
 fn dot(color: u32, solid: bool) -> Div {
@@ -109,13 +109,13 @@ impl State {
                 .child(div().truncate().child(status))
                 .into_any_element();
         };
-        let label = format!("WSL2 · {distro}");
+        let label = strings::wsl_label(distro);
         let own_engine = distro.eq_ignore_ascii_case(crate::bridge::ENGINE);
         let online = self.connection.is_ok();
         let action = if online {
-            "Apagar motor"
+            strings::POWER_OFF
         } else {
-            "Encender motor"
+            strings::POWER_ON
         };
         let state = cx.weak_entity();
         Button::new("engine-selector")
@@ -123,7 +123,7 @@ impl State {
             .small()
             .max_w(px(235.))
             .accessibility_label(label.clone())
-            .tooltip(format!("{label} · {status}"))
+            .tooltip(strings::detail(&label, status))
             .loading(self.engine_busy)
             .disabled(self.engine_busy)
             .when(!self.engine_busy, |button| button.child(dot(color, true)))
@@ -134,11 +134,11 @@ impl State {
                 let menu = menu.min_w(px(195.)).label(label.clone()).separator();
                 let menu = if own_engine {
                     let state = state.clone();
-                    menu.item(PopupMenuItem::new("Abrir carpeta de Berth").on_click(
-                        move |_, _, cx| {
+                    menu.item(
+                        PopupMenuItem::new(strings::OPEN_FOLDER).on_click(move |_, _, cx| {
                             let _ = state.update(cx, |this, cx| this.open_folder(cx));
-                        },
-                    ))
+                        }),
+                    )
                 } else {
                     menu
                 };
@@ -266,9 +266,9 @@ impl State {
 
     fn toolbar(&self, cx: &Context<Self>) -> Div {
         let refresh_label = match self.view {
-            View::Containers => "Actualizar contenedores",
-            View::Images => "Actualizar imágenes",
-            View::Volumes => "Actualizar volúmenes",
+            View::Containers => strings::REFRESH_CONTAINERS,
+            View::Images => strings::REFRESH_IMAGES,
+            View::Volumes => strings::REFRESH_VOLUMES,
         };
         row()
             .h(px(64.))
@@ -300,7 +300,7 @@ impl State {
                                 .border_color(rgb(0x393e49))
                                 .text_size(px(11.))
                                 .text_color(rgb(MUTED))
-                                .child("Ctrl K"),
+                                .child(strings::SEARCH_KEYS),
                         ),
                 ),
             )
@@ -347,9 +347,9 @@ impl State {
 
     fn action_button(&self, item: &Container, action: GroupAction, cx: &Context<Self>) -> Button {
         let (label, icon, color) = match action {
-            GroupAction::Start => ("Iniciar", IconName::Play, GREEN),
-            GroupAction::Restart => ("Reiniciar", IconName::RotateCw, 0xabbad0),
-            GroupAction::Stop => ("Detener", IconName::Square, LIGHT_GRAY),
+            GroupAction::Start => (strings::START, IconName::Play, GREEN),
+            GroupAction::Restart => (strings::RESTART_CONTAINER, IconName::RotateCw, 0xabbad0),
+            GroupAction::Stop => (strings::STOP, IconName::Square, LIGHT_GRAY),
         };
         let id = item.id.clone();
         ghost(label, icon, color)
@@ -368,16 +368,21 @@ impl State {
             .ml_auto()
             .on_click(|_, _, cx| cx.stop_propagation());
         for (action, label, icon, color) in [
-            (GroupAction::Start, "Iniciar stack", IconName::Play, GREEN),
+            (
+                GroupAction::Start,
+                strings::START_STACK,
+                IconName::Play,
+                GREEN,
+            ),
             (
                 GroupAction::Restart,
-                "Reiniciar stack",
+                strings::RESTART_STACK,
                 IconName::RotateCw,
                 LIGHT_GRAY,
             ),
             (
                 GroupAction::Stop,
-                "Detener stack",
+                strings::STOP_STACK,
                 IconName::Square,
                 LIGHT_GRAY,
             ),
@@ -417,11 +422,11 @@ impl State {
                         .small()
                         .px_1()
                         .child(div().text_color(rgb(RED)).child(if prune {
-                            "Limpiar"
+                            strings::PRUNE
                         } else {
-                            "Borrar"
+                            strings::DELETE
                         }))
-                        .tooltip("Confirmar eliminación")
+                        .tooltip(strings::CONFIRM_DELETE)
                         .disabled(disabled)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -433,8 +438,8 @@ impl State {
                         .ghost()
                         .small()
                         .px_2()
-                        .label("×")
-                        .tooltip("Cancelar")
+                        .label(strings::CLOSE)
+                        .tooltip(strings::CANCEL)
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
                             this.confirm_delete = None;
@@ -444,18 +449,18 @@ impl State {
         }
         let button = if prune {
             let tip = if self.view == View::Images {
-                "Solo imágenes sin etiqueta y sin uso"
+                strings::PRUNE_IMAGES
             } else {
-                "Todos los volúmenes sin uso, incluidos los que tienen nombre"
+                strings::PRUNE_VOLUMES
             };
             Button::new("prune")
                 .ghost()
                 .small()
                 .px_1()
-                .label("Limpiar sin usar")
+                .label(strings::PRUNE_UNUSED)
                 .tooltip(tip)
         } else {
-            ghost("Eliminar", IconName::Trash, MUTED)
+            ghost(strings::REMOVE, IconName::Trash, MUTED)
         };
         controls.child(button.disabled(disabled).on_click(cx.listener(
             move |this, _, window, cx| {
@@ -475,7 +480,7 @@ impl State {
             .open(open)
             .w(px(360.))
             .bg(rgb(BAR))
-            .trigger(ghost("Inspeccionar", IconName::Info, MUTED).w(px(24.)))
+            .trigger(ghost(strings::INSPECT, IconName::Info, MUTED).w(px(24.)))
             .on_open_change(move |open, _, cx| {
                 cx.stop_propagation();
                 let _ = state.update(cx, |this, cx| this.inspect(&id, *open, cx));
@@ -495,12 +500,12 @@ impl State {
             .cursor_default()
             .on_click(|_, _, cx| cx.stop_propagation());
         let Some(data) = &self.inspection else {
-            return content.child("Inspeccionando…");
+            return content.child(strings::INSPECTING);
         };
         for (title, values) in [
-            ("Puertos", &data.ports),
-            ("Entorno", &data.env),
-            ("Montajes", &data.mounts),
+            (strings::PORTS, &data.ports),
+            (strings::ENVIRONMENT, &data.env),
+            (strings::MOUNTS, &data.mounts),
         ] {
             content = content.child(
                 div()
@@ -511,11 +516,11 @@ impl State {
                     .child(title),
             );
             if values.is_empty() {
-                content = content.child("—");
+                content = content.child(strings::UNKNOWN);
             }
             for (i, value) in values.iter().enumerate() {
                 let line = div().flex_none().w_full();
-                if title == "Entorno"
+                if title == strings::ENVIRONMENT
                     && let Some(mask) = state::masked_env(value)
                 {
                     let visible = self.revealed.contains(&i);
@@ -551,10 +556,10 @@ impl State {
             .on_click(|_, _, cx| cx.stop_propagation());
         if let Some(action) = self.pending_actions.get(&id) {
             let (label, color) = match action {
-                PendingAction::Starting => ("Iniciando…", GREEN),
-                PendingAction::Stopping => ("Parando…", LIGHT_GRAY),
-                PendingAction::Restarting => ("Reiniciando…", AMBER),
-                PendingAction::Removing => ("Eliminando…", RED),
+                PendingAction::Starting => (strings::STARTING, GREEN),
+                PendingAction::Stopping => (strings::STOPPING, LIGHT_GRAY),
+                PendingAction::Restarting => (strings::RESTARTING, AMBER),
+                PendingAction::Removing => (strings::REMOVING, RED),
             };
             return actions
                 .justify_center()
@@ -569,7 +574,7 @@ impl State {
         if item.running {
             actions
                 .child(
-                    ghost("Abrir shell", IconName::SquareTerminal, LIGHT_GRAY)
+                    ghost(strings::OPEN_SHELL, IconName::SquareTerminal, LIGHT_GRAY)
                         .w(px(24.))
                         .disabled(self.engine_busy)
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -593,11 +598,11 @@ impl State {
             .text_color(rgb(MUTED))
             .child(div().min_w_0().truncate().child(item.image.clone()))
             .when_some(item.port, |d, port| {
-                let port_text = format!(":{port}");
-                let d = d.child(div().flex_none().px_1().child("·"));
+                let port_text = strings::port(port);
+                let d = d.child(div().flex_none().px_1().child(strings::SEPARATOR));
                 if item.running && item.public_port == Some(port) {
                     let url = format!("http://localhost:{port}");
-                    let tip = SharedString::from(format!("Abrir {url}"));
+                    let tip = SharedString::from(strings::open_url(&url));
                     d.child(
                         div()
                             .id("port")
@@ -623,10 +628,10 @@ impl State {
         let stats = self.metrics.get(&item.id).filter(|_| item.running);
         let cpu = stats
             .and_then(|s| s.cpu)
-            .map_or_else(|| "—".into(), |n| format!("{n:.1}%"));
+            .map_or_else(|| strings::UNKNOWN.into(), strings::cpu_percent);
         let ram = stats
             .and_then(|s| s.ram)
-            .map_or_else(|| "—".into(), |n| format!("{n} MB"));
+            .map_or_else(|| strings::UNKNOWN.into(), strings::ram);
         let pending = self.pending_actions.get(&item.id);
         let status = dot(if item.running { GREEN } else { MUTED }, item.running);
         row()
@@ -654,10 +659,10 @@ impl State {
                     .gap_3()
                     .when(self.compact(), |d| {
                         let details = match item.port {
-                            Some(port) => format!("{} · :{port}", item.image),
+                            Some(port) => strings::image_port(&item.image, port),
                             None => item.image.clone(),
                         };
-                        let tip = SharedString::from(format!("{details} · CPU {cpu} · RAM {ram}"));
+                        let tip = SharedString::from(strings::telemetry(details, &cpu, &ram));
                         d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     })
                     .child(if pending.is_some() {
@@ -706,12 +711,12 @@ impl State {
                         .size(px(28.))
                         .text_color(rgb(0x586478)),
                 )
-                .child("Selecciona contenedores para ver logs en vivo");
+                .child(strings::LOG_HINT);
         }
         let (status, color, action, icon) = if self.logs.paused {
-            ("Pausado", AMBER, "Reanudar", IconName::Play)
+            (strings::PAUSED, AMBER, strings::RESUME, IconName::Play)
         } else {
-            ("En vivo", GREEN, "Pausar", IconName::Pause)
+            (strings::LIVE, GREEN, strings::PAUSE, IconName::Pause)
         };
         let mut chips = row()
             .id("chips")
@@ -753,7 +758,7 @@ impl State {
                             .text_color(rgb(MUTED))
                             .hover(|d| d.bg(rgb(0x383f4c)))
                             .text_size(px(16.))
-                            .child("×")
+                            .child(strings::CLOSE)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toggle_logs(&id);
                                 cx.notify();
@@ -809,7 +814,7 @@ impl State {
                         Button::new("clear")
                             .ghost()
                             .small()
-                            .label("Limpiar")
+                            .label(strings::CLEAR)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.logs.clear();
                                 cx.notify();
@@ -824,9 +829,9 @@ impl State {
             .border_1()
             .border_color(rgb(LINE));
         for (title, level, color) in [
-            ("Todos", None, 0xe2e7f0),
-            ("Warn", Some(Level::Warn), AMBER),
-            ("Error", Some(Level::Error), RED),
+            (strings::ALL, None, 0xe2e7f0),
+            (strings::WARN, Some(Level::Warn), AMBER),
+            (strings::ERROR, Some(Level::Error), RED),
         ] {
             segments = segments.child(
                 row()
@@ -888,9 +893,9 @@ impl State {
                             .copied()
                             .unwrap_or(MUTED);
                         let (label, fg, bg) = match line.level {
-                            Level::Info => ("INFO", MUTED, 0x0e1015),
-                            Level::Warn => ("WARN", AMBER, 0x241f17),
-                            Level::Error => ("ERROR", RED, 0x29191f),
+                            Level::Info => (strings::LOG_INFO, MUTED, 0x0e1015),
+                            Level::Warn => (strings::LOG_WARN, AMBER, 0x241f17),
+                            Level::Error => (strings::LOG_ERROR, RED, 0x29191f),
                         };
                         row()
                             .w_full()
@@ -990,9 +995,9 @@ impl State {
                             .flex_none()
                             .text_color(rgb(MUTED))
                             .text_size(px(12.))
-                            .child(format!("{}/{}", state::running(group), group.len())),
+                            .child(strings::running_count(state::running(group), group.len())),
                     )
-                    .when(name != "standalone", |d| {
+                    .when(name != strings::STANDALONE, |d| {
                         d.child(self.group_actions(group, cx))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1006,18 +1011,18 @@ impl State {
         }
         if empty {
             let can_start = self.connection.is_err() && self.distro.is_some();
-            let message = if matches!(self.connection, Err(crate::bridge::WSL_REQUIRED)) {
-                crate::bridge::WSL_REQUIRED
+            let message = if matches!(self.connection, Err(strings::WSL_REQUIRED)) {
+                strings::WSL_REQUIRED
             } else if self.can_install {
-                "Sin motor Docker"
+                strings::NO_ENGINE
             } else if can_start {
-                "Motor desconectado"
+                strings::DISCONNECTED
             } else if self.connection.is_err() {
-                "Esperando a Docker Engine…"
+                strings::WAITING
             } else if self.query.is_empty() {
-                "Sin contenedores"
+                strings::NO_CONTAINERS
             } else {
-                "Sin coincidencias"
+                strings::NO_MATCHES
             };
             list = list.child(
                 column()
@@ -1031,16 +1036,16 @@ impl State {
                         d.child(
                             Button::new("install-engine")
                                 .primary()
-                                .label("Instalar motor Berth")
+                                .label(strings::INSTALL_ENGINE)
                                 .loading(self.engine_busy)
                                 .disabled(self.engine_busy)
                                 .on_click(cx.listener(|this, _, _, cx| this.install_engine(cx))),
                         )
                         .child(
-                            div().text_size(px(12.)).px_2().child(
-                                self.install_progress
-                                    .unwrap_or("~60 MB · no toca tus otras distros WSL"),
-                            ),
+                            div()
+                                .text_size(px(12.))
+                                .px_2()
+                                .child(self.install_progress.unwrap_or(strings::INSTALL_HINT)),
                         )
                     })
                     .when(can_start, |d| {
@@ -1048,7 +1053,7 @@ impl State {
                             Button::new("start-engine")
                                 .primary()
                                 .small()
-                                .label("Encender motor")
+                                .label(strings::POWER_ON)
                                 .loading(self.engine_busy)
                                 .disabled(self.engine_busy)
                                 .on_click(
@@ -1064,14 +1069,14 @@ impl State {
     fn tabs(&self, cx: &Context<Self>) -> Div {
         let mut tabs = row().gap_2().h(px(28.));
         for (view, title, icon) in [
-            (View::Containers, "Contenedores", IconName::Container),
-            (View::Images, "Imágenes", IconName::Layers),
-            (View::Volumes, "Volúmenes", IconName::HardDrive),
+            (View::Containers, strings::CONTAINERS, IconName::Container),
+            (View::Images, strings::IMAGES, IconName::Layers),
+            (View::Volumes, strings::VOLUMES, IconName::HardDrive),
         ] {
             let active = self.view == view;
             let color = if active { 0xf2f4fa } else { MUTED };
             if !self.compact() && view != View::Containers {
-                tabs = tabs.child("·");
+                tabs = tabs.child(strings::SEPARATOR);
             }
             tabs = tabs.child(
                 row()
@@ -1104,8 +1109,8 @@ impl State {
             return bar
                 .child(div().flex_1().truncate().child(self.counts()))
                 .when(!self.compact(), |d| {
-                    d.child(metric(30., "CPU"))
-                        .child(metric(76., "RAM"))
+                    d.child(metric(30., strings::CPU))
+                        .child(metric(76., strings::RAM))
                         .child(div().flex_none().w(px(ACTIONS)))
                 });
         }
@@ -1113,30 +1118,30 @@ impl State {
             (
                 self.images.len(),
                 if self.images.len() == 1 {
-                    "imagen"
+                    strings::IMAGE
                 } else {
-                    "imágenes"
+                    strings::IMAGE_PLURAL
                 },
             )
         } else {
             (
                 self.volumes.len(),
                 if self.volumes.len() == 1 {
-                    "volumen"
+                    strings::VOLUME
                 } else {
-                    "volúmenes"
+                    strings::VOLUME_PLURAL
                 },
             )
         };
         let summary =
             if self.connection.is_err() || (count == 0 && self.disk_job == Some(DiskJob::Load)) {
-                "—".to_string()
+                strings::UNKNOWN.to_string()
             } else {
                 let size = size_label(self.disk_size);
                 if self.compact() {
-                    format!("{count} · {size}")
+                    strings::detail(count, size)
                 } else {
-                    format!("{count} {kind} · {size}")
+                    strings::disk_count(count, kind, size)
                 }
             };
         bar.child(div().flex_1().truncate().child(summary))
@@ -1156,7 +1161,7 @@ impl State {
                 .tags
                 .first()
                 .cloned()
-                .unwrap_or_else(|| format!("<none> · {}", image.short_id()));
+                .unwrap_or_else(|| strings::untagged(image.short_id()));
             (&image.id, name, Some(image.size), image.in_use)
         } else {
             let volume = &self.volumes[index];
@@ -1195,7 +1200,7 @@ impl State {
                         .bg(rgb(0x21262e))
                         .text_color(rgb(MUTED))
                         .text_size(px(11.))
-                        .child("en uso"),
+                        .child(strings::IN_USE),
                 )
             })
             .child(metric(66., size_label(size)).text_color(rgb(LIGHT_GRAY)))
@@ -1209,7 +1214,9 @@ impl State {
                             .justify_center()
                             .flex_none()
                             .child(Spinner::new().small().color(rgb(RED).into()))
-                            .tooltip(|window, cx| Tooltip::new("Eliminando…").build(window, cx)),
+                            .tooltip(|window, cx| {
+                                Tooltip::new(strings::REMOVING).build(window, cx)
+                            }),
                     )
                 } else {
                     d.child(self.delete_control(id, cx))
@@ -1221,13 +1228,13 @@ impl State {
         let images = self.view == View::Images;
         if self.disk_indices.is_empty() {
             let message = if self.disk_job.is_some() {
-                "Cargando…"
+                strings::LOADING
             } else if !self.query.is_empty() {
-                "Sin coincidencias"
+                strings::NO_MATCHES
             } else if images {
-                "Sin imágenes"
+                strings::NO_IMAGES
             } else {
-                "Sin volúmenes"
+                strings::NO_VOLUMES
             };
             return div()
                 .mt_8()

@@ -31,7 +31,7 @@ fn log_failure(message: impl std::fmt::Display) {
 fn install_panic_hook() {
     let default = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
-        let message = info.payload_as_str().unwrap_or("panic sin mensaje");
+        let message = info.payload_as_str().unwrap_or(strings::NO_PANIC_MESSAGE);
         if let Some(location) = info.location() {
             log_failure(format_args!("panic: {message} ({location})"));
         } else {
@@ -50,7 +50,7 @@ fn main() {
         Err(error) => {
             log_failure(format_args!("Tokio: {error}"));
             let _ = events.try_send(docker::Event::ConnectionChanged(
-                Err("Tokio no disponible"),
+                Err(strings::TOKIO_UNAVAILABLE),
                 None,
                 false,
             ));
@@ -75,7 +75,7 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(900.), px(500.))),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("Berth".into()),
+                        title: Some(strings::APP.into()),
                         ..Default::default()
                     }),
                     ..Default::default()

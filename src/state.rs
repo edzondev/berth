@@ -52,8 +52,7 @@ pub fn masked_env(line: &str) -> Option<String> {
     let sensitive = crate::consts::SECRET_ENV_PARTS
         .iter()
         .any(|part| upper.contains(part));
-    (sensitive || has_url_credentials(value))
-        .then(|| format!("{key}={}", crate::strings::MASKED_VALUE))
+    (sensitive || has_url_credentials(value)).then(|| strings::masked_env(key))
 }
 
 fn has_url_credentials(value: &str) -> bool {
@@ -295,9 +294,8 @@ impl State {
         })
         .detach();
         focus.focus(window, cx);
-        let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Buscar contenedores o proyectos...")
-        });
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(strings::SEARCH_CONTAINERS));
         cx.subscribe(&search, |this, input, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.query = input.read(cx).value().trim().to_lowercase();
@@ -306,7 +304,7 @@ impl State {
             }
         })
         .detach();
-        let log_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filtrar en logs..."));
+        let log_input = cx.new(|cx| InputState::new(window, cx).placeholder(strings::FILTER_LOGS));
         cx.subscribe(&log_input, |this, input, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.logs.query = input.read(cx).value().trim().to_lowercase();
@@ -365,7 +363,7 @@ impl State {
             commands,
             search,
             focus,
-            connection: Err("Conectando…"),
+            connection: Err(strings::CONNECTING),
             containers: Vec::new(),
             metrics: HashMap::new(),
             collapsed: HashSet::new(),
@@ -481,7 +479,7 @@ impl State {
         let task = cx.background_executor().spawn(async {
             let windows = system32()
                 .parent()
-                .ok_or_else(|| std::io::Error::other("Directorio de Windows no disponible"))?;
+                .ok_or_else(|| std::io::Error::other(strings::WINDOWS_MISSING))?;
             std::process::Command::new(windows.join("explorer.exe"))
                 .arg(crate::bridge::home()?)
                 .spawn()
@@ -490,7 +488,7 @@ impl State {
         cx.spawn(async move |this, cx| {
             if let Err(error) = task.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.error = Some(format!("No se pudo abrir la carpeta de Berth · {error}"));
+                    this.error = Some(strings::open_folder_error(error));
                     cx.notify();
                 });
             }
@@ -566,9 +564,9 @@ impl State {
         self.close_inspection();
         self.refreshing = None;
         let hint = match view {
-            View::Containers => "Buscar contenedores o proyectos...",
-            View::Images => "Buscar imágenes por tag o ID...",
-            View::Volumes => "Buscar volúmenes...",
+            View::Containers => strings::SEARCH_CONTAINERS,
+            View::Images => strings::SEARCH_IMAGES,
+            View::Volumes => strings::SEARCH_VOLUMES,
         };
         self.search
             .update(cx, |input, cx| input.set_placeholder(hint, window, cx));
@@ -627,7 +625,7 @@ impl State {
                 DiskJob::Remove(self.view, id.into())
             });
         } else {
-            self.error = Some("No se pudo enviar la acción a Docker".into());
+            self.error = Some(strings::ACTION_FAILED.into());
         }
         cx.notify();
     }
@@ -648,7 +646,7 @@ impl State {
             if self.commands.try_send(Command::Inspect(id.into())).is_ok() {
                 self.inspecting = Some(id.into());
             } else {
-                self.error = Some("No se pudo consultar el contenedor".into());
+                self.error = Some(strings::INSPECT_FAILED.into());
             }
         }
         cx.notify();
@@ -656,8 +654,8 @@ impl State {
 
     fn show_freed(&mut self, bytes: Option<u64>, cx: &mut Context<Self>) {
         let message = match bytes {
-            Some(bytes) => format!("Liberados {:.1} MB", bytes as f64 / 1_000_000.),
-            None => "Volumen eliminado · espacio liberado desconocido".into(),
+            Some(bytes) => strings::freed(bytes as f64 / 1_000_000.),
+            None => strings::SPACE_UNKNOWN.into(),
         };
         let start = Instant::now();
         self.notice = Some((message, start));
@@ -693,7 +691,7 @@ impl State {
     }
 
     pub fn run_group(&mut self, project: &str, action: GroupAction, cx: &mut Context<Self>) {
-        if self.engine_busy || project == "standalone" {
+        if self.engine_busy || project == strings::STANDALONE {
             return;
         }
         // Search only changes the rows shown, never the scope of a stack action.
@@ -745,7 +743,7 @@ impl State {
             }
             self.error = None;
         } else {
-            self.error = Some("No se pudo enviar la acción a Docker".into());
+            self.error = Some(strings::ACTION_FAILED.into());
         }
         cx.notify();
     }
@@ -766,7 +764,7 @@ impl State {
         cx.spawn(async move |this, cx| {
             if let Err(error) = launch.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.error = Some(format!("No se pudo abrir la terminal · {error}"));
+                    this.error = Some(strings::terminal_error(error));
                     cx.notify();
                 });
             }
@@ -926,7 +924,7 @@ impl State {
                         } else {
                             &id
                         };
-                        format!("{name} {message}")
+                        strings::disk_error(name, message)
                     }
                     _ => message,
                 });
@@ -959,7 +957,7 @@ impl State {
                     .iter()
                     .find(|c| c.id == id)
                     .map_or(&id, |c| &c.name);
-                self.error = Some(format!("{name} · {message}"));
+                self.error = Some(strings::detail(name, message));
             }
         }
         true
@@ -971,10 +969,7 @@ impl State {
 
     pub fn counts(&self) -> String {
         let active = running(&self.containers);
-        format!(
-            "{active} running · {} stopped",
-            self.containers.len() - active
-        )
+        strings::container_counts(active, self.containers.len() - active)
     }
 }
 
@@ -998,7 +993,7 @@ fn shell_args(id: &str, distro: Option<&str>) -> std::io::Result<Vec<std::ffi::O
                     .filter(|path| path.is_file())
             })
             .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "Docker CLI not found")
+                std::io::Error::new(std::io::ErrorKind::NotFound, strings::CLI_MISSING)
             })?;
         args.push(cli.into_os_string());
     }
@@ -1020,10 +1015,10 @@ fn launch_shell(id: &str, name: &str, distro: Option<&str>) -> std::io::Result<(
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Nombre o ID no válido",
+            strings::INVALID_NAME,
         ));
     }
-    let title = format!("Berth · {name}");
+    let title = strings::terminal_title(name);
     let args = shell_args(id, distro)?;
     let terminal = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
@@ -1051,8 +1046,8 @@ fn launch_shell(id: &str, name: &str, distro: Option<&str>) -> std::io::Result<(
 
 fn sort(items: &mut [Container]) {
     items.sort_by(|a, b| {
-        (a.project == "standalone", &a.project, &a.name).cmp(&(
-            b.project == "standalone",
+        (a.project == strings::STANDALONE, &a.project, &a.name).cmp(&(
+            b.project == strings::STANDALONE,
             &b.project,
             &b.name,
         ))

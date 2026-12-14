@@ -7,10 +7,11 @@ use std::{
     time::Duration,
 };
 
-use crate::bridge::{Bridge, PIPE, WSL_REQUIRED, handle_owner_trusted};
+use crate::bridge::{Bridge, PIPE, handle_owner_trusted};
 use crate::consts::{
     ENGINE_HOST, ENGINE_POOL_SIZE, ENGINE_TIMEOUT_SECS, NS_PER_MS, PIPE_BUSY_RETRY,
 };
+use crate::strings::{self, WSL_REQUIRED};
 use crate::{strings::UNTRUSTED_PIPE, timestamp};
 use async_channel::{Receiver, Sender};
 use bollard::{
@@ -162,8 +163,8 @@ fn inspection(id: String, data: ContainerInspectResponse) -> Inspection {
                 Some(ip) if ip.contains(':') => format!("[{ip}]"),
                 Some(ip) => ip.to_owned(),
             };
-            let public = binding.host_port.as_deref().unwrap_or("—");
-            ports.push(format!("{host}:{public} → {private}"));
+            let public = binding.host_port.as_deref().unwrap_or(strings::UNKNOWN);
+            ports.push(strings::port_binding(host, public, &private));
         }
     }
     ports.sort();
@@ -174,10 +175,17 @@ fn inspection(id: String, data: ContainerInspectResponse) -> Inspection {
         .unwrap_or_default()
         .into_iter()
         .map(|m| {
-            let source = m.source.or(m.name).unwrap_or_else(|| "—".into());
+            let source = m
+                .source
+                .or(m.name)
+                .unwrap_or_else(|| strings::UNKNOWN.into());
             let target = m.destination.unwrap_or_default();
-            let mode = if m.rw == Some(true) { "rw" } else { "ro" };
-            format!("{source} → {target} ({mode})")
+            let mode = if m.rw == Some(true) {
+                strings::READ_WRITE
+            } else {
+                strings::READ_ONLY
+            };
+            strings::mount(source, target, mode)
         })
         .collect();
     Inspection {
@@ -399,7 +407,7 @@ async fn disk_action(
 async fn resource_action(client: Docker, command: Command, before: Totals) -> Completed {
     let limit = Duration::from_secs(60);
     let client = client.with_timeout(limit);
-    let expired = "Docker no respondió en 60 s";
+    let expired = strings::DOCKER_TIMEOUT;
     if let Command::Inspect(id) = command {
         return Completed::Notify(
             match timeout(limit, client.inspect_container(&id, None)).await {
@@ -413,7 +421,7 @@ async fn resource_action(client: Docker, command: Command, before: Totals) -> Co
         Ok(Ok(done)) => return done,
         Ok(Err(Error::DockerResponseServerError {
             status_code: 409, ..
-        })) => "está en uso".into(),
+        })) => strings::RESOURCE_BUSY.into(),
         Ok(Err(e)) => e.to_string(),
         Err(_) => expired.into(),
     };
@@ -452,7 +460,7 @@ fn container(item: ContainerSummary) -> Option<Container> {
         .labels
         .and_then(|mut labels| labels.remove("com.docker.compose.project"))
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "standalone".into());
+        .unwrap_or_else(|| strings::STANDALONE.into());
     Some(Container {
         id,
         name,
@@ -564,7 +572,7 @@ async fn connect(
                 .flatten(),
         };
         if let Some(client) = client {
-            return Ok(Some((client, "DOCKER_HOST · Docker Engine", None)));
+            return Ok(Some((client, strings::HOST_ENGINE, None)));
         }
     }
     let pipe = if bridge.distro().is_some() || host.is_some() {
@@ -577,9 +585,9 @@ async fn connect(
     };
     if let Some(client) = validated(pipe).await? {
         let label = if managed {
-            "DOCKER_HOST · Docker Engine"
+            strings::HOST_ENGINE
         } else {
-            "Docker Engine · Windows"
+            strings::WINDOWS_ENGINE
         };
         return Ok(Some((client, label, bridge.distro())));
     }
@@ -625,11 +633,11 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
                 Event::ConnectionChanged(Ok(label), distro.clone(), false)
             }
             Ok(None) if powered_off => {
-                Event::ConnectionChanged(Err("Motor apagado"), bridge.distro(), false)
+                Event::ConnectionChanged(Err(strings::ENGINE_OFF), bridge.distro(), false)
             }
             Ok(None) => Event::ConnectionChanged(
                 Err(if bridge.wsl_available() {
-                    "Docker Engine no disponible"
+                    strings::ENGINE_UNAVAILABLE
                 } else {
                     WSL_REQUIRED
                 }),
@@ -649,13 +657,13 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
             if command.is_none() {
                 let _ = events
                     .send(Event::ConnectionChanged(
-                        Err("Sin respuesta del motor"),
+                        Err(strings::ENGINE_TIMEOUT),
                         distro,
                         false,
                     ))
                     .await;
             } else if distro.is_none() {
-                power_result = Some(Event::EngineFinished(Some("Motor externo".into())));
+                power_result = Some(Event::EngineFinished(Some(strings::EXTERNAL_ENGINE.into())));
                 continue;
             }
         }
@@ -705,7 +713,7 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
             // Reset subscriptions before the new session even if dockerd refused to stop.
             let _ = events
                 .send(Event::ConnectionChanged(
-                    Err("Reconectando…"),
+                    Err(strings::RECONNECTING),
                     bridge.distro(),
                     false,
                 ))
@@ -825,11 +833,7 @@ async fn follow(
             Ok(output) => output.to_string(),
             Err(err) => {
                 let _ = sender
-                    .send(parse_line(
-                        &id,
-                        &name,
-                        &format!("Error al leer logs: {err}"),
-                    ))
+                    .send(parse_line(&id, &name, &strings::log_error(err)))
                     .await;
                 break;
             }
@@ -976,7 +980,7 @@ async fn session(
                 Err(_) => return None,
                 Ok(command @ (Command::StartEngine | Command::StopEngine)) => return Some(command),
                 Ok(Command::InstallEngine) => {
-                    let _ = events.send(Event::EngineFinished(Some("El motor ya está conectado".into()))).await;
+                    let _ = events.send(Event::EngineFinished(Some(strings::CONNECTED.into()))).await;
                 }
                 Ok(Command::Refresh) => manual_refresh = true,
                 Ok(Command::StatsVisible(visible)) => {
@@ -1441,7 +1445,7 @@ mod tests {
         let line = parse_line(
             &"123".into(),
             &"web".into(),
-            "2026-12-13T01:02:03.004567890Z \x1b[1;31mWARN\x1b[0m: conexión ECONNREFUSED",
+            "2026-12-13T01:02:03.004567890Z \x1b[1;31mWARN\x1b[0m: connection ECONNREFUSED",
         );
         assert_eq!(line.timestamp_ms, 1_797_123_723_004);
         assert_eq!(line.timestamp_ns, Some(1_797_123_723_004_567_890));
@@ -1464,10 +1468,10 @@ mod tests {
             line.time,
             format!("{:02}:{:02}:03.004", local.wHour, local.wMinute)
         );
-        assert_eq!(line.message, "WARN: conexión ECONNREFUSED");
+        assert_eq!(line.message, "WARN: connection ECONNREFUSED");
         assert_eq!(line.level, Level::Error);
-        let plain = parse_line(&"123".into(), &"web".into(), "🚢 sin timestamp");
-        assert_eq!(plain.message, "🚢 sin timestamp");
+        let plain = parse_line(&"123".into(), &"web".into(), "🚢 without timestamp");
+        assert_eq!(plain.message, "🚢 without timestamp");
         assert!(plain.time.is_empty());
         assert_eq!(plain.timestamp_ns, None);
     }
