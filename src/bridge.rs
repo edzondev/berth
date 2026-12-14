@@ -3,6 +3,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
+    ptr::null_mut,
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -14,6 +15,19 @@ use tokio::{
     sync::oneshot,
     task::{JoinHandle, JoinSet},
     time::{sleep, timeout},
+};
+
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, LocalFree},
+    Security::{
+        Authorization::{
+            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            SDDL_REVISION_1,
+        },
+        GetTokenInformation, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
+        TokenUser,
+    },
+    System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 
 use crate::consts::{ALPINE_SHA, ALPINE_URL, COMPOSE_SHA, COMPOSE_URL, DOCKER_SHA, DOCKER_URL};
@@ -413,11 +427,90 @@ async fn relay(pipe: NamedPipeServer, distro: String) -> io::Result<()> {
     child.kill().await
 }
 
-fn instance(first: bool) -> io::Result<NamedPipeServer> {
-    ServerOptions::new()
-        .first_pipe_instance(first)
-        .reject_remote_clients(true)
-        .create(PIPE)
+fn current_user_sid() -> io::Result<&'static str> {
+    use std::sync::{Mutex, OnceLock};
+
+    static SID: OnceLock<String> = OnceLock::new();
+    static INIT: Mutex<()> = Mutex::new(());
+    if let Some(sid) = SID.get() {
+        return Ok(sid);
+    }
+    // Serialize fallible initialization without caching a failed token query.
+    let _guard = INIT
+        .lock()
+        .map_err(|_| io::Error::other("SID lock poisoned"))?;
+    if let Some(sid) = SID.get() {
+        return Ok(sid);
+    }
+
+    // TokenUser writes a pointer-aligned TOKEN_USER followed by the SID it references.
+    const BYTES: usize = size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize;
+    let mut buffer = [0usize; BYTES.div_ceil(size_of::<usize>())];
+    let mut token = null_mut();
+    let mut len = 0;
+    let mut text = null_mut();
+    // SAFETY: buffer stays alive through SID conversion. The returned string is
+    // NUL-terminated and copied before freeing the Windows allocation.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let user = buffer.as_mut_ptr().cast::<TOKEN_USER>();
+        let ok = GetTokenInformation(token, TokenUser, user.cast(), BYTES as u32, &mut len);
+        let error = (ok == 0).then(io::Error::last_os_error);
+        if CloseHandle(token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if let Some(error) = error {
+            return Err(error);
+        }
+        if ConvertSidToStringSidW((*user).User.Sid, &mut text) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut units = 0;
+        while *text.add(units) != 0 {
+            units += 1;
+        }
+        let sid = String::from_utf16(std::slice::from_raw_parts(text, units));
+        if !LocalFree(text.cast()).is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let sid = sid.map_err(io::Error::other)?;
+        Ok(SID.get_or_init(|| sid))
+    }
+}
+
+fn instance(name: &str, first: bool) -> io::Result<NamedPipeServer> {
+    let sddl: Vec<u16> = format!("D:P(A;;GA;;;SY)(A;;GA;;;{})\0", current_user_sid()?)
+        .encode_utf16()
+        .collect();
+    let mut descriptor = null_mut();
+    // SAFETY: sddl is NUL-terminated. Both the attributes and the descriptor
+    // remain valid through CreateNamedPipeW, including on the error path.
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut attrs = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let pipe = ServerOptions::new()
+            .first_pipe_instance(first)
+            .reject_remote_clients(true)
+            .create_with_security_attributes_raw(name, (&raw mut attrs).cast());
+        if !LocalFree(descriptor).is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        pipe
+    }
 }
 
 async fn listen(mut pipe: NamedPipeServer, distro: String, mut stop: oneshot::Receiver<()>) {
@@ -428,7 +521,7 @@ async fn listen(mut pipe: NamedPipeServer, distro: String, mut stop: oneshot::Re
             _ = clients.join_next(), if !clients.is_empty() => {},
             result = pipe.connect() => {
                 if result.is_err() { break; }
-                let Ok(next) = instance(false) else { break };
+                let Ok(next) = instance(PIPE, false) else { break };
                 clients.spawn(relay(pipe, distro.clone()));
                 pipe = next;
             }
@@ -625,7 +718,7 @@ impl Bridge {
             return Ok(());
         };
         // FILE_FLAG_FIRST_PIPE_INSTANCE makes ownership atomic, including races with Desktop.
-        match instance(true) {
+        match instance(PIPE, true) {
             Ok(pipe) => {
                 self.external = false;
                 let (stop, rx) = oneshot::channel();
@@ -753,6 +846,68 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pipe_dacl_only_allows_system_and_current_user() -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Security::{
+            Authorization::{
+                ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo,
+                SE_KERNEL_OBJECT,
+            },
+            DACL_SECURITY_INFORMATION,
+        };
+
+        let name = format!(r"\\.\pipe\berth-test-{}", std::process::id());
+        let pipe = instance(&name, true)?;
+        let mut descriptor = null_mut();
+        let mut text = null_mut();
+        let mut len = 0;
+        // SAFETY: pipe owns the handle throughout the query. Copy the SDDL
+        // before freeing both allocations returned by Windows.
+        let sddl = unsafe {
+            let status = GetSecurityInfo(
+                pipe.as_raw_handle(),
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut descriptor,
+            );
+            if status != 0 {
+                return Err(io::Error::from_raw_os_error(status as i32));
+            }
+            let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                &mut len,
+            );
+            if ok == 0 {
+                let error = io::Error::last_os_error();
+                LocalFree(descriptor);
+                return Err(error);
+            }
+            let sddl = String::from_utf16(std::slice::from_raw_parts(text, len as usize));
+            let free_error = (!LocalFree(descriptor).is_null()).then(io::Error::last_os_error);
+            if !LocalFree(text.cast()).is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(error) = free_error {
+                return Err(error);
+            }
+            sddl.map_err(io::Error::other)?
+        };
+        let sddl = sddl.trim_end_matches('\0');
+        println!("SDDL: {sddl}");
+        let sid = current_user_sid()?;
+        // Windows maps generic all (GA) to file all access (FA) for named pipes.
+        assert_eq!(sddl, format!("D:P(A;;FA;;;SY)(A;;FA;;;{sid})"));
+        Ok(())
+    }
 
     #[test]
     fn downloads_are_pinned() {
