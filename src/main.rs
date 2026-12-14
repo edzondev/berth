@@ -4,6 +4,8 @@ mod bridge;
 mod consts;
 mod docker;
 mod state;
+mod strings;
+mod timestamp;
 mod ui;
 
 use gpui_kit::{
@@ -20,7 +22,7 @@ fn log_failure(message: impl std::fmt::Display) {
             .append(true)
             .open(root.join("berth.log"))
     {
-        let line = format!("{} {message}\n", chrono::Local::now().to_rfc3339());
+        let line = format!("{} {message}\n", timestamp::failure_time());
         let _ = file.write_all(line.as_bytes());
     }
 }

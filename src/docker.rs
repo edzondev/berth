@@ -6,6 +6,7 @@ use std::{
 };
 
 use crate::bridge::{Bridge, PIPE, WSL_REQUIRED, pipe_owner_trusted};
+use crate::{consts::NS_PER_MS, timestamp};
 use async_channel::{Receiver, Sender};
 use bollard::{
     API_DEFAULT_VERSION, Docker,
@@ -729,31 +730,24 @@ fn level(message: &str) -> Level {
 }
 
 fn parse_line(id: &Arc<str>, name: &Arc<str>, text: &str) -> RawLogLine {
-    let (stamp, body) = text
+    let (timestamp_ns, time, body) = text
         .split_once(' ')
         .and_then(|(stamp, body)| {
-            chrono::DateTime::parse_from_rfc3339(stamp)
-                .ok()
-                .map(|dt| (Some(dt), body))
+            let (ns, utc) = timestamp::parse_utc(stamp)?;
+            let local = timestamp::local_time(&utc).unwrap_or(utc);
+            Some((Some(ns), timestamp::clock(&local), body))
         })
-        .unwrap_or((None, text));
-    let time = stamp
-        .map(|dt| {
-            dt.with_timezone(&chrono::Local)
-                .format("%H:%M:%S%.3f")
-                .to_string()
-        })
-        .unwrap_or_default();
+        .unwrap_or((None, String::new(), text));
     let message = strip_ansi(body);
     RawLogLine {
         id: id.clone(),
         name: name.clone(),
         time,
-        timestamp_ms: stamp.map_or_else(
-            || chrono::Utc::now().timestamp_millis(),
-            |dt| dt.timestamp_millis(),
+        timestamp_ms: timestamp_ns.map_or_else(
+            || timestamp::now().as_millis() as i64,
+            |ns| ns.div_euclid(NS_PER_MS),
         ),
-        timestamp_ns: stamp.and_then(|dt| dt.timestamp_nanos_opt()),
+        timestamp_ns,
         level: level(&message),
         message,
     }
@@ -848,8 +842,9 @@ async fn session(
 ) -> Option<Command> {
     // Replay changes between the initial snapshot and subscription, including
     // on reconnect. A closed or failed stream returns to the worker's retry.
+    let since = timestamp::now();
     let mut changes = client.events(Some(EventsOptions {
-        since: Some(chrono::Utc::now().format("%s.%9f").to_string()),
+        since: Some(format!("{}.{:09}", since.as_secs(), since.subsec_nanos())),
         filters: Some(HashMap::from([("type".into(), vec!["container".into()])])),
         ..Default::default()
     }));
@@ -1374,19 +1369,33 @@ mod tests {
             &"web".into(),
             "2026-12-13T01:02:03.004567890Z \x1b[1;31mWARN\x1b[0m: conexión ECONNREFUSED",
         );
-        let utc = chrono::DateTime::parse_from_rfc3339("2026-12-13T01:02:03.004Z").expect("UTC");
-        assert_eq!(line.timestamp_ms, utc.timestamp_millis());
+        assert_eq!(line.timestamp_ms, 1_797_123_723_004);
+        assert_eq!(line.timestamp_ns, Some(1_797_123_723_004_567_890));
+        let local = timestamp::local_time(&windows_sys::Win32::Foundation::SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 12,
+            wDay: 13,
+            wHour: 1,
+            wMinute: 2,
+            wSecond: 3,
+            wMilliseconds: 4,
+            ..Default::default()
+        })
+        .expect("Windows local time");
+        eprintln!(
+            "Log: ms={} ns={:?} time={}",
+            line.timestamp_ms, line.timestamp_ns, line.time
+        );
         assert_eq!(
             line.time,
-            utc.with_timezone(&chrono::Local)
-                .format("%H:%M:%S%.3f")
-                .to_string()
+            format!("{:02}:{:02}:03.004", local.wHour, local.wMinute)
         );
         assert_eq!(line.message, "WARN: conexión ECONNREFUSED");
         assert_eq!(line.level, Level::Error);
         let plain = parse_line(&"123".into(), &"web".into(), "🚢 sin timestamp");
         assert_eq!(plain.message, "🚢 sin timestamp");
         assert!(plain.time.is_empty());
+        assert_eq!(plain.timestamp_ns, None);
     }
 
     #[test]

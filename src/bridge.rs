@@ -30,7 +30,9 @@ use windows_sys::Win32::{
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 
-use crate::consts::{ALPINE_SHA, ALPINE_URL, COMPOSE_SHA, COMPOSE_URL, DOCKER_SHA, DOCKER_URL};
+use crate::consts::{
+    ALPINE_SHA, ALPINE_URL, COMPOSE_SHA, COMPOSE_URL, DOCKER_SHA, DOCKER_URL, DOCKERD,
+};
 
 pub const PIPE: &str = r"\\.\pipe\docker_engine";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -803,7 +805,7 @@ impl Bridge {
         if socket_ready().await {
             return Ok(());
         }
-        let child = shell(ENGINE, "/usr/bin/dockerd")
+        let child = shell(ENGINE, DOCKERD)
             .spawn()
             .map_err(|e| e.to_string())?;
         self.daemon = Some(child);
@@ -1108,7 +1110,7 @@ mod tests {
     fn engine_scripts_prefix_alpine_path() {
         for script in [
             "apk info -e docker",
-            "/usr/bin/dockerd",
+            DOCKERD,
             PROBE,
             RELAY,
             "docker -H unix:///var/run/docker.sock version",

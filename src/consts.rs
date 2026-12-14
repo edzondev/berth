@@ -1,3 +1,16 @@
+pub const DOCKERD: &str = "/usr/bin/dockerd --ip 127.0.0.1";
+
+// FILETIME counts 100 ns intervals since 1601-01-01 UTC.
+pub const UNIX_EPOCH_TICKS: i128 = 116_444_736_000_000_000;
+pub const NS_PER_TICK: i128 = 100;
+pub const NS_PER_MS: i64 = 1_000_000;
+pub const TICKS_PER_MINUTE: i128 = 600_000_000;
+pub const UTC_PATTERN: &[u8] = b"0000-00-00T00:00:00";
+
+pub const SECRET_ENV_PARTS: &[&str] = &[
+    "PASSWORD", "SECRET", "TOKEN", "KEY", "PASSWD", "CREDENTIAL", "AUTH", "DSN", "CONN",
+];
+
 pub const ALPINE_URL: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-minirootfs-3.25.0-x86_64.tar.gz";
 pub const ALPINE_SHA: &str = "2ca566adec81d9e0002c2a50366c3a139236bfc9b5763165fd02809613bab568";
 
