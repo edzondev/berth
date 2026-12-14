@@ -45,15 +45,20 @@ fn main() {
     install_panic_hook();
     let (send, commands) = async_channel::unbounded();
     let (events, receive) = async_channel::bounded(32);
-    let worker = std::thread::spawn(move || match tokio::runtime::Runtime::new() {
-        Ok(runtime) => runtime.block_on(docker::run(commands, events)),
-        Err(error) => {
-            log_failure(format_args!("Tokio: {error}"));
-            let _ = events.try_send(docker::Event::ConnectionChanged(
-                Err(strings::TOKIO_UNAVAILABLE),
-                None,
-                false,
-            ));
+    let worker = std::thread::spawn(move || {
+        match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime.block_on(docker::run(commands, events)),
+            Err(error) => {
+                log_failure(format_args!("Tokio: {error}"));
+                let _ = events.try_send(docker::Event::ConnectionChanged(
+                    Err(strings::TOKIO_UNAVAILABLE),
+                    None,
+                    false,
+                ));
+            }
         }
     });
 
