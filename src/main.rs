@@ -7,7 +7,7 @@ mod state;
 mod strings;
 mod timestamp;
 mod ui;
-pub mod update;
+mod update;
 
 use gpui_kit::{
     component::{Theme, ThemeMode},

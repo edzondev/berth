@@ -14,6 +14,7 @@ use crate::docker::{
     Command, Container, Event, GroupAction, ImageRow, Inspection, Level, Metrics,
     RawLogLine as LogEntry, VolumeRow,
 };
+use crate::{strings, timestamp, update};
 
 const COLORS: [u32; 6] = [0x70aaff, 0xf5b84b, 0x54d6a0, 0xb096ff, 0xf58bb9, 0x53dbea];
 const LIMIT: usize = 5000;
@@ -232,7 +233,20 @@ fn group_targets(
         .collect()
 }
 
+pub enum UpdateState {
+    Idle,
+    Checking,
+    Minor(update::Release),
+    Downloading,
+    Ready(update::Download),
+    Confirm(Option<update::Download>),
+    Installing,
+    Message(String),
+}
+
 pub struct State {
+    pub settings: update::Settings,
+    pub updater: UpdateState,
     pub view: View,
     window_visible: bool,
     pub images: Vec<ImageRow>,
@@ -328,7 +342,9 @@ impl State {
             }
         })
         .detach();
-        Self {
+        let mut state = Self {
+            settings: update::Settings::load(),
+            updater: UpdateState::Idle,
             view: View::default(),
             window_visible: window.is_visible(),
             images: Vec::new(),
@@ -361,7 +377,93 @@ impl State {
             scroll: UniformListScrollHandle::new(),
             query: String::new(),
             error: None,
+        };
+        if state.settings.due(timestamp::now().as_secs()) {
+            state.check_updates(true, cx);
         }
+        state
+    }
+
+    pub fn toggle_updates(&mut self, cx: &mut Context<Self>) {
+        self.settings.auto_update = !self.settings.auto_update;
+        if let Err(error) = self.settings.save() {
+            self.settings.auto_update = !self.settings.auto_update;
+            self.error = Some(error.to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn check_updates(&mut self, automatic: bool, cx: &mut Context<Self>) {
+        if !matches!(self.updater, UpdateState::Idle | UpdateState::Message(_)) {
+            return;
+        }
+        self.settings.last_check = timestamp::now().as_secs();
+        if let Err(error) = self.settings.save() {
+            self.error = Some(error.to_string());
+        }
+        self.updater = UpdateState::Checking;
+        let task = cx.background_executor().spawn(async { update::check() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Some(release)) if release.confirm_minor => {
+                        this.updater = UpdateState::Minor(release);
+                    }
+                    Ok(Some(release)) => this.download_update(release, cx),
+                    Ok(None) if automatic => this.updater = UpdateState::Idle,
+                    Ok(None) => this.updater = UpdateState::Message(strings::UP_TO_DATE.into()),
+                    Err(error) => this.updater = UpdateState::Message(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn download_update(&mut self, release: update::Release, cx: &mut Context<Self>) {
+        self.updater = UpdateState::Downloading;
+        let task = cx
+            .background_executor()
+            .spawn(async move { update::download(&release) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.updater = match result {
+                    Ok(file) => UpdateState::Ready(file),
+                    Err(error) => UpdateState::Message(error.to_string()),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn confirm_update(&mut self, cx: &mut Context<Self>) {
+        match std::mem::replace(&mut self.updater, UpdateState::Idle) {
+            UpdateState::Minor(release) => self.download_update(release, cx),
+            UpdateState::Ready(file) => self.updater = UpdateState::Confirm(Some(file)),
+            UpdateState::Confirm(file) => {
+                self.updater = UpdateState::Installing;
+                let task = cx
+                    .background_executor()
+                    .spawn(async move { update::install(file) });
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update(cx, |this, cx| match result {
+                        Ok(()) => cx.quit(),
+                        Err(error) => {
+                            this.updater = UpdateState::Message(error.to_string());
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            other => self.updater = other,
+        }
+        cx.notify();
     }
 
     pub fn install_engine(&mut self, cx: &mut Context<Self>) {

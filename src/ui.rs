@@ -15,7 +15,8 @@ use gpui_kit::{
 
 use crate::{
     docker::{Container, GroupAction, Level},
-    state::{self, DiskJob, PendingAction, State, View},
+    state::{self, DiskJob, PendingAction, State, UpdateState, View},
+    strings, update,
 };
 
 const BAR: u32 = 0x16191f;
@@ -156,6 +157,113 @@ impl State {
             .into_any_element()
     }
 
+    fn update_menu(&self, cx: &Context<Self>) -> AnyElement {
+        let state = cx.weak_entity();
+        let automatic = self.settings.auto_update;
+        let busy = match self.updater {
+            UpdateState::Checking => Some(strings::CHECKING),
+            UpdateState::Downloading => Some(strings::DOWNLOADING),
+            UpdateState::Installing => Some(strings::INSTALLING),
+            _ => None,
+        };
+        let pending = !matches!(self.updater, UpdateState::Idle | UpdateState::Message(_));
+        Button::new("update-menu")
+            .ghost()
+            .small()
+            .label(busy.unwrap_or(strings::UPDATES))
+            .loading(busy.is_some())
+            .disabled(busy.is_some())
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                let check = state.clone();
+                let toggle = state.clone();
+                let restore = state.clone();
+                let menu = menu
+                    .min_w(px(270.))
+                    .item(
+                        PopupMenuItem::new(strings::CHECK_UPDATES)
+                            .disabled(pending)
+                            .on_click(move |_, _, cx| {
+                                let _ = check.update(cx, |this, cx| this.check_updates(false, cx));
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(strings::AUTO_UPDATE)
+                            .checked(automatic)
+                            .on_click(move |_, _, cx| {
+                                let _ = toggle.update(cx, |this, cx| this.toggle_updates(cx));
+                            }),
+                    );
+                if update::has_previous() {
+                    menu.separator().item(
+                        PopupMenuItem::new(strings::RESTORE)
+                            .disabled(pending)
+                            .on_click(move |_, _, cx| {
+                                let _ = restore.update(cx, |this, cx| {
+                                    this.updater = UpdateState::Confirm(None);
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                } else {
+                    menu
+                }
+            })
+            .into_any_element()
+    }
+
+    fn update_prompt(&self, cx: &Context<Self>) -> Option<Div> {
+        let (message, action) = match &self.updater {
+            UpdateState::Minor(release) => (
+                strings::minor_update(release.tag()),
+                Some(strings::DOWNLOAD),
+            ),
+            UpdateState::Ready(_) => (strings::READY.into(), Some(strings::INSTALL)),
+            UpdateState::Confirm(file) => (
+                strings::RESTART_WARNING.into(),
+                Some(if file.is_some() {
+                    strings::RESTART
+                } else {
+                    strings::RESTORE
+                }),
+            ),
+            UpdateState::Message(text) => (text.clone(), None),
+            _ => return None,
+        };
+        Some(
+            row()
+                .flex_none()
+                .bg(rgb(PANEL))
+                .px_5()
+                .py_2()
+                .gap_2()
+                .child(div().flex_1().min_w_0().child(message))
+                .child(
+                    Button::new("cancel-update")
+                        .small()
+                        .ghost()
+                        .label(if action.is_some() {
+                            strings::CANCEL
+                        } else {
+                            strings::DISMISS
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.updater = UpdateState::Idle;
+                            cx.notify();
+                        })),
+                )
+                .when_some(action, |d, label| {
+                    d.child(
+                        Button::new("confirm-update")
+                            .small()
+                            .primary()
+                            .label(label)
+                            .on_click(cx.listener(|this, _, _, cx| this.confirm_update(cx))),
+                    )
+                }),
+        )
+    }
+
     fn toolbar(&self, cx: &Context<Self>) -> Div {
         let refresh_label = match self.view {
             View::Containers => "Actualizar contenedores",
@@ -197,39 +305,43 @@ impl State {
                 ),
             )
             .child(
-                row().flex_1().justify_end().child(
-                    Button::new("refresh")
-                        .ghost()
-                        .size(px(32.))
-                        .px_0()
-                        .accessibility_label(refresh_label)
-                        .child({
-                            let icon = Icon::new(IconName::RefreshCw).size(px(16.));
-                            if self.refreshing.is_some() {
-                                icon.text_color(rgb(0xf2f4fa))
-                                    .with_animation(
-                                        "refresh-spin",
-                                        Animation::new(state::REFRESH_PERIOD).repeat(),
-                                        |icon, phase| {
-                                            icon.transform(Transformation::rotate(percentage(
-                                                phase,
-                                            )))
-                                        },
-                                    )
-                                    .into_any_element()
-                            } else {
-                                icon.text_color(rgb(MUTED)).into_any_element()
-                            }
-                        })
-                        .tooltip(refresh_label)
-                        .disabled(
-                            self.connection.is_err()
-                                || self.engine_busy
-                                || (self.view != View::Containers && self.disk_job.is_some())
-                                || self.refreshing.is_some(),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-                ),
+                row()
+                    .flex_1()
+                    .justify_end()
+                    .child(self.update_menu(cx))
+                    .child(
+                        Button::new("refresh")
+                            .ghost()
+                            .size(px(32.))
+                            .px_0()
+                            .accessibility_label(refresh_label)
+                            .child({
+                                let icon = Icon::new(IconName::RefreshCw).size(px(16.));
+                                if self.refreshing.is_some() {
+                                    icon.text_color(rgb(0xf2f4fa))
+                                        .with_animation(
+                                            "refresh-spin",
+                                            Animation::new(state::REFRESH_PERIOD).repeat(),
+                                            |icon, phase| {
+                                                icon.transform(Transformation::rotate(percentage(
+                                                    phase,
+                                                )))
+                                            },
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    icon.text_color(rgb(MUTED)).into_any_element()
+                                }
+                            })
+                            .tooltip(refresh_label)
+                            .disabled(
+                                self.connection.is_err()
+                                    || self.engine_busy
+                                    || (self.view != View::Containers && self.disk_job.is_some())
+                                    || self.refreshing.is_some(),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                    ),
             )
     }
 
@@ -1203,6 +1315,7 @@ impl gpui_kit::Render for crate::state::State {
                 }
             }))
             .child(self.toolbar(cx))
+            .when_some(self.update_prompt(cx), |d, prompt| d.child(prompt))
             .child(
                 row()
                     .flex_1()
