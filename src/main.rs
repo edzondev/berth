@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod bridge;
+mod consts;
 mod docker;
 mod state;
 mod ui;

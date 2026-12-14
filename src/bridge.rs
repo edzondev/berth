@@ -16,6 +16,8 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+use crate::consts::{ALPINE_SHA, ALPINE_URL, COMPOSE_SHA, COMPOSE_URL, DOCKER_SHA, DOCKER_URL};
+
 pub const PIPE: &str = r"\\.\pipe\docker_engine";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const ENGINE: &str = "berth-engine";
@@ -23,10 +25,6 @@ pub const WSL_REQUIRED: &str =
     "WSL2 no está habilitado. Ejecuta `wsl --install` como administrador y reinicia.";
 const ALPINE_PATH: &str =
     "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin;";
-const ALPINE: &str = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64";
-const DOCKER: &str = "https://download.docker.com/win/static/stable/x86_64";
-const COMPOSE: &str =
-    "https://github.com/docker/compose/releases/latest/download/docker-compose-windows-x86_64.exe";
 const PROBE: &str = "grep -qi wsl2 /proc/sys/kernel/osrelease && command -v dockerd && (command -v socat || command -v python3)";
 const START: &str = "systemctl start docker 2>/dev/null || service docker start";
 const STOP: &str = "systemctl stop docker 2>/dev/null || service docker stop";
@@ -159,46 +157,6 @@ fn folder(key: &str) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other(format!("{key} no disponible")))
 }
 
-fn version(text: &str) -> Option<[u32; 3]> {
-    let mut parts = text.split('.');
-    let mut numbers = [0; 3];
-    for n in &mut numbers {
-        *n = parts.next()?.parse().ok()?;
-    }
-    parts.next().is_none().then_some(numbers)
-}
-
-fn minirootfs(yaml: &str) -> Option<&str> {
-    yaml.lines()
-        .filter_map(|line| {
-            let name = line
-                .trim_start_matches([' ', '-'])
-                .strip_prefix("file:")?
-                .trim()
-                .trim_matches(['\'', '"']);
-            let v = name
-                .strip_prefix("alpine-minirootfs-")?
-                .strip_suffix("-x86_64.tar.gz")?;
-            Some((version(v)?, name))
-        })
-        .max()
-        .map(|(_, name)| name)
-}
-
-fn cli_zip(index: &str) -> Option<&str> {
-    index
-        .split('"')
-        .filter_map(|name| {
-            let stem = name.strip_suffix(".zip")?;
-            let v = stem
-                .strip_prefix("docker-cli_")
-                .or_else(|| stem.strip_prefix("docker-"))?;
-            Some((version(v)?, stem.starts_with("docker-cli_"), name))
-        })
-        .max()
-        .map(|(_, _, name)| name)
-}
-
 async fn checked(cmd: &mut Command) -> io::Result<String> {
     let program = cmd.as_std().get_program().to_string_lossy().into_owned();
     let out = timeout(Duration::from_secs(600), cmd.output())
@@ -271,14 +229,7 @@ async fn file_hash(path: &Path) -> io::Result<String> {
     certutil_hash(&output)
 }
 
-async fn download(url: &str, dest: &Path) -> io::Result<()> {
-    let sum = checked(curl().arg(format!("{url}.sha256"))).await?;
-    let sha = sum
-        .split_whitespace()
-        .next()
-        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| io::Error::other("SHA-256 publicado no válido"))?
-        .to_ascii_lowercase();
+async fn download(url: &str, sha: &str, dest: &Path) -> io::Result<()> {
     if dest.is_file() && file_hash(dest).await? == sha {
         return Ok(());
     }
@@ -327,30 +278,22 @@ async fn install_cli(root: &Path) -> io::Result<()> {
     fs::create_dir_all(&bin)?;
     fs::create_dir_all(&plugins)?;
     if !bin.join("docker.exe").is_file() {
-        let index = checked(curl().arg(format!("{DOCKER}/"))).await?;
-        let name =
-            cli_zip(&index).ok_or_else(|| io::Error::other("ZIP de Docker no encontrado"))?;
-        let zip = cache.join(name);
-        download(&format!("{DOCKER}/{name}"), &zip).await?;
-        let member = if name.starts_with("docker-cli_") {
-            "bin/docker.exe"
-        } else {
-            "docker/docker.exe"
-        };
+        let zip = cache.join(DOCKER_URL.rsplit_once('/').map_or(DOCKER_URL, |(_, name)| name));
+        download(DOCKER_URL, DOCKER_SHA, &zip).await?;
         checked(
             silent(system32().join("tar.exe"))
                 .arg("-xf")
                 .arg(zip)
                 .arg("-C")
                 .arg(&cache)
-                .args(["--strip-components", "1", member]),
+                .args(["--strip-components", "1", "bin/docker.exe"]),
         )
         .await?;
         fs::rename(cache.join("docker.exe"), bin.join("docker.exe"))?;
     }
     let compose = plugins.join("docker-compose.exe");
     if !compose.is_file() {
-        download(COMPOSE, &compose).await?;
+        download(COMPOSE_URL, COMPOSE_SHA, &compose).await?;
     }
     add_to_path(&bin).await
 }
@@ -367,11 +310,8 @@ async fn install_packages() -> io::Result<()> {
 }
 
 async fn alpine_tarball(cache: &Path) -> io::Result<PathBuf> {
-    let yaml = checked(curl().arg(format!("{ALPINE}/latest-releases.yaml"))).await?;
-    let name =
-        minirootfs(&yaml).ok_or_else(|| io::Error::other("No se encontró minirootfs x86_64"))?;
-    let tarball = cache.join(name);
-    download(&format!("{ALPINE}/{name}"), &tarball).await?;
+    let tarball = cache.join(ALPINE_URL.rsplit_once('/').map_or(ALPINE_URL, |(_, name)| name));
+    download(ALPINE_URL, ALPINE_SHA, &tarball).await?;
     Ok(tarball)
 }
 
@@ -815,34 +755,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn alpine_index_selects_stable_x86_64_minirootfs() {
-        let yaml = r#"
-- arch: x86_64
-  file: alpine-standard-3.30.0-x86_64.iso
-- file: alpine-minirootfs-3.29.0-aarch64.tar.gz
-- file: alpine-minirootfs-3.19.1-x86_64.tar.gz
-- file: 'alpine-minirootfs-3.20.0-x86_64.tar.gz'
-- file: alpine-minirootfs-3.21.0_rc1-x86_64.tar.gz
-"#;
-        assert_eq!(
-            minirootfs(yaml),
-            Some("alpine-minirootfs-3.20.0-x86_64.tar.gz")
-        );
-        assert_eq!(
-            minirootfs("file: alpine-minirootfs-3.21.0-x86.tar.gz"),
-            None
-        );
-    }
-
-    #[test]
-    fn docker_index_compares_numeric_versions_and_prefers_cli() {
-        let index = r#"<a href="docker-29.9.2.zip"><a href="docker-cli_29.10.0.zip">
-          <a href="docker-29.10.0.zip"><a href="docker-30.0.0.zip.sha256">"#;
-        assert_eq!(cli_zip(index), Some("docker-cli_29.10.0.zip"));
-        assert_eq!(
-            cli_zip(r#"href="docker-28.0.1.zip""#),
-            Some("docker-28.0.1.zip")
-        );
+    fn downloads_are_pinned() {
+        for (url, sha) in [
+            (ALPINE_URL, ALPINE_SHA),
+            (DOCKER_URL, DOCKER_SHA),
+            (COMPOSE_URL, COMPOSE_SHA),
+        ] {
+            assert!(!url.contains("latest"));
+            assert_eq!(sha.len(), 64);
+            assert!(sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        }
     }
 
     #[test]
