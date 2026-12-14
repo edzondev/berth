@@ -46,12 +46,30 @@ pub enum DiskJob {
 }
 
 pub fn masked_env(line: &str) -> Option<String> {
-    let (key, _) = line.split_once('=')?;
+    let (key, value) = line.split_once('=')?;
     let upper = key.to_ascii_uppercase();
-    ["PASSWORD", "SECRET", "TOKEN", "KEY"]
+    let sensitive = crate::consts::SECRET_ENV_PARTS
         .iter()
-        .any(|part| upper.contains(part))
-        .then(|| format!("{key}=••••••"))
+        .any(|part| upper.contains(part));
+    (sensitive || has_url_credentials(value))
+        .then(|| format!("{key}={}", crate::strings::MASKED_VALUE))
+}
+
+fn has_url_credentials(value: &str) -> bool {
+    value.match_indices("://").any(|(index, separator)| {
+        let scheme = value[..index]
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '.'))
+            .next()
+            .unwrap_or_default();
+        let authority = value[index + separator.len()..]
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && authority
+                .split_once('@')
+                .is_some_and(|(userinfo, _)| userinfo.contains(':'))
+    })
 }
 
 pub fn sidebar_width(width: f32) -> f32 {
@@ -965,15 +983,46 @@ mod tests {
     };
 
     #[test]
-    fn secrets_are_detected_only_in_the_key() {
-        for name in ["db_PassWord", "secret_id", "ApiToken", "PRIVATE_KEY"] {
+    fn masks_sensitive_keys_and_url_credentials() {
+        for name in [
+            "db_PassWord",
+            "secret_id",
+            "ApiToken",
+            "PRIVATE_KEY",
+            "mysql_passwd",
+            "CREDENTIALS",
+            "Auth_Header",
+            "db_dsn",
+            "ConnString",
+        ] {
             assert_eq!(
                 super::masked_env(&format!("{name}=abc=xyz")),
                 Some(format!("{name}=••••••"))
             );
         }
-        assert_eq!(super::masked_env("MESSAGE=key or token"), None);
-        assert_eq!(super::masked_env("PORT=3000"), None);
+        for value in [
+            "postgres://user:p%40ss@db:5432/app",
+            "redis://:password@localhost",
+            "jdbc:custom+tcp://user:a=b:c@host",
+            "https://example.org/ https://user:pass@host",
+        ] {
+            assert_eq!(
+                super::masked_env(&format!("URL={value}")),
+                Some("URL=••••••".into())
+            );
+        }
+        for line in [
+            "MESSAGE=key or token",
+            "PORT=3000",
+            "PWD=/app",
+            "OLDPWD=/home",
+            "PATH=/bin:/usr/bin",
+            "URL=ssh://git@host:22",
+            "URL=https://localhost:8080/x@y",
+            "URL=https://host?mail=x:y@host",
+        ] {
+            assert_eq!(super::masked_env(line), None, "{line}");
+        }
     }
 
     #[test]

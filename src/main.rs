@@ -4,6 +4,7 @@ mod bridge;
 mod consts;
 mod docker;
 mod state;
+mod strings;
 mod ui;
 
 use gpui_kit::{
