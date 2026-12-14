@@ -27,6 +27,10 @@ Windows 11, i9-14900KF, 64 GB. Mediana de 3×60 s tras reinicio limpio. RAM y CP
 | Docker Desktop | 2779 MB       | 3075 MB                | 1,22 %        | 1,09 %                 | 3,9 s       | 3299 MB           |
 | Podman Desktop | 2057 MB       | 2248 MB                | 4,44 %        | 3,80 %                 | 8,2 s       | 632 MB            |
 
+- RAM = memoria privada del proceso más la VM de WSL2.
+- Instalación limpia de Berth (programa + motor): 410 MB.
+- ¹ Incluye el clic manual en "Encender".
+
 ## Instalación
 
 Necesitas Windows 10/11 x64 con WSL2. Si aún no lo tienes, ejecuta `wsl --install`.
