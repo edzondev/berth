@@ -31,11 +31,11 @@ use windows_sys::Win32::{
 };
 
 use crate::consts::{
-    ALPINE_SHA, ALPINE_URL, COMPOSE_SHA, COMPOSE_URL, DOCKER_SHA, DOCKER_URL, DOCKERD,
+    ALPINE_SHA, ALPINE_URL, COMPOSE_SHA, COMPOSE_URL, CREATE_NO_WINDOW, DOCKER_SHA, DOCKER_URL,
+    DOCKERD,
 };
 
 pub const PIPE: &str = r"\\.\pipe\docker_engine";
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const ENGINE: &str = "berth-engine";
 pub const WSL_REQUIRED: &str =
     "WSL2 no está habilitado. Ejecuta `wsl --install` como administrador y reinicia.";
@@ -218,7 +218,7 @@ fn curl() -> Command {
     cmd
 }
 
-fn certutil_hash(stdout: &str) -> io::Result<String> {
+pub(crate) fn certutil_hash(stdout: &str) -> io::Result<String> {
     let hash = stdout
         .lines()
         .nth(1)

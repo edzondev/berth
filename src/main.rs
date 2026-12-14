@@ -7,6 +7,7 @@ mod state;
 mod strings;
 mod timestamp;
 mod ui;
+pub mod update;
 
 use gpui_kit::{
     component::{Theme, ThemeMode},
@@ -85,5 +86,9 @@ fn main() {
             .detach_and_log_err(cx);
         });
     // Let Tokio close the pipe and reap WSL clients after the UI loop exits.
-    let _ = worker.join();
+    if worker.join().is_ok()
+        && let Err(error) = update::restart_if_requested()
+    {
+        log_failure(format_args!("{} · {error}", strings::RESTART_ERROR));
+    }
 }
