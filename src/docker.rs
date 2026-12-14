@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    io,
     sync::Arc,
     time::Duration,
 };
@@ -478,43 +479,44 @@ fn engine_client() -> Result<Docker, Error> {
     )
 }
 
+fn owner_status(result: io::Result<bool>) -> Result<(), &'static str> {
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("Untrusted docker_engine pipe owner"),
+        Err(_) => Err("Docker Engine no disponible"),
+    }
+}
+
 async fn connect(
     bridge: &Bridge,
 ) -> Result<Option<(Docker, &'static str, Option<String>)>, &'static str> {
-    let check_owner = |name: &str| {
-        if matches!(pipe_owner_trusted(name), Ok(true)) {
-            Ok(())
-        } else {
-            Err("Untrusted docker_engine pipe owner")
-        }
-    };
     const ENGINE_HOST: &str = "npipe:////./pipe/docker_engine";
     let host = std::env::var("DOCKER_HOST").ok().filter(|h| !h.is_empty());
     let managed = host.as_deref() == Some(ENGINE_HOST);
     let named_pipe = host.as_deref().and_then(|h| h.strip_prefix("npipe://"));
     if host.is_some() && !managed {
         if let Some(name) = named_pipe {
-            check_owner(name)?;
+            owner_status(pipe_owner_trusted(name))?;
         }
         if let Some(client) = validated(Docker::connect_with_defaults()).await {
             return Ok(Some((client, "DOCKER_HOST · Docker Engine", None)));
         }
     }
     let pipe = if bridge.distro().is_some() {
-        check_owner(PIPE)?;
+        owner_status(pipe_owner_trusted(PIPE))?;
         engine_client()
     } else if named_pipe.is_some() {
-        check_owner(PIPE)?;
+        owner_status(pipe_owner_trusted(PIPE))?;
         Docker::connect_with_named_pipe(ENGINE_HOST, 5, API_DEFAULT_VERSION)
     } else {
         // Resolve Bollard's pipe default once so we check the same path it opens.
         match bollard::context::resolve_host(ENGINE_HOST) {
             Ok(endpoint) => {
                 if let Some(name) = endpoint.strip_prefix("npipe://") {
-                    check_owner(name)?;
+                    owner_status(pipe_owner_trusted(name))?;
                     Docker::connect_with_host(&endpoint)
                 } else {
-                    check_owner(PIPE)?;
+                    owner_status(pipe_owner_trusted(PIPE))?;
                     Docker::connect_with_host(ENGINE_HOST)
                 }
             }
@@ -1136,6 +1138,19 @@ async fn sample(
 mod tests {
     use super::*;
     use bollard::models::{ContainerCpuUsage, ContainerMemoryStats, PortSummary};
+
+    #[test]
+    fn owner_status_maps_results() {
+        assert_eq!(owner_status(Ok(true)), Ok(()));
+        assert_eq!(
+            owner_status(Ok(false)),
+            Err("Untrusted docker_engine pipe owner")
+        );
+        assert_eq!(
+            owner_status(Err(io::Error::other("pipe busy"))),
+            Err("Docker Engine no disponible")
+        );
+    }
 
     #[test]
     fn stopped_containers_protect_images_and_named_volumes() {
