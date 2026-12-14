@@ -1,0 +1,12 @@
+ui:
+  - changed-files:
+      - any-glob-to-any-file: 'src/ui/**'
+engine:
+  - changed-files:
+      - any-glob-to-any-file: 'src/engine/**'
+docs:
+  - changed-files:
+      - any-glob-to-any-file: ['*.md', 'docs/**', '.github/ISSUE_TEMPLATE/**']
+ci:
+  - changed-files:
+      - any-glob-to-any-file: '.github/workflows/**'

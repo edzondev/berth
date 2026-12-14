@@ -1,0 +1,49 @@
+name: Bug report
+description: Report a problem with Berth
+labels: [bug]
+body:
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      description: Include edition, version, and build if known.
+    validations:
+      required: true
+  - type: input
+    id: wsl
+    attributes:
+      label: WSL version
+      description: Include your WSL version or distribution details.
+    validations:
+      required: true
+  - type: input
+    id: berth
+    attributes:
+      label: Berth version
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Include relevant logs. Remove sensitive information.
+    validations:
+      required: false

@@ -72,6 +72,8 @@ cargo build --release --locked
 
 ## License
 
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
+
 Berth is free software under the MIT License. You can use, copy, modify, and share it free of charge. See [LICENSE](LICENSE) for details.
 
 Berth is not affiliated with or endorsed by Docker, Inc. Docker is a registered trademark of Docker, Inc.
