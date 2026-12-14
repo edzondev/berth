@@ -905,7 +905,9 @@ mod tests {
         println!("SDDL: {sddl}");
         let sid = current_user_sid()?;
         // Windows maps generic all (GA) to file all access (FA) for named pipes.
-        assert_eq!(sddl, format!("D:P(A;;FA;;;SY)(A;;FA;;;{sid})"));
+        // Windows prints the built-in local Administrator (RID 500) as the SDDL alias LA.
+        let user = if sid.starts_with("S-1-5-21-") && sid.ends_with("-500") { "LA" } else { sid };
+        assert_eq!(sddl, format!("D:P(A;;FA;;;SY)(A;;FA;;;{user})"));
         Ok(())
     }
 
