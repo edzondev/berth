@@ -17,6 +17,7 @@ pub const BINARY_LIMIT: &str = "134217728";
 pub const PIPE_BUSY_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 pub const ENGINE_HOST: &str = "npipe:////./pipe/docker_engine";
 pub const ENGINE_POOL_SIZE: usize = 6;
+pub const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 pub const ENGINE_TIMEOUT_SECS: u64 = 120;
 
 pub const DOCKERD: &str = "/usr/bin/dockerd --ip 127.0.0.1";

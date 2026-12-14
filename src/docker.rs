@@ -31,7 +31,7 @@ use futures_util::{StreamExt, TryFutureExt, stream};
 use hyper_named_pipe::NAMED_PIPE_SCHEME;
 use hyper_util::{
     client::legacy::Client,
-    rt::{TokioExecutor, TokioIo},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 use tokio::{
     net::windows::named_pipe::{ClientOptions, NamedPipeClient},
@@ -542,6 +542,8 @@ fn engine_client(name: &str) -> Result<Docker, Error> {
     let client = Client::builder(TokioExecutor::new())
         .http1_title_case_headers(true)
         .pool_max_idle_per_host(ENGINE_POOL_SIZE)
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(crate::consts::POOL_IDLE_TIMEOUT)
         .build(PipeConnector { name: name.into() });
     let host = hex::encode(name);
     Docker::connect_with_custom_transport(
