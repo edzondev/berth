@@ -645,6 +645,7 @@ dependencies = [
  "hyper-named-pipe",
  "hyper-util",
  "tokio",
+ "tower-service",
  "windows-sys 0.61.2",
  "winresource",
 ]

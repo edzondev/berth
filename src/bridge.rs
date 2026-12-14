@@ -489,21 +489,16 @@ fn current_user_sid() -> io::Result<&'static str> {
     }
 }
 
-pub(crate) fn pipe_owner_trusted(name: &str) -> io::Result<bool> {
-    use std::os::windows::io::AsRawHandle;
-
-    let pipe = match ClientOptions::new().open(name) {
-        Ok(pipe) => pipe,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
-        Err(error) => return Err(error),
-    };
+pub(crate) fn handle_owner_trusted(
+    handle: &impl std::os::windows::io::AsRawHandle,
+) -> io::Result<bool> {
     let mut owner = null_mut();
     let mut descriptor = null_mut();
-    // SAFETY: pipe owns the handle. The owner SID borrows the descriptor,
+    // SAFETY: the caller retains the handle. The owner SID borrows the descriptor,
     // which we free after conversion even if the conversion fails.
     let sid = unsafe {
         let status = GetSecurityInfo(
-            pipe.as_raw_handle(),
+            handle.as_raw_handle(),
             SE_KERNEL_OBJECT,
             OWNER_SECURITY_INFORMATION,
             &mut owner,
@@ -898,9 +893,9 @@ mod tests {
     #[tokio::test]
     async fn trusts_current_users_pipe() -> io::Result<()> {
         let name = format!(r"\\.\pipe\berth-owner-test-{}", std::process::id());
-        assert!(pipe_owner_trusted(&name)?);
         let _pipe = instance(&name, true)?;
-        assert!(pipe_owner_trusted(&name)?);
+        let client = ClientOptions::new().open(&name)?;
+        assert!(handle_owner_trusted(&client)?);
         Ok(())
     }
 

@@ -1,12 +1,17 @@
 use std::{
     collections::{HashMap, HashSet},
     io,
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
     time::Duration,
 };
 
-use crate::bridge::{Bridge, PIPE, WSL_REQUIRED, pipe_owner_trusted};
-use crate::{consts::NS_PER_MS, timestamp};
+use crate::bridge::{Bridge, PIPE, WSL_REQUIRED, handle_owner_trusted};
+use crate::consts::{
+    ENGINE_HOST, ENGINE_POOL_SIZE, ENGINE_TIMEOUT_SECS, NS_PER_MS, PIPE_BUSY_RETRY,
+};
+use crate::{strings::UNTRUSTED_PIPE, timestamp};
 use async_channel::{Receiver, Sender};
 use bollard::{
     API_DEFAULT_VERSION, Docker,
@@ -22,12 +27,18 @@ use bollard::{
     },
 };
 use futures_util::{StreamExt, TryFutureExt, stream};
-use hyper_named_pipe::{NAMED_PIPE_SCHEME, NamedPipeConnector};
-use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+use hyper_named_pipe::NAMED_PIPE_SCHEME;
+use hyper_util::{
+    client::legacy::Client,
+    rt::{TokioExecutor, TokioIo},
+};
 use tokio::{
+    net::windows::named_pipe::{ClientOptions, NamedPipeClient},
     task::{AbortHandle, JoinSet},
     time::{self, timeout},
 };
+use tower_service::Service;
+use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 
 const POLL: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(3);
@@ -453,78 +464,118 @@ fn container(item: ContainerSummary) -> Option<Container> {
     })
 }
 
-async fn validated(client: Result<Docker, bollard::errors::Error>) -> Option<Docker> {
-    let client = client.ok()?;
-    // Explicit HTTP clients pin the library version, even for ping. Negotiate first.
-    let client = match timeout(POLL, client.clone().negotiate_version()).await {
-        Ok(Ok(negotiated)) => negotiated,
-        _ => client,
-    };
-    timeout(POLL, client.ping()).await.ok()?.ok()?;
-    Some(client)
+#[derive(Clone)]
+struct PipeConnector {
+    name: Arc<str>,
 }
 
-// Bollard 0.22 disables idle pooling for named pipes. Keep one relay per
-// concurrent stats request, plus a separate live connection for events.
-fn engine_client() -> Result<Docker, Error> {
+// Hyper supplies a URI, but each client is bound to a single pipe.
+impl<Uri> Service<Uri> for PipeConnector {
+    type Response = TokioIo<NamedPipeClient>;
+    type Error = io::Error;
+    type Future = Pin<Box<dyn Future<Output = io::Result<Self::Response>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: Uri) -> Self::Future {
+        let name = self.name.clone();
+        Box::pin(async move {
+            let options = ClientOptions::new();
+            let pipe = loop {
+                match options.open(name.as_ref()) {
+                    Ok(pipe) => break pipe,
+                    Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                        time::sleep(PIPE_BUSY_RETRY).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            if !handle_owner_trusted(&pipe)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    UNTRUSTED_PIPE,
+                ));
+            }
+            Ok(TokioIo::new(pipe))
+        })
+    }
+}
+
+fn permission_denied(error: &Error) -> bool {
+    let mut cause: &(dyn std::error::Error + 'static) = error;
+    loop {
+        if let Some(io) = cause.downcast_ref::<io::Error>() {
+            return io.kind() == io::ErrorKind::PermissionDenied;
+        }
+        let Some(next) = cause.source() else {
+            return false;
+        };
+        cause = next;
+    }
+}
+
+async fn validated(client: Result<Docker, Error>) -> Result<Option<Docker>, &'static str> {
+    let Ok(client) = client else { return Ok(None) };
+    let client = match timeout(POLL, client.clone().negotiate_version()).await {
+        Ok(Ok(negotiated)) => negotiated,
+        Ok(Err(e)) if permission_denied(&e) => return Err(UNTRUSTED_PIPE),
+        _ => client,
+    };
+    match timeout(POLL, client.ping()).await {
+        Ok(Ok(_)) => Ok(Some(client)),
+        Ok(Err(e)) if permission_denied(&e) => Err(UNTRUSTED_PIPE),
+        _ => Ok(None),
+    }
+}
+
+fn engine_client(name: &str) -> Result<Docker, Error> {
     let client = Client::builder(TokioExecutor::new())
         .http1_title_case_headers(true)
-        .pool_max_idle_per_host(6)
-        .build(NamedPipeConnector);
-    let host = hex::encode(PIPE);
+        .pool_max_idle_per_host(ENGINE_POOL_SIZE)
+        .build(PipeConnector { name: name.into() });
+    let host = hex::encode(name);
     Docker::connect_with_custom_transport(
         move |req| client.request(req).map_err(Error::from),
         Some(format!("{NAMED_PIPE_SCHEME}://{host}")),
-        120,
+        ENGINE_TIMEOUT_SECS,
         API_DEFAULT_VERSION,
     )
 }
 
-fn owner_status(result: io::Result<bool>) -> Result<(), &'static str> {
-    match result {
-        Ok(true) => Ok(()),
-        Ok(false) => Err("Untrusted docker_engine pipe owner"),
-        Err(_) => Err("Docker Engine no disponible"),
-    }
+fn pipe_name(endpoint: &str) -> Option<String> {
+    endpoint
+        .strip_prefix("npipe://")
+        .map(|path| path.replace('/', "\\"))
 }
 
 async fn connect(
     bridge: &Bridge,
 ) -> Result<Option<(Docker, &'static str, Option<String>)>, &'static str> {
-    const ENGINE_HOST: &str = "npipe:////./pipe/docker_engine";
     let host = std::env::var("DOCKER_HOST").ok().filter(|h| !h.is_empty());
     let managed = host.as_deref() == Some(ENGINE_HOST);
-    let named_pipe = host.as_deref().and_then(|h| h.strip_prefix("npipe://"));
-    if host.is_some() && !managed {
-        if let Some(name) = named_pipe {
-            owner_status(pipe_owner_trusted(name))?;
-        }
-        if let Some(client) = validated(Docker::connect_with_defaults()).await {
+    if let Some(endpoint) = host.as_deref().filter(|_| !managed) {
+        let client = match pipe_name(endpoint) {
+            Some(name) => validated(engine_client(&name)).await?,
+            None => validated(Docker::connect_with_host(endpoint))
+                .await
+                .ok()
+                .flatten(),
+        };
+        if let Some(client) = client {
             return Ok(Some((client, "DOCKER_HOST · Docker Engine", None)));
         }
     }
-    let pipe = if bridge.distro().is_some() {
-        owner_status(pipe_owner_trusted(PIPE))?;
-        engine_client()
-    } else if named_pipe.is_some() {
-        owner_status(pipe_owner_trusted(PIPE))?;
-        Docker::connect_with_named_pipe(ENGINE_HOST, 5, API_DEFAULT_VERSION)
+    let pipe = if bridge.distro().is_some() || host.is_some() {
+        engine_client(PIPE)
     } else {
-        // Resolve Bollard's pipe default once so we check the same path it opens.
-        match bollard::context::resolve_host(ENGINE_HOST) {
-            Ok(endpoint) => {
-                if let Some(name) = endpoint.strip_prefix("npipe://") {
-                    owner_status(pipe_owner_trusted(name))?;
-                    Docker::connect_with_host(&endpoint)
-                } else {
-                    owner_status(pipe_owner_trusted(PIPE))?;
-                    Docker::connect_with_host(ENGINE_HOST)
-                }
-            }
-            Err(error) => Err(error),
-        }
+        bollard::context::resolve_host(ENGINE_HOST).and_then(|endpoint| {
+            let name = pipe_name(&endpoint);
+            engine_client(name.as_deref().unwrap_or(PIPE))
+        })
     };
-    if let Some(client) = validated(pipe).await {
+    if let Some(client) = validated(pipe).await? {
         let label = if managed {
             "DOCKER_HOST · Docker Engine"
         } else {
@@ -1134,17 +1185,43 @@ mod tests {
     use super::*;
     use bollard::models::{ContainerCpuUsage, ContainerMemoryStats, PortSummary};
 
+    #[tokio::test]
+    async fn connector_accepts_own_pipe() -> io::Result<()> {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let name = format!(r"\\.\pipe\berth-connector-{}", std::process::id());
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&name)?;
+        let mut connector = PipeConnector { name: name.into() };
+        let client = timeout(POLL, connector.call(())).await??;
+        server.connect().await?;
+        assert!(handle_owner_trusted(client.inner())?);
+        Ok(())
+    }
+
     #[test]
-    fn owner_status_maps_results() {
-        assert_eq!(owner_status(Ok(true)), Ok(()));
+    fn normalizes_pipe_endpoints() {
+        assert_eq!(pipe_name(ENGINE_HOST).as_deref(), Some(PIPE));
         assert_eq!(
-            owner_status(Ok(false)),
-            Err("Untrusted docker_engine pipe owner")
+            pipe_name("npipe:////./pipe/dockerDesktopLinuxEngine").as_deref(),
+            Some(r"\\.\pipe\dockerDesktopLinuxEngine")
         );
-        assert_eq!(
-            owner_status(Err(io::Error::other("pipe busy"))),
-            Err("Docker Engine no disponible")
-        );
+        assert!(pipe_name("tcp://localhost:2375").is_none());
+    }
+
+    #[tokio::test]
+    async fn denied_pipe_does_not_fall_back() -> io::Result<()> {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let name = format!(r"\\.\pipe\berth-denied-{}", std::process::id());
+        let _server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .access_inbound(false)
+            .create(&name)?;
+        assert!(matches!(
+            validated(engine_client(&name)).await,
+            Err(UNTRUSTED_PIPE)
+        ));
+        Ok(())
     }
 
     #[test]
@@ -1330,13 +1407,10 @@ mod tests {
         other.ensure().await.expect("external pipe");
         assert!(other.distro().is_none());
         other.close().await;
-        let client = validated(Docker::connect_with_named_pipe(
-            "npipe:////./pipe/docker_engine",
-            5,
-            API_DEFAULT_VERSION,
-        ))
-        .await
-        .expect("ping through named pipe");
+        let client = validated(engine_client(PIPE))
+            .await
+            .expect("trusted owner")
+            .expect("ping through named pipe");
         let items = client.list_containers(None).await.expect("list");
         eprintln!("{distro}: {} running", items.len());
         let mut logs = stream::select_all(items.into_iter().filter_map(container).map(|item| {
