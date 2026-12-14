@@ -31,14 +31,14 @@ use windows_sys::Win32::{
 };
 
 use crate::consts::{
-    ALPINE_SHA, ALPINE_URL, COMPOSE_SHA, COMPOSE_URL, DOCKER_SHA, DOCKER_URL, DOCKERD,
+    ALPINE_SHA, ALPINE_URL, COMPOSE_SHA, COMPOSE_URL, CREATE_NO_WINDOW, DOCKER_SHA, DOCKER_URL,
+    DOCKERD, WSL_LIST_TIMEOUT, WSL_RUNNING,
 };
 
+use crate::strings::{self, WSL_REQUIRED};
+
 pub const PIPE: &str = r"\\.\pipe\docker_engine";
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const ENGINE: &str = "berth-engine";
-pub const WSL_REQUIRED: &str =
-    "WSL2 no está habilitado. Ejecuta `wsl --install` como administrador y reinicia.";
 const ALPINE_PATH: &str =
     "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin;";
 const PROBE: &str = "grep -qi wsl2 /proc/sys/kernel/osrelease && command -v dockerd && (command -v socat || command -v python3)";
@@ -170,15 +170,15 @@ fn folder(key: &str) -> io::Result<PathBuf> {
     std::env::var_os(key)
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .ok_or_else(|| io::Error::other(format!("{key} no disponible")))
+        .ok_or_else(|| io::Error::other(strings::missing(key)))
 }
 
 async fn checked(cmd: &mut Command) -> io::Result<String> {
     let program = cmd.as_std().get_program().to_string_lossy().into_owned();
     let out = timeout(Duration::from_secs(600), cmd.output())
         .await
-        .map_err(|_| io::Error::other(format!("{program} agotó el tiempo de espera")))?
-        .map_err(|e| io::Error::other(format!("{program} · {e}")))?;
+        .map_err(|_| io::Error::other(strings::timed_out(&program)))?
+        .map_err(|e| io::Error::other(strings::detail(program, e)))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -187,7 +187,7 @@ async fn checked(cmd: &mut Command) -> io::Result<String> {
             .chain(stdout.lines())
             .map(str::trim)
             .find(|line| !line.is_empty())
-            .unwrap_or("falló el comando");
+            .unwrap_or(strings::COMMAND_FAILED);
         return Err(io::Error::other(detail.replace('\0', "")));
     }
     Ok(stdout.into_owned())
@@ -199,8 +199,8 @@ fn install_error(step: &str, err: impl std::fmt::Display) -> String {
         .lines()
         .map(str::trim)
         .find(|s| !s.is_empty())
-        .unwrap_or("Error desconocido");
-    format!("{}: {first}", step.trim_end_matches('…'))
+        .unwrap_or(strings::UNKNOWN_ERROR);
+    strings::install_error(step, first)
         .chars()
         .take(160)
         .collect()
@@ -218,7 +218,7 @@ fn curl() -> Command {
     cmd
 }
 
-fn certutil_hash(stdout: &str) -> io::Result<String> {
+pub(crate) fn certutil_hash(stdout: &str) -> io::Result<String> {
     let hash = stdout
         .lines()
         .nth(1)
@@ -228,7 +228,7 @@ fn certutil_hash(stdout: &str) -> io::Result<String> {
         .to_ascii_lowercase();
     if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(io::Error::other(
-            "SHA-256 no válido en la salida de certutil",
+            strings::INVALID_HASH,
         ));
     }
     Ok(hash)
@@ -253,7 +253,7 @@ async fn download(url: &str, sha: &str, dest: &Path) -> io::Result<()> {
     if !temp.is_file() || file_hash(&temp).await? != sha {
         checked(curl().arg("-o").arg(&temp).arg(url)).await?;
         if file_hash(&temp).await? != sha {
-            return Err(io::Error::other(format!("SHA-256 incorrecto · {url}")));
+            return Err(io::Error::other(strings::hash_mismatch(url)));
         }
     }
     fs::rename(temp, dest)
@@ -346,7 +346,7 @@ async fn ensure_wsl() -> io::Result<()> {
 }
 
 async fn install_engine(progress: impl Fn(&'static str)) -> Result<(), String> {
-    let mut step = "Descargando Alpine…";
+    let mut step = strings::ALPINE_PROGRESS;
     progress(step);
     let result: io::Result<()> = async {
         ensure_wsl().await?;
@@ -357,14 +357,14 @@ async fn install_engine(progress: impl Fn(&'static str)) -> Result<(), String> {
         fs::write(cache.join("installing"), [])?;
         let list = timeout(Duration::from_secs(15), wsl().args(["-l", "-q"]).output())
             .await
-            .map_err(|_| io::Error::other("WSL no responde"))??;
+            .map_err(|_| io::Error::other(strings::WSL_TIMEOUT))??;
         if !list.status.success() {
             return Err(io::Error::other(WSL_REQUIRED));
         }
         let names = distros(&list.stdout);
         if pick(&names).is_none() {
             let tarball = alpine_tarball(&cache).await?;
-            step = "Creando berth-engine…";
+            step = strings::ENGINE_PROGRESS;
             progress(step);
             let dest = root.join("wsl").join(ENGINE);
             fs::create_dir_all(&dest)?;
@@ -377,10 +377,10 @@ async fn install_engine(progress: impl Fn(&'static str)) -> Result<(), String> {
             )
             .await?;
         }
-        step = "Instalando Docker…";
+        step = strings::DOCKER_PROGRESS;
         progress(step);
         install_packages().await?;
-        step = "Instalando docker.exe…";
+        step = strings::CLI_PROGRESS;
         progress(step);
         install_cli(&root).await
     }
@@ -460,7 +460,7 @@ fn current_user_sid() -> io::Result<&'static str> {
     // Serialize fallible initialization without caching a failed token query.
     let _guard = INIT
         .lock()
-        .map_err(|_| io::Error::other("SID lock poisoned"))?;
+        .map_err(|_| io::Error::other(strings::SID_ERROR))?;
     if let Some(sid) = SID.get() {
         return Ok(sid);
     }
@@ -489,21 +489,16 @@ fn current_user_sid() -> io::Result<&'static str> {
     }
 }
 
-pub(crate) fn pipe_owner_trusted(name: &str) -> io::Result<bool> {
-    use std::os::windows::io::AsRawHandle;
-
-    let pipe = match ClientOptions::new().open(name) {
-        Ok(pipe) => pipe,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
-        Err(error) => return Err(error),
-    };
+pub(crate) fn handle_owner_trusted(
+    handle: &impl std::os::windows::io::AsRawHandle,
+) -> io::Result<bool> {
     let mut owner = null_mut();
     let mut descriptor = null_mut();
-    // SAFETY: pipe owns the handle. The owner SID borrows the descriptor,
+    // SAFETY: the caller retains the handle. The owner SID borrows the descriptor,
     // which we free after conversion even if the conversion fails.
     let sid = unsafe {
         let status = GetSecurityInfo(
-            pipe.as_raw_handle(),
+            handle.as_raw_handle(),
             SE_KERNEL_OBJECT,
             OWNER_SECURITY_INFORMATION,
             &mut owner,
@@ -516,7 +511,7 @@ pub(crate) fn pipe_owner_trusted(name: &str) -> io::Result<bool> {
             return Err(io::Error::from_raw_os_error(status as i32));
         }
         let sid = if owner.is_null() {
-            Err(io::Error::other("Missing pipe owner"))
+            Err(io::Error::other(strings::NO_OWNER))
         } else {
             sid_string(owner)
         };
@@ -665,7 +660,7 @@ impl Bridge {
 
     pub async fn discover(&mut self) -> io::Result<()> {
         self.wsl_ok = true;
-        let output = match timeout(Duration::from_secs(10), wsl().args(["-l", "-q"]).output()).await
+        let output = match timeout(WSL_LIST_TIMEOUT, wsl().args(["-l", "-q"]).output()).await
         {
             Ok(Ok(out)) => out,
             Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => {
@@ -699,11 +694,19 @@ impl Bridge {
     }
 
     pub async fn engine_stopped(&self) -> bool {
-        self.distro
+        if !self.distro
             .as_ref()
             .is_some_and(|d| d.eq_ignore_ascii_case(ENGINE))
-            && !pipe_exists()
-            && !socket_ready().await
+            || pipe_exists()
+        {
+            return false;
+        }
+        // A socket probe would start a stopped distribution. Only enter a known running one.
+        let running = matches!(
+            timeout(WSL_LIST_TIMEOUT, wsl().args(WSL_RUNNING).output()).await,
+            Ok(Ok(out)) if out.status.success() && pick(&distros(&out.stdout)).is_some()
+        );
+        !running || !socket_ready().await
     }
 
     pub fn can_install(&self) -> bool {
@@ -712,10 +715,10 @@ impl Bridge {
 
     pub async fn install(&mut self, progress: impl Fn(&'static str)) -> Result<(), String> {
         if !self.can_install() || pipe_exists() {
-            return Err("Ya hay un motor Docker disponible".into());
+            return Err(strings::ENGINE_EXISTS.into());
         }
         install_engine(&progress).await?;
-        progress("Encendiendo motor…");
+        progress(strings::START_ENGINE);
         self.distro = Some(ENGINE.to_owned());
         let result = async {
             self.power(true).await?;
@@ -725,7 +728,7 @@ impl Bridge {
                 checked(docker_cli(&root).args(["version", "--format", "{{.Server.Version}}"])),
             )
             .await
-            .map_err(|_| "El canal de Docker no responde")?
+            .map_err(|_| strings::PIPE_TIMEOUT)?
             .map_err(|e| e.to_string())?;
             fs::remove_file(root.join("cache/installing")).map_err(|e| e.to_string())
         }
@@ -733,14 +736,14 @@ impl Bridge {
         if let Err(error) = result {
             self.close().await;
             self.distro = None;
-            return Err(install_error("Encendiendo motor…", error));
+            return Err(install_error(strings::START_ENGINE, error));
         }
         Ok(())
     }
 
     fn mark_external(&mut self) {
         if !self.external {
-            eprintln!("Berth: {PIPE} externo");
+            eprintln!("Berth: external {PIPE}");
         }
         self.external = true;
     }
@@ -777,7 +780,7 @@ impl Bridge {
                         match timeout(Duration::from_secs(5), check_context()).await {
                             Ok(Ok(())) => {}
                             Ok(Err(e)) => eprintln!("Berth: docker context: {e}"),
-                            Err(_) => eprintln!("Berth: docker context agotó el tiempo de espera"),
+                            Err(_) => eprintln!("Berth: docker context timed out"),
                         }
                     });
                 }
@@ -800,7 +803,7 @@ impl Bridge {
     async fn start_daemon(&mut self) -> Result<(), String> {
         self.ensure().await.map_err(|e| e.to_string())?;
         if self.external {
-            return Err("El canal de Docker está ocupado".into());
+            return Err(strings::PIPE_BUSY.into());
         }
         if socket_ready().await {
             return Ok(());
@@ -814,7 +817,7 @@ impl Bridge {
                 if let Some(child) = &mut self.daemon
                     && let Some(status) = child.try_wait().map_err(|e| e.to_string())?
                 {
-                    return Err(format!("dockerd terminó antes de iniciar ({status})"));
+                    return Err(strings::daemon_exit(status));
                 }
                 if socket_ready().await {
                     return Ok(());
@@ -823,7 +826,7 @@ impl Bridge {
             }
         })
         .await
-        .unwrap_or_else(|_| Err("dockerd no respondió en 60 s".into()));
+        .unwrap_or_else(|_| Err(strings::DAEMON_TIMEOUT.into()));
         if result.is_err() {
             self.close().await;
         }
@@ -847,7 +850,7 @@ impl Bridge {
             let _ = child.kill().await;
         }
         if stopped.is_err() {
-            return Err("dockerd no se detuvo en 15 s".into());
+            return Err(strings::STOP_TIMEOUT.into());
         }
         let _ = silent(system32().join("wsl.exe"))
             .arg("--terminate")
@@ -867,7 +870,7 @@ impl Bridge {
     }
 
     pub async fn power(&mut self, start: bool) -> Result<(), String> {
-        let name = self.distro().ok_or("Motor WSL2 no disponible")?;
+        let name = self.distro().ok_or(strings::WSL_ENGINE_MISSING)?;
         if !start {
             self.stop_listener().await;
         }
@@ -881,8 +884,8 @@ impl Bridge {
         let script = if start { START } else { STOP };
         let result = timeout(Duration::from_secs(60), shell(&name, script).status()).await;
         if !matches!(result, Ok(Ok(status)) if status.success()) {
-            let action = if start { "encender" } else { "apagar" };
-            return Err(format!("No se pudo {action} Docker en {name}"));
+            let action = if start { strings::POWER_START } else { strings::POWER_STOP };
+            return Err(strings::power_failed(action, name));
         }
         if start {
             self.ensure().await.map_err(|e| e.to_string())?;
@@ -898,9 +901,9 @@ mod tests {
     #[tokio::test]
     async fn trusts_current_users_pipe() -> io::Result<()> {
         let name = format!(r"\\.\pipe\berth-owner-test-{}", std::process::id());
-        assert!(pipe_owner_trusted(&name)?);
         let _pipe = instance(&name, true)?;
-        assert!(pipe_owner_trusted(&name)?);
+        let client = ClientOptions::new().open(&name)?;
+        assert!(handle_owner_trusted(&client)?);
         Ok(())
     }
 
@@ -986,7 +989,7 @@ mod tests {
     fn certutil_parses_localized_output() {
         let hash = "81cff13ba0fd72496e347400d2757b659014fdcc9e9efefaaef54549915968db";
         let output = format!(
-            "SHA256 hash de assets/berth.ico:\r\n{hash}\r\nCertUtil: -hashfile comando completado correctamente.\r\n"
+            "SHA256 hash of assets/berth.ico:\r\n{hash}\r\nCertUtil: -hashfile command completed successfully.\r\n"
         );
         assert_eq!(certutil_hash(&output).expect("SHA256"), hash);
         assert_eq!(
@@ -1000,12 +1003,12 @@ mod tests {
     fn short_install_errors() {
         assert_eq!(
             install_error(
-                "Descargando Alpine…",
-                "\r\n  Falló la descarga\n + FullyQualifiedErrorId"
+                "Downloading Alpine…",
+                "\r\n  Download failed\n + FullyQualifiedErrorId"
             ),
-            "Descargando Alpine: Falló la descarga"
+            "Downloading Alpine: Download failed"
         );
-        assert_eq!(install_error("Paso", "é".repeat(200)).chars().count(), 160);
+        assert_eq!(install_error("Step", "🦀".repeat(200)).chars().count(), 160);
     }
 
     #[tokio::test]
@@ -1020,7 +1023,7 @@ mod tests {
                 "$env:TEST_PATH",
             )
             + "[Console]::Write($path + $bin)";
-        let bin = r"C:\Users\Ana Pérez\Berth\bin";
+        let bin = r"C:\Users\Alex Иванов\Berth\bin";
         let run = |path: &str| {
             let mut cmd = silent(system32().join(r"WindowsPowerShell\v1.0\powershell.exe"));
             cmd.args([
@@ -1035,7 +1038,7 @@ mod tests {
             .env("BERTH_BIN", bin);
             cmd
         };
-        let duplicate = r"D:\Tools;C:\USERS\ANA PÉREZ\berth\BIN\;C:\Program Files";
+        let duplicate = r"D:\Tools;C:\USERS\ALEX ИВАНОВ\berth\BIN\;C:\Program Files";
         assert!(
             checked(&mut run(duplicate))
                 .await
@@ -1048,13 +1051,13 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "Descarga y verifica Alpine sin importar una distro"]
+    #[ignore = "Downloads and verifies Alpine without importing a distribution"]
     async fn verify_alpine_download() -> io::Result<()> {
         let dir = PathBuf::from("target").join(format!("Alpine test {}", std::process::id()));
         fs::create_dir(&dir)?;
         let tarball = alpine_tarball(&dir).await?;
         eprintln!(
-            "Creando berth-engine… verificado hasta el paso previo a importar {}",
+            "Creating berth-engine… verified up to import of {}",
             tarball.display()
         );
         fs::rename(&tarball, tarball.with_added_extension("part"))?;
@@ -1085,7 +1088,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "Instala berth-engine y las CLI, modifica el PATH de usuario y descarga hello-world"]
+    #[ignore = "Installs berth-engine and CLIs, changes user PATH and downloads hello-world"]
     async fn install_and_run_hello_world() -> Result<(), String> {
         let mut bridge = Bridge::default();
         bridge.install(|step| eprintln!("{step}")).await?;

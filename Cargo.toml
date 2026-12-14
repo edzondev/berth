@@ -1,9 +1,9 @@
 [package]
 name = "berth"
-version = "0.1.0"
+version = "0.1.1"
 license = "MIT"
 edition = "2024"
-rust-version = "1.91.0"
+rust-version = "1.100.1"
 
 [dependencies]
 windows-sys = { version = "0.61", features = [
@@ -18,7 +18,10 @@ gpui-kit = { version = "0.13", default-features = false, features = ["gpui-fast"
 bollard = "0.22"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 hyper-named-pipe = "0.1"
+tower-service = "0.3"
 hex = "0.4"
+ed25519-compact = { version = "2", default-features = false }
+serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "process", "io-util"] }
 futures-util = "0.3"
 async-channel = "2"

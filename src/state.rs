@@ -10,10 +10,12 @@ use gpui_kit::{
 };
 
 use crate::bridge::system32;
+use crate::consts::STANDALONE;
 use crate::docker::{
     Command, Container, Event, GroupAction, ImageRow, Inspection, Level, Metrics,
     RawLogLine as LogEntry, VolumeRow,
 };
+use crate::{strings, timestamp, update};
 
 const COLORS: [u32; 6] = [0x70aaff, 0xf5b84b, 0x54d6a0, 0xb096ff, 0xf58bb9, 0x53dbea];
 const LIMIT: usize = 5000;
@@ -51,8 +53,7 @@ pub fn masked_env(line: &str) -> Option<String> {
     let sensitive = crate::consts::SECRET_ENV_PARTS
         .iter()
         .any(|part| upper.contains(part));
-    (sensitive || has_url_credentials(value))
-        .then(|| format!("{key}={}", crate::strings::MASKED_VALUE))
+    (sensitive || has_url_credentials(value)).then(|| strings::masked_env(key))
 }
 
 fn has_url_credentials(value: &str) -> bool {
@@ -232,7 +233,20 @@ fn group_targets(
         .collect()
 }
 
+pub enum UpdateState {
+    Idle,
+    Checking,
+    Minor(update::Release),
+    Downloading,
+    Ready(update::Download),
+    Confirm(Option<update::Download>),
+    Installing,
+    Message(String),
+}
+
 pub struct State {
+    pub settings: update::Settings,
+    pub updater: UpdateState,
     pub view: View,
     window_visible: bool,
     pub images: Vec<ImageRow>,
@@ -248,6 +262,8 @@ pub struct State {
     pub refreshing: Option<Instant>,
     pub engine_busy: bool,
     pub can_install: bool,
+    pub can_refresh: bool,
+    pub wsl_required: bool,
     pub install_progress: Option<&'static str>,
     pub distro: Option<String>,
     pub connection: Result<&'static str, &'static str>,
@@ -281,9 +297,8 @@ impl State {
         })
         .detach();
         focus.focus(window, cx);
-        let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Buscar contenedores o proyectos...")
-        });
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(strings::SEARCH_CONTAINERS));
         cx.subscribe(&search, |this, input, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.query = input.read(cx).value().trim().to_lowercase();
@@ -292,7 +307,7 @@ impl State {
             }
         })
         .detach();
-        let log_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filtrar en logs..."));
+        let log_input = cx.new(|cx| InputState::new(window, cx).placeholder(strings::FILTER_LOGS));
         cx.subscribe(&log_input, |this, input, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.logs.query = input.read(cx).value().trim().to_lowercase();
@@ -328,7 +343,9 @@ impl State {
             }
         })
         .detach();
-        Self {
+        let mut state = Self {
+            settings: update::Settings::load(),
+            updater: UpdateState::Idle,
             view: View::default(),
             window_visible: window.is_visible(),
             images: Vec::new(),
@@ -344,12 +361,14 @@ impl State {
             refreshing: None,
             engine_busy: false,
             can_install: false,
+            can_refresh: false,
+            wsl_required: false,
             install_progress: None,
             distro: None,
             commands,
             search,
             focus,
-            connection: Err("Conectando…"),
+            connection: Err(strings::CONNECTING),
             containers: Vec::new(),
             metrics: HashMap::new(),
             collapsed: HashSet::new(),
@@ -361,7 +380,93 @@ impl State {
             scroll: UniformListScrollHandle::new(),
             query: String::new(),
             error: None,
+        };
+        if state.settings.due(timestamp::now().as_secs()) {
+            state.check_updates(true, cx);
         }
+        state
+    }
+
+    pub fn toggle_updates(&mut self, cx: &mut Context<Self>) {
+        self.settings.auto_update = !self.settings.auto_update;
+        if let Err(error) = self.settings.save() {
+            self.settings.auto_update = !self.settings.auto_update;
+            self.error = Some(error.to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn check_updates(&mut self, automatic: bool, cx: &mut Context<Self>) {
+        if !matches!(self.updater, UpdateState::Idle | UpdateState::Message(_)) {
+            return;
+        }
+        self.settings.last_check = timestamp::now().as_secs();
+        if let Err(error) = self.settings.save() {
+            self.error = Some(error.to_string());
+        }
+        self.updater = UpdateState::Checking;
+        let task = cx.background_executor().spawn(async { update::check() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Some(release)) if release.confirm_minor => {
+                        this.updater = UpdateState::Minor(release);
+                    }
+                    Ok(Some(release)) => this.download_update(release, cx),
+                    Ok(None) if automatic => this.updater = UpdateState::Idle,
+                    Ok(None) => this.updater = UpdateState::Message(strings::UP_TO_DATE.into()),
+                    Err(error) => this.updater = UpdateState::Message(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn download_update(&mut self, release: update::Release, cx: &mut Context<Self>) {
+        self.updater = UpdateState::Downloading;
+        let task = cx
+            .background_executor()
+            .spawn(async move { update::download(&release) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.updater = match result {
+                    Ok(file) => UpdateState::Ready(file),
+                    Err(error) => UpdateState::Message(error.to_string()),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn confirm_update(&mut self, cx: &mut Context<Self>) {
+        match std::mem::replace(&mut self.updater, UpdateState::Idle) {
+            UpdateState::Minor(release) => self.download_update(release, cx),
+            UpdateState::Ready(file) => self.updater = UpdateState::Confirm(Some(file)),
+            UpdateState::Confirm(file) => {
+                self.updater = UpdateState::Installing;
+                let task = cx
+                    .background_executor()
+                    .spawn(async move { update::install(file) });
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update(cx, |this, cx| match result {
+                        Ok(()) => cx.quit(),
+                        Err(error) => {
+                            this.updater = UpdateState::Message(error.to_string());
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            other => self.updater = other,
+        }
+        cx.notify();
     }
 
     pub fn install_engine(&mut self, cx: &mut Context<Self>) {
@@ -379,7 +484,7 @@ impl State {
         let task = cx.background_executor().spawn(async {
             let windows = system32()
                 .parent()
-                .ok_or_else(|| std::io::Error::other("Directorio de Windows no disponible"))?;
+                .ok_or_else(|| std::io::Error::other(strings::WINDOWS_MISSING))?;
             std::process::Command::new(windows.join("explorer.exe"))
                 .arg(crate::bridge::home()?)
                 .spawn()
@@ -388,7 +493,7 @@ impl State {
         cx.spawn(async move |this, cx| {
             if let Err(error) = task.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.error = Some(format!("No se pudo abrir la carpeta de Berth · {error}"));
+                    this.error = Some(strings::open_folder_error(error));
                     cx.notify();
                 });
             }
@@ -464,9 +569,9 @@ impl State {
         self.close_inspection();
         self.refreshing = None;
         let hint = match view {
-            View::Containers => "Buscar contenedores o proyectos...",
-            View::Images => "Buscar imágenes por tag o ID...",
-            View::Volumes => "Buscar volúmenes...",
+            View::Containers => strings::SEARCH_CONTAINERS,
+            View::Images => strings::SEARCH_IMAGES,
+            View::Volumes => strings::SEARCH_VOLUMES,
         };
         self.search
             .update(cx, |input, cx| input.set_placeholder(hint, window, cx));
@@ -477,9 +582,14 @@ impl State {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if !self.can_refresh || self.engine_busy {
+            return;
+        }
+        if self.connection.is_err() {
+            let _ = self.commands.try_send(Command::Refresh);
+            return;
+        }
         if self.refreshing.is_none()
-            && self.connection.is_ok()
-            && !self.engine_busy
             && (self.view == View::Containers || self.disk_job.is_none())
             && self.commands.try_send(self.view.refresh()).is_ok()
         {
@@ -525,7 +635,7 @@ impl State {
                 DiskJob::Remove(self.view, id.into())
             });
         } else {
-            self.error = Some("No se pudo enviar la acción a Docker".into());
+            self.error = Some(strings::ACTION_FAILED.into());
         }
         cx.notify();
     }
@@ -546,7 +656,7 @@ impl State {
             if self.commands.try_send(Command::Inspect(id.into())).is_ok() {
                 self.inspecting = Some(id.into());
             } else {
-                self.error = Some("No se pudo consultar el contenedor".into());
+                self.error = Some(strings::INSPECT_FAILED.into());
             }
         }
         cx.notify();
@@ -554,8 +664,8 @@ impl State {
 
     fn show_freed(&mut self, bytes: Option<u64>, cx: &mut Context<Self>) {
         let message = match bytes {
-            Some(bytes) => format!("Liberados {:.1} MB", bytes as f64 / 1_000_000.),
-            None => "Volumen eliminado · espacio liberado desconocido".into(),
+            Some(bytes) => strings::freed(bytes as f64 / 1_000_000.),
+            None => strings::SPACE_UNKNOWN.into(),
         };
         let start = Instant::now();
         self.notice = Some((message, start));
@@ -591,7 +701,7 @@ impl State {
     }
 
     pub fn run_group(&mut self, project: &str, action: GroupAction, cx: &mut Context<Self>) {
-        if self.engine_busy || project == "standalone" {
+        if self.engine_busy || project == STANDALONE {
             return;
         }
         // Search only changes the rows shown, never the scope of a stack action.
@@ -643,7 +753,7 @@ impl State {
             }
             self.error = None;
         } else {
-            self.error = Some("No se pudo enviar la acción a Docker".into());
+            self.error = Some(strings::ACTION_FAILED.into());
         }
         cx.notify();
     }
@@ -664,7 +774,7 @@ impl State {
         cx.spawn(async move |this, cx| {
             if let Err(error) = launch.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.error = Some(format!("No se pudo abrir la terminal · {error}"));
+                    this.error = Some(strings::terminal_error(error));
                     cx.notify();
                 });
             }
@@ -715,8 +825,16 @@ impl State {
                     self.refresh(cx);
                 }
             }
-            Event::ConnectionChanged(status, distro, can_install) => {
+            Event::ConnectionChanged {
+                status,
+                distro,
+                can_install,
+                can_refresh,
+                wsl_required,
+            } => {
                 self.can_install = can_install;
+                self.can_refresh = can_refresh;
+                self.wsl_required = wsl_required;
                 self.distro = distro;
                 if self.connection.is_ok() && status.is_err() {
                     self.error = None;
@@ -824,7 +942,7 @@ impl State {
                         } else {
                             &id
                         };
-                        format!("{name} {message}")
+                        strings::disk_error(name, message)
                     }
                     _ => message,
                 });
@@ -857,7 +975,7 @@ impl State {
                     .iter()
                     .find(|c| c.id == id)
                     .map_or(&id, |c| &c.name);
-                self.error = Some(format!("{name} · {message}"));
+                self.error = Some(strings::detail(name, message));
             }
         }
         true
@@ -869,10 +987,7 @@ impl State {
 
     pub fn counts(&self) -> String {
         let active = running(&self.containers);
-        format!(
-            "{active} running · {} stopped",
-            self.containers.len() - active
-        )
+        strings::container_counts(active, self.containers.len() - active)
     }
 }
 
@@ -896,7 +1011,7 @@ fn shell_args(id: &str, distro: Option<&str>) -> std::io::Result<Vec<std::ffi::O
                     .filter(|path| path.is_file())
             })
             .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "Docker CLI not found")
+                std::io::Error::new(std::io::ErrorKind::NotFound, strings::CLI_MISSING)
             })?;
         args.push(cli.into_os_string());
     }
@@ -918,10 +1033,10 @@ fn launch_shell(id: &str, name: &str, distro: Option<&str>) -> std::io::Result<(
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Nombre o ID no válido",
+            strings::INVALID_NAME,
         ));
     }
-    let title = format!("Berth · {name}");
+    let title = strings::terminal_title(name);
     let args = shell_args(id, distro)?;
     let terminal = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
@@ -949,8 +1064,8 @@ fn launch_shell(id: &str, name: &str, distro: Option<&str>) -> std::io::Result<(
 
 fn sort(items: &mut [Container]) {
     items.sort_by(|a, b| {
-        (a.project == "standalone", &a.project, &a.name).cmp(&(
-            b.project == "standalone",
+        (a.project == STANDALONE, &a.project, &a.name).cmp(&(
+            b.project == STANDALONE,
             &b.project,
             &b.name,
         ))

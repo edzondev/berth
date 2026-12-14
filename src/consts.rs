@@ -1,3 +1,30 @@
+pub const STANDALONE: &str = "standalone";
+pub const INITIAL_RETRY: std::time::Duration = std::time::Duration::from_secs(3);
+pub const MAX_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+pub const WSL_RUNNING: [&str; 3] = ["-l", "--running", "-q"];
+pub const WSL_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const LATEST_RELEASE: &str = "https://api.github.com/repos/edzondev/berth/releases/latest";
+pub const RELEASE_ROOT: &str = "https://github.com/edzondev/berth/releases/download";
+pub const UPDATE_KEY: &str = include_str!("../assets/update-public-key.hex");
+pub const UPDATE_FILES: [&str; 3] = ["checksums.txt", "checksums.txt.sig", "berth.exe"];
+pub const SETTINGS_FILE: &str = "settings.txt";
+pub const PREVIOUS: &str = "previous";
+pub const UPDATE_INTERVAL: u64 = 24 * 60 * 60;
+pub const CURL_ARGS: &[&str] = &[
+    "--disable", "--fail", "--silent", "--show-error", "--location",
+    "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5",
+    "--connect-timeout", "15", "--max-time", "180", "--max-filesize",
+];
+pub const METADATA_LIMIT: &str = "1048576";
+pub const BINARY_LIMIT: &str = "134217728";
+
+pub const PIPE_BUSY_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
+pub const ENGINE_HOST: &str = "npipe:////./pipe/docker_engine";
+pub const ENGINE_POOL_SIZE: usize = 6;
+pub const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub const ENGINE_TIMEOUT_SECS: u64 = 120;
+
 pub const DOCKERD: &str = "/usr/bin/dockerd --ip 127.0.0.1";
 
 // FILETIME counts 100 ns intervals since 1601-01-01 UTC.
