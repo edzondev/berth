@@ -866,11 +866,21 @@ fn shell_args(id: &str, distro: Option<&str>) -> std::io::Result<Vec<std::ffi::O
         args.push(system32().join("wsl.exe").into_os_string());
         args.extend(["-d", distro, "--", "docker"].map(std::ffi::OsString::from));
     } else {
-        args.push(
-            crate::bridge::home()?
-                .join("bin/docker.exe")
-                .into_os_string(),
-        );
+        let cli = crate::bridge::home()
+            .ok()
+            .map(|dir| dir.join("bin/docker.exe"))
+            .filter(|path| path.is_file())
+            .or_else(|| {
+                std::env::var_os("ProgramFiles")
+                    .map(std::path::PathBuf::from)
+                    .filter(|dir| dir.is_absolute())
+                    .map(|dir| dir.join(r"Docker\Docker\resources\bin\docker.exe"))
+                    .filter(|path| path.is_file())
+            })
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "Docker CLI not found")
+            })?;
+        args.push(cli.into_os_string());
     }
     args.extend(["exec", "-it", id, "sh", "-c", SHELL].map(std::ffi::OsString::from));
     Ok(args)
@@ -1013,15 +1023,28 @@ mod tests {
     #[test]
     fn shell_uses_docker_inside_managed_distro_and_keeps_script_together() {
         let docker = ["docker", "exec", "-it", "abc", "sh", "-c", SHELL];
-        let local = shell_args("abc", None).unwrap();
-        assert_eq!(
-            local[0],
-            crate::bridge::home()
-                .unwrap()
-                .join("bin/docker.exe")
-                .as_os_str()
-        );
-        assert_eq!(local[1..], docker[1..]);
+        let expected = [
+            ("LOCALAPPDATA", r"Berth\bin\docker.exe"),
+            ("ProgramFiles", r"Docker\Docker\resources\bin\docker.exe"),
+        ]
+        .into_iter()
+        .filter_map(|(key, path)| {
+            std::env::var_os(key).map(|dir| std::path::Path::new(&dir).join(path))
+        })
+        .find(|path| path.is_absolute() && path.is_file());
+        let result = shell_args("abc", None);
+        match expected {
+            Some(cli) => {
+                let local = result.unwrap();
+                assert_eq!(std::path::Path::new(&local[0]), cli);
+                assert_eq!(local[1..], docker[1..]);
+            }
+            None => {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+                assert_eq!(error.to_string(), "Docker CLI not found");
+            }
+        }
         let wsl = shell_args("abc", Some("Ubuntu Test")).unwrap();
         assert_eq!(wsl[0], super::system32().join("wsl.exe").as_os_str());
         assert_eq!(&wsl[1..4], ["-d", "Ubuntu Test", "--"]);
