@@ -4,7 +4,7 @@
 
 <h1 align="center">Berth</h1>
 
-<p align="center">Docker en Windows sin Docker Desktop. Nativo, en Rust + GPUI, y ligero de verdad.</p>
+<p align="center">Berth: cliente nativo y ligero para Docker Engine en Windows, sin Docker Desktop.</p>
 
 ## Features
 
@@ -61,4 +61,6 @@ cargo build --release --locked
 
 ## Licencia
 
-Pendiente.
+Berth es software libre bajo la licencia MIT. Puedes usarlo, copiarlo, modificarlo y compartirlo gratis; consulta el archivo [LICENSE](LICENSE).
+
+Berth no está afiliado ni respaldado por Docker, Inc. Docker es una marca registrada de Docker, Inc.
