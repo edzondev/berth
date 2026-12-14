@@ -1,3 +1,5 @@
+pub const INITIAL_RETRY: std::time::Duration = std::time::Duration::from_secs(3);
+pub const MAX_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 pub const WSL_RUNNING: [&str; 3] = ["-l", "--running", "-q"];
 pub const WSL_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;

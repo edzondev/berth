@@ -9,7 +9,8 @@ use std::{
 
 use crate::bridge::{Bridge, PIPE, handle_owner_trusted};
 use crate::consts::{
-    ENGINE_HOST, ENGINE_POOL_SIZE, ENGINE_TIMEOUT_SECS, NS_PER_MS, PIPE_BUSY_RETRY,
+    ENGINE_HOST, ENGINE_POOL_SIZE, ENGINE_TIMEOUT_SECS, INITIAL_RETRY, MAX_RETRY, NS_PER_MS,
+    PIPE_BUSY_RETRY,
 };
 use crate::strings::{self, WSL_REQUIRED};
 use crate::{strings::UNTRUSTED_PIPE, timestamp};
@@ -42,7 +43,10 @@ use tower_service::Service;
 use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 
 const POLL: Duration = Duration::from_secs(2);
-const RETRY: Duration = Duration::from_secs(3);
+
+fn next_retry(delay: Duration) -> Duration {
+    (delay * 2).min(MAX_RETRY)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupAction {
@@ -615,6 +619,7 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
         eprintln!("Berth: {error}");
     }
     let mut powered_off = bridge.engine_stopped().await;
+    let mut retry = INITIAL_RETRY;
     let mut power_result = None;
     loop {
         // After a deliberate stop, probing docker.sock could reactivate systemd's socket.
@@ -655,6 +660,7 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
         }
         let mut command = None;
         if let Ok(Some((client, _, distro))) = connected {
+            retry = INITIAL_RETRY;
             command = session(client, commands, events).await;
             if command.is_none() {
                 let _ = events
@@ -674,10 +680,14 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
             command
         } else {
             tokio::select! {
-                _ = time::sleep(RETRY), if !powered_off => continue,
+                _ = time::sleep(retry), if !powered_off => {
+                    retry = next_retry(retry);
+                    continue;
+                }
                 result = commands.recv() => match result {
                     Ok(command @ (Command::StartEngine | Command::StopEngine | Command::InstallEngine)) => command,
                     Ok(Command::Refresh) => {
+                        retry = INITIAL_RETRY;
                         if let Err(error) = bridge.discover().await {
                             eprintln!("Berth: {error}");
                         }
@@ -1270,14 +1280,23 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_delay_doubles_until_one_minute() {
+        let mut delay = INITIAL_RETRY;
+        for seconds in [3, 6, 12, 24, 48, 60, 60] {
+            assert_eq!(delay, Duration::from_secs(seconds));
+            delay = next_retry(delay);
+        }
+    }
+
+    #[test]
     fn disconnected_retry_poll_does_not_probe_wsl() {
         let worker = include_str!("docker.rs");
         let worker = worker.split("async fn worker").nth(1).expect("worker");
         let retry = worker
-            .split("time::sleep(RETRY)")
+            .split("time::sleep(retry)")
             .nth(1)
             .expect("retry arm");
-        let retry = retry.split("continue,").next().expect("retry branch");
+        let retry = retry.split("continue;").next().expect("retry branch");
         assert!(!retry.contains("discover("));
         assert!(!retry.contains("wsl.exe"));
         assert!(!retry.contains("ensure("));

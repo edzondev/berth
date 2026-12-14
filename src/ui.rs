@@ -335,8 +335,10 @@ impl State {
                             })
                             .tooltip(refresh_label)
                             .disabled(
-                                self.connection.is_err()
-                                    || self.engine_busy
+                                matches!(
+                                    self.connection,
+                                    Err(strings::ENGINE_OFF | strings::CONNECTING)
+                                ) || self.engine_busy
                                     || (self.view != View::Containers && self.disk_job.is_some())
                                     || self.refreshing.is_some(),
                             )

@@ -577,8 +577,11 @@ impl State {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.connection.is_err() && !self.engine_busy {
+            let _ = self.commands.try_send(Command::Refresh);
+            return;
+        }
         if self.refreshing.is_none()
-            && self.connection.is_ok()
             && !self.engine_busy
             && (self.view == View::Containers || self.disk_job.is_none())
             && self.commands.try_send(self.view.refresh()).is_ok()
