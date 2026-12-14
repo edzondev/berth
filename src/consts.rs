@@ -1,3 +1,5 @@
+pub const WSL_RUNNING: [&str; 3] = ["-l", "--running", "-q"];
+pub const WSL_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const LATEST_RELEASE: &str = "https://api.github.com/repos/edzondev/berth/releases/latest";
 pub const RELEASE_ROOT: &str = "https://github.com/edzondev/berth/releases/download";

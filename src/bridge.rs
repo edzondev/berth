@@ -32,7 +32,7 @@ use windows_sys::Win32::{
 
 use crate::consts::{
     ALPINE_SHA, ALPINE_URL, COMPOSE_SHA, COMPOSE_URL, CREATE_NO_WINDOW, DOCKER_SHA, DOCKER_URL,
-    DOCKERD,
+    DOCKERD, WSL_LIST_TIMEOUT, WSL_RUNNING,
 };
 
 use crate::strings::{self, WSL_REQUIRED};
@@ -660,7 +660,7 @@ impl Bridge {
 
     pub async fn discover(&mut self) -> io::Result<()> {
         self.wsl_ok = true;
-        let output = match timeout(Duration::from_secs(10), wsl().args(["-l", "-q"]).output()).await
+        let output = match timeout(WSL_LIST_TIMEOUT, wsl().args(["-l", "-q"]).output()).await
         {
             Ok(Ok(out)) => out,
             Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => {
@@ -694,11 +694,19 @@ impl Bridge {
     }
 
     pub async fn engine_stopped(&self) -> bool {
-        self.distro
+        if !self.distro
             .as_ref()
             .is_some_and(|d| d.eq_ignore_ascii_case(ENGINE))
-            && !pipe_exists()
-            && !socket_ready().await
+            || pipe_exists()
+        {
+            return false;
+        }
+        // A socket probe would start a stopped distribution. Only enter a known running one.
+        let running = matches!(
+            timeout(WSL_LIST_TIMEOUT, wsl().args(WSL_RUNNING).output()).await,
+            Ok(Ok(out)) if out.status.success() && pick(&distros(&out.stdout)).is_some()
+        );
+        !running || !socket_ready().await
     }
 
     pub fn can_install(&self) -> bool {
