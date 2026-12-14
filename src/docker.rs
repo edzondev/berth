@@ -11,15 +11,17 @@ use bollard::{
     errors::Error,
     models::{
         ContainerCpuStats, ContainerInspectResponse, ContainerStatsResponse, ContainerSummary,
-        ContainerSummaryStateEnum,
+        ContainerSummaryStateEnum, EventMessageTypeEnum,
     },
     query_parameters::{
-        DataUsageOptions, ListContainersOptions, ListImagesOptions, ListVolumesOptions,
-        LogsOptions, PruneImagesOptions, PruneVolumesOptions, RemoveContainerOptions,
-        RemoveImageOptions, RemoveVolumeOptions, StatsOptions,
+        DataUsageOptions, EventsOptions, ListContainersOptions, ListImagesOptions,
+        ListVolumesOptions, LogsOptions, PruneImagesOptions, PruneVolumesOptions,
+        RemoveContainerOptions, RemoveImageOptions, RemoveVolumeOptions, StatsOptions,
     },
 };
-use futures_util::{StreamExt, stream};
+use futures_util::{StreamExt, TryFutureExt, stream};
+use hyper_named_pipe::{NAMED_PIPE_SCHEME, NamedPipeConnector};
+use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use tokio::{
     task::{AbortHandle, JoinSet},
     time::{self, timeout},
@@ -53,6 +55,7 @@ pub enum Command {
     InstallEngine,
     StartEngine,
     StopEngine,
+    StatsVisible(bool),
     Refresh,
     LoadDisk,
     RemoveImage(String),
@@ -404,13 +407,13 @@ async fn resource_action(client: Docker, command: Command, before: Totals) -> Co
     Completed::Notify(Event::DiskError(error))
 }
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, PartialEq)]
 pub struct Metrics {
     pub cpu: Option<f64>,
     pub ram: Option<u64>,
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct Container {
     pub id: String,
     pub name: String,
@@ -459,28 +462,48 @@ async fn validated(client: Result<Docker, bollard::errors::Error>) -> Option<Doc
     Some(client)
 }
 
+// Bollard 0.22 disables idle pooling for named pipes. Keep one relay per
+// concurrent stats request, plus a separate live connection for events.
+fn engine_client() -> Result<Docker, Error> {
+    let client = Client::builder(TokioExecutor::new())
+        .http1_title_case_headers(true)
+        .pool_max_idle_per_host(6)
+        .build(NamedPipeConnector);
+    let host = hex::encode(crate::bridge::PIPE);
+    Docker::connect_with_custom_transport(
+        move |req| client.request(req).map_err(Error::from),
+        Some(format!("{NAMED_PIPE_SCHEME}://{host}")),
+        120,
+        API_DEFAULT_VERSION,
+    )
+}
+
 async fn connect(bridge: &Bridge) -> Option<(Docker, &'static str, Option<String>)> {
     let host = std::env::var_os("DOCKER_HOST");
+    let managed = host
+        .as_ref()
+        .is_some_and(|h| h == "npipe:////./pipe/docker_engine");
     if host.is_some()
+        && !managed
         && let Some(client) = validated(Docker::connect_with_defaults()).await
     {
-        let managed = host
-            .as_ref()
-            .is_some_and(|h| h == "npipe:////./pipe/docker_engine");
-        return Some((
-            client,
-            "DOCKER_HOST · Docker Engine",
-            bridge.distro().filter(|_| managed),
-        ));
+        return Some((client, "DOCKER_HOST · Docker Engine", None));
     }
     // Bollard's pipe defaults also honor a custom npipe host, which just failed.
-    let pipe = if host.is_some_and(|h| h.to_string_lossy().starts_with("npipe://")) {
+    let pipe = if bridge.distro().is_some() {
+        engine_client()
+    } else if host.is_some_and(|h| h.to_string_lossy().starts_with("npipe://")) {
         Docker::connect_with_named_pipe("npipe:////./pipe/docker_engine", 5, API_DEFAULT_VERSION)
     } else {
         Docker::connect_with_named_pipe_defaults()
     };
     if let Some(client) = validated(pipe).await {
-        return Some((client, "Docker Engine · Windows", bridge.distro()));
+        let label = if managed {
+            "DOCKER_HOST · Docker Engine"
+        } else {
+            "Docker Engine · Windows"
+        };
+        return Some((client, label, bridge.distro()));
     }
     let http = Docker::connect_with_http("http://127.0.0.1:2375", 5, API_DEFAULT_VERSION);
     validated(http)
@@ -797,8 +820,16 @@ async fn session(
     commands: &Receiver<Command>,
     events: &Sender<Event>,
 ) -> Option<Command> {
-    let mut ticker = time::interval(POLL);
-    ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    // Replay changes between the initial snapshot and subscription, including
+    // on reconnect. A closed or failed stream returns to the worker's retry.
+    let mut changes = client.events(Some(EventsOptions {
+        since: Some(chrono::Utc::now().format("%s.%9f").to_string()),
+        filters: Some(HashMap::from([("type".into(), vec!["container".into()])])),
+        ..Default::default()
+    }));
+    let mut stats_visible = false;
+    let mut running = Vec::<String>::new();
+    let mut next_sample = time::Instant::now();
     let mut flush = time::interval(Duration::from_millis(50));
     flush.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let (tx, lines) = async_channel::bounded::<RawLogLine>(500);
@@ -814,7 +845,8 @@ async fn session(
     let mut samples = JoinSet::new();
     let mut listings = JoinSet::new();
     let mut previous = HashMap::new();
-    let mut refresh = false;
+    let mut refresh = true;
+    let mut relist_at = None;
     let mut manual_refresh = false;
     let mut finished = Vec::new();
     loop {
@@ -824,7 +856,8 @@ async fn session(
         }
         if (refresh || manual_refresh) && listings.is_empty() {
             refresh = false;
-            // An earlier poll may still be in flight when the user clicks Refresh.
+            relist_at = None;
+            // An earlier listing may still be in flight when the user clicks Refresh.
             let manual = std::mem::take(&mut manual_refresh);
             let done = std::mem::take(&mut finished);
             let docker = client.clone();
@@ -845,7 +878,28 @@ async fn session(
         }
         let mut flush_now = false;
         tokio::select! {
-            _ = ticker.tick() => refresh = true,
+            change = changes.next() => {
+                let change = match change? {
+                    Ok(change) => change,
+                    Err(error) => {
+                        eprintln!("Berth: Docker events: {error}");
+                        return None;
+                    }
+                };
+                if change.typ == Some(EventMessageTypeEnum::CONTAINER)
+                    && matches!(change.action.as_deref(), Some("start" | "stop" | "die" | "create" | "destroy" | "rename"))
+                    && relist_at.is_none()
+                {
+                    relist_at = Some(time::Instant::now() + Duration::from_millis(150));
+                }
+            }
+            _ = time::sleep_until(relist_at.unwrap_or_else(time::Instant::now)), if relist_at.is_some() && listings.is_empty() => {
+                refresh = true;
+            }
+            _ = time::sleep_until(next_sample), if stats_visible && !running.is_empty() && samples.is_empty() => {
+                next_sample = time::Instant::now() + POLL;
+                samples.spawn(sample(client.clone(), running.clone(), std::mem::take(&mut previous)));
+            }
             command = commands.recv() => match command {
                 Err(_) => return None,
                 Ok(command @ (Command::StartEngine | Command::StopEngine)) => return Some(command),
@@ -853,6 +907,13 @@ async fn session(
                     let _ = events.send(Event::EngineFinished(Some("El motor ya está conectado".into()))).await;
                 }
                 Ok(Command::Refresh) => manual_refresh = true,
+                Ok(Command::StatsVisible(visible)) => {
+                    stats_visible = visible;
+                    if !visible {
+                        samples.shutdown().await;
+                        previous.clear();
+                    }
+                }
                 Ok(Command::LoadDisk) => disk_requested = true,
                 Ok(cmd @ (Command::RemoveImage(_) | Command::RemoveVolume(_) | Command::PruneImages | Command::PruneVolumes | Command::Inspect(_))) => {
                     actions.spawn(resource_action(client.clone(), cmd, totals));
@@ -926,9 +987,10 @@ async fn session(
                         streams.subscribe(&client, item.id.clone(), item.name.clone(), &tx, Some(cursor));
                     }
                 }
-                if samples.is_empty() {
-                    let running = items.iter().filter(|c| c.running).map(|c| c.id.clone()).collect();
-                    samples.spawn(sample(client.clone(), running, std::mem::take(&mut previous)));
+                running = items.iter().filter(|c| c.running).map(|c| c.id.clone()).collect();
+                if running.is_empty() {
+                    samples.shutdown().await;
+                    previous.clear();
                 }
                 if events.send(Event::ContainersUpdated { items, finished: done, manual }).await.is_err() { return None }
             }
@@ -1093,10 +1155,7 @@ mod tests {
     #[test]
     fn disconnected_retry_poll_does_not_probe_wsl() {
         let worker = include_str!("docker.rs");
-        let worker = worker
-            .split("async fn worker")
-            .nth(1)
-            .expect("worker");
+        let worker = worker.split("async fn worker").nth(1).expect("worker");
         let retry = worker
             .split("time::sleep(RETRY)")
             .nth(1)
@@ -1107,9 +1166,12 @@ mod tests {
         assert!(!retry.contains("ensure("));
     }
 
-    #[tokio::test]
-    async fn container_polls_and_refresh_do_not_request_df() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    async fn mock_session() -> (
+        Sender<Command>,
+        Receiver<Event>,
+        tokio::net::TcpStream,
+        Receiver<&'static str>,
+    ) {
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
             net::TcpListener,
@@ -1117,19 +1179,25 @@ mod tests {
         let server = TcpListener::bind("127.0.0.1:0").await.expect("mock socket");
         let host = format!("http://{}", server.local_addr().expect("mock address"));
         let client = Docker::connect_with_http(&host, 5, API_DEFAULT_VERSION).expect("client");
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = calls.clone();
-        let mock = tokio::spawn(async move {
+        let (requests, calls) = async_channel::unbounded();
+        let (subscriptions, streams) = async_channel::unbounded();
+        tokio::spawn(async move {
             while let Ok((mut socket, _)) = server.accept().await {
                 let mut buffer = [0; 2048];
                 let n = socket.read(&mut buffer).await.expect("request");
                 let request = String::from_utf8_lossy(&buffer[..n]);
+                if request.contains("/events") {
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n").await.unwrap();
+                    subscriptions.send(socket).await.unwrap();
+                    continue;
+                }
                 let body = if request.contains("/system/df") {
-                    counter.fetch_add(1, Ordering::SeqCst);
+                    requests.send("df").await.unwrap();
                     assert!(request.contains("verbose=true"));
                     r#"{"ImageUsage":{"Items":[{"Id":"sha256:1","Size":23}]},"VolumeUsage":{"Items":[{"Name":"db","UsageData":{"Size":42,"RefCount":1}},{"Name":"temp","UsageData":{"Size":-1}}]}}"#
                 } else {
                     assert!(request.contains("/containers/json"));
+                    requests.send("list").await.unwrap();
                     "[]"
                 };
                 let response = format!(
@@ -1144,22 +1212,67 @@ mod tests {
         });
         let (tx, commands) = async_channel::unbounded();
         let (events, rx) = async_channel::unbounded();
-        let worker = tokio::spawn(async move { session(client, &commands, &events).await });
+        tokio::spawn(async move { session(client, &commands, &events).await });
+        let changes = timeout(POLL, streams.recv()).await.unwrap().unwrap();
+        assert_eq!(timeout(POLL, calls.recv()).await.unwrap().unwrap(), "list");
+        assert!(matches!(
+            timeout(POLL, rx.recv()).await,
+            Ok(Ok(Event::ContainersUpdated { manual: false, .. }))
+        ));
+        (tx, rx, changes, calls)
+    }
+
+    #[tokio::test]
+    async fn idle_session_lists_only_once() {
+        let (_tx, _rx, _changes, calls) = mock_session().await;
+        assert!(
+            timeout(POLL + Duration::from_millis(300), calls.recv())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn container_start_relists_once() {
+        use tokio::io::AsyncWriteExt;
+        let (_tx, _rx, mut changes, calls) = mock_session().await;
+        changes
+            .write_all(b"{\"Type\":\"container\",\"Action\":\"exec_start\"}\n")
+            .await
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(300), calls.recv())
+                .await
+                .is_err()
+        );
+        changes
+            .write_all(b"{\"Type\":\"container\",\"Action\":\"start\"}\n")
+            .await
+            .unwrap();
+        assert_eq!(timeout(POLL, calls.recv()).await.unwrap().unwrap(), "list");
+        assert!(
+            timeout(Duration::from_millis(300), calls.recv())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn container_polls_and_refresh_do_not_request_df() {
+        let (tx, rx, _changes, calls) = mock_session().await;
         timeout(Duration::from_secs(6), async {
-            let mut polls = 0;
-            while polls < 2 {
-                if let Event::ContainersUpdated { .. } = rx.recv().await.expect("container event") {
-                    polls += 1;
-                    if polls == 1 {
-                        tx.send(Command::Refresh).await.expect("refresh");
-                    }
-                }
-            }
-            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            tx.send(Command::Refresh).await.expect("refresh");
+            assert!(matches!(
+                rx.recv().await,
+                Ok(Event::ContainersUpdated { manual: true, .. })
+            ));
+            assert_eq!(calls.recv().await.unwrap(), "list");
+            assert!(calls.is_empty());
             tx.send(Command::LoadDisk).await.expect("load");
             while let Ok(event) = rx.recv().await {
                 if let Event::DiskUpdated { images, volumes } = event {
-                    assert_eq!(calls.load(Ordering::SeqCst), 1);
+                    assert_eq!(calls.recv().await.unwrap(), "df");
+                    assert!(calls.is_empty());
                     assert_eq!(images[0].size, 23);
                     assert_eq!(volumes[0].size, Some(42));
                     assert!(volumes[0].in_use);
@@ -1171,8 +1284,6 @@ mod tests {
         })
         .await
         .expect("mock Docker timed out");
-        worker.abort();
-        mock.abort();
     }
 
     #[tokio::test(flavor = "multi_thread")]

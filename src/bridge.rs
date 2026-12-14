@@ -16,7 +16,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-const PIPE: &str = r"\\.\pipe\docker_engine";
+pub const PIPE: &str = r"\\.\pipe\docker_engine";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const ENGINE: &str = "berth-engine";
 pub const WSL_REQUIRED: &str =

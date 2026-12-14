@@ -76,6 +76,40 @@ Los proyectos se agrupan por la etiqueta `com.docker.compose.project`. Los conte
 - El visor conserva las últimas **5.000 líneas** entre todos los contenedores. Durante una pausa guarda hasta **1.000 líneas nuevas**. Al alcanzar cada límite descarta las más antiguas.
 - Los logs y la selección se mantienen en memoria y se pierden al cerrar Berth.
 
+## Rendimiento
+
+Medido el 13-12-2026 en Windows 11 Pro, i9-14900KF (32 hilos), 64 GB RAM, tras un reinicio limpio y con una sola herramienta abierta a la vez. Mediana de 3 corridas de 60 s. La RAM y el CPU incluyen la VM de WSL2 (VmmemWSL). El CPU es el % de un núcleo.
+
+### En reposo (motor encendido, 0 contenedores)
+
+| | RAM (working set) | RAM (privada) | CPU | Motor listo |
+|---|---|---|---|---|
+| **Berth** | **1500 MB** | **1481 MB** | **0,10 %** | **2,3 s**¹ |
+| Docker Desktop | 2832 MB | 2779 MB | 1,22 % | 3,9 s |
+| Podman Desktop | 2212 MB | 2057 MB | 4,44 % | 8,2 s |
+
+### Con 3 contenedores corriendo
+
+| | RAM (working set) | RAM (privada) | CPU | Motor listo |
+|---|---|---|---|---|
+| **Berth** | **1887 MB** | **1781 MB** | **0,36 %** | **2,3 s**¹ |
+| Docker Desktop | 3135 MB | 3075 MB | 1,09 % | 3,5 s |
+| Podman Desktop | 2394 MB | 2248 MB | 3,80 % | 8,3 s |
+
+### Disco
+
+| | Programa | Instalación limpia (programa + motor) |
+|---|---|---|
+| **Berth** | **64 MB** | **410 MB** |
+| Docker Desktop | 3299 MB | —² |
+| Podman Desktop | 632 MB | —² |
+
+¹ El tiempo de Berth incluye el clic manual en "Encender", así que el arranque real es algo menor.
+
+² No se midió en limpio: sus discos de datos ya tenían las imágenes de prueba (Docker Desktop 5569 MB y Podman Desktop 3271 MB en total con ellas).
+
+La mayor parte del consumo restante es la VM de WSL2 en sí, que Berth no controla: berth.exe solo usa entre 0,03 % y 0,10 % de CPU.
+
 ## Conexión a Docker
 
 Berth prueba los siguientes destinos en orden y valida la conexión con `ping`.

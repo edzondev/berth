@@ -215,6 +215,7 @@ fn group_targets(
 
 pub struct State {
     pub view: View,
+    window_visible: bool,
     pub images: Vec<ImageRow>,
     pub volumes: Vec<VolumeRow>,
     pub disk_indices: Vec<usize>,
@@ -255,6 +256,11 @@ impl State {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
+        cx.observe_window_visibility(window, |this, visibility, _, _| {
+            this.window_visible = visibility.is_visible();
+            this.update_stats_visibility();
+        })
+        .detach();
         focus.focus(window, cx);
         let search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Buscar contenedores o proyectos...")
@@ -305,6 +311,7 @@ impl State {
         .detach();
         Self {
             view: View::default(),
+            window_visible: window.is_visible(),
             images: Vec::new(),
             volumes: Vec::new(),
             disk_indices: Vec::new(),
@@ -416,11 +423,20 @@ impl State {
         };
     }
 
+    fn update_stats_visibility(&self) {
+        if self.connection.is_ok() {
+            let _ = self.commands.try_send(Command::StatsVisible(
+                self.window_visible && self.view == View::Containers,
+            ));
+        }
+    }
+
     pub fn switch_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
         if self.view == view {
             return;
         }
         self.view = view;
+        self.update_stats_visibility();
         self.filter_disk();
         self.confirm_delete = None;
         self.close_inspection();
@@ -684,6 +700,7 @@ impl State {
                     self.error = None;
                 }
                 self.connection = status;
+                self.update_stats_visibility();
                 if status.is_err() {
                     self.close_inspection();
                     self.images.clear();
@@ -705,13 +722,18 @@ impl State {
                 finished,
                 manual,
             } => {
-                if manual && self.view == View::Containers {
+                let mut redraw = manual && self.view == View::Containers;
+                if redraw {
                     self.finish_refresh(cx);
                 }
                 for id in finished {
-                    self.pending_actions.remove(&id);
+                    redraw |= self.pending_actions.remove(&id).is_some();
                 }
                 sort(&mut items);
+                // After reconnect an empty snapshot can still clear old log selections.
+                if items == self.containers && (!items.is_empty() || self.selected.is_empty()) {
+                    return redraw;
+                }
                 if self.view == View::Containers {
                     retain_confirmation(&mut self.confirm_delete, &items);
                 }
@@ -739,6 +761,7 @@ impl State {
                         }
                     }
                 }
+                self.metrics.retain(|id, _| ids.contains(id));
                 self.containers = items;
             }
             Event::DiskUpdated { images, volumes } => {
@@ -798,7 +821,13 @@ impl State {
                     self.error = Some(message);
                 }
             }
-            Event::StatsUpdated(metrics) => self.metrics = metrics,
+            Event::StatsUpdated(metrics) => {
+                if self.metrics == metrics {
+                    return false;
+                }
+                self.metrics = metrics;
+                return self.window_visible && self.view == View::Containers;
+            }
             Event::ActionError(id, message) => {
                 self.pending_actions.remove(&id);
                 let name = self
