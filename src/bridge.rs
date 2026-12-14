@@ -22,10 +22,10 @@ use windows_sys::Win32::{
     Security::{
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            SDDL_REVISION_1,
+            GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
         },
-        GetTokenInformation, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
-        TokenUser,
+        GetTokenInformation, OWNER_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES,
+        SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
@@ -427,6 +427,26 @@ async fn relay(pipe: NamedPipeServer, distro: String) -> io::Result<()> {
     child.kill().await
 }
 
+// SAFETY: sid must point to a valid SID for the duration of the conversion.
+unsafe fn sid_string(sid: PSID) -> io::Result<String> {
+    let mut text = null_mut();
+    // SAFETY: Windows returns a NUL-terminated string. Copy it before LocalFree.
+    unsafe {
+        if ConvertSidToStringSidW(sid, &mut text) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut units = 0;
+        while *text.add(units) != 0 {
+            units += 1;
+        }
+        let sid = String::from_utf16(std::slice::from_raw_parts(text, units));
+        if !LocalFree(text.cast()).is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        sid.map_err(io::Error::other)
+    }
+}
+
 fn current_user_sid() -> io::Result<&'static str> {
     use std::sync::{Mutex, OnceLock};
 
@@ -448,9 +468,7 @@ fn current_user_sid() -> io::Result<&'static str> {
     let mut buffer = [0usize; BYTES.div_ceil(size_of::<usize>())];
     let mut token = null_mut();
     let mut len = 0;
-    let mut text = null_mut();
-    // SAFETY: buffer stays alive through SID conversion. The returned string is
-    // NUL-terminated and copied before freeing the Windows allocation.
+    // SAFETY: buffer stays alive through SID conversion.
     unsafe {
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
             return Err(io::Error::last_os_error());
@@ -464,20 +482,48 @@ fn current_user_sid() -> io::Result<&'static str> {
         if let Some(error) = error {
             return Err(error);
         }
-        if ConvertSidToStringSidW((*user).User.Sid, &mut text) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut units = 0;
-        while *text.add(units) != 0 {
-            units += 1;
-        }
-        let sid = String::from_utf16(std::slice::from_raw_parts(text, units));
-        if !LocalFree(text.cast()).is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let sid = sid.map_err(io::Error::other)?;
+        let sid = sid_string((*user).User.Sid)?;
         Ok(SID.get_or_init(|| sid))
     }
+}
+
+pub(crate) fn pipe_owner_trusted(name: &str) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+
+    let pipe = match ClientOptions::new().open(name) {
+        Ok(pipe) => pipe,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    let mut owner = null_mut();
+    let mut descriptor = null_mut();
+    // SAFETY: pipe owns the handle. The owner SID borrows the descriptor,
+    // which we free after conversion even if the conversion fails.
+    let sid = unsafe {
+        let status = GetSecurityInfo(
+            pipe.as_raw_handle(),
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        );
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let sid = if owner.is_null() {
+            Err(io::Error::other("Missing pipe owner"))
+        } else {
+            sid_string(owner)
+        };
+        if !LocalFree(descriptor).is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        sid?
+    };
+    Ok(matches!(sid.as_str(), "S-1-5-18" | "S-1-5-32-544") || sid == current_user_sid()?)
 }
 
 fn instance(name: &str, first: bool) -> io::Result<NamedPipeServer> {
@@ -846,6 +892,15 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn trusts_current_users_pipe() -> io::Result<()> {
+        let name = format!(r"\\.\pipe\berth-owner-test-{}", std::process::id());
+        assert!(pipe_owner_trusted(&name)?);
+        let _pipe = instance(&name, true)?;
+        assert!(pipe_owner_trusted(&name)?);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn pipe_dacl_only_allows_system_and_current_user() -> io::Result<()> {

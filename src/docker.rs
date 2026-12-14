@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use crate::bridge::{Bridge, WSL_REQUIRED};
+use crate::bridge::{Bridge, PIPE, WSL_REQUIRED, pipe_owner_trusted};
 use async_channel::{Receiver, Sender};
 use bollard::{
     API_DEFAULT_VERSION, Docker,
@@ -469,7 +469,7 @@ fn engine_client() -> Result<Docker, Error> {
         .http1_title_case_headers(true)
         .pool_max_idle_per_host(6)
         .build(NamedPipeConnector);
-    let host = hex::encode(crate::bridge::PIPE);
+    let host = hex::encode(PIPE);
     Docker::connect_with_custom_transport(
         move |req| client.request(req).map_err(Error::from),
         Some(format!("{NAMED_PIPE_SCHEME}://{host}")),
@@ -478,24 +478,48 @@ fn engine_client() -> Result<Docker, Error> {
     )
 }
 
-async fn connect(bridge: &Bridge) -> Option<(Docker, &'static str, Option<String>)> {
-    let host = std::env::var_os("DOCKER_HOST");
-    let managed = host
-        .as_ref()
-        .is_some_and(|h| h == "npipe:////./pipe/docker_engine");
-    if host.is_some()
-        && !managed
-        && let Some(client) = validated(Docker::connect_with_defaults()).await
-    {
-        return Some((client, "DOCKER_HOST · Docker Engine", None));
+async fn connect(
+    bridge: &Bridge,
+) -> Result<Option<(Docker, &'static str, Option<String>)>, &'static str> {
+    let check_owner = |name: &str| {
+        if matches!(pipe_owner_trusted(name), Ok(true)) {
+            Ok(())
+        } else {
+            Err("Untrusted docker_engine pipe owner")
+        }
+    };
+    const ENGINE_HOST: &str = "npipe:////./pipe/docker_engine";
+    let host = std::env::var("DOCKER_HOST").ok().filter(|h| !h.is_empty());
+    let managed = host.as_deref() == Some(ENGINE_HOST);
+    let named_pipe = host.as_deref().and_then(|h| h.strip_prefix("npipe://"));
+    if host.is_some() && !managed {
+        if let Some(name) = named_pipe {
+            check_owner(name)?;
+        }
+        if let Some(client) = validated(Docker::connect_with_defaults()).await {
+            return Ok(Some((client, "DOCKER_HOST · Docker Engine", None)));
+        }
     }
-    // Bollard's pipe defaults also honor a custom npipe host, which just failed.
     let pipe = if bridge.distro().is_some() {
+        check_owner(PIPE)?;
         engine_client()
-    } else if host.is_some_and(|h| h.to_string_lossy().starts_with("npipe://")) {
-        Docker::connect_with_named_pipe("npipe:////./pipe/docker_engine", 5, API_DEFAULT_VERSION)
+    } else if named_pipe.is_some() {
+        check_owner(PIPE)?;
+        Docker::connect_with_named_pipe(ENGINE_HOST, 5, API_DEFAULT_VERSION)
     } else {
-        Docker::connect_with_named_pipe_defaults()
+        // Resolve Bollard's pipe default once so we check the same path it opens.
+        match bollard::context::resolve_host(ENGINE_HOST) {
+            Ok(endpoint) => {
+                if let Some(name) = endpoint.strip_prefix("npipe://") {
+                    check_owner(name)?;
+                    Docker::connect_with_host(&endpoint)
+                } else {
+                    check_owner(PIPE)?;
+                    Docker::connect_with_host(ENGINE_HOST)
+                }
+            }
+            Err(error) => Err(error),
+        }
     };
     if let Some(client) = validated(pipe).await {
         let label = if managed {
@@ -503,12 +527,12 @@ async fn connect(bridge: &Bridge) -> Option<(Docker, &'static str, Option<String
         } else {
             "Docker Engine · Windows"
         };
-        return Some((client, label, bridge.distro()));
+        return Ok(Some((client, label, bridge.distro())));
     }
     let http = Docker::connect_with_http("http://127.0.0.1:2375", 5, API_DEFAULT_VERSION);
-    validated(http)
+    Ok(validated(http)
         .await
-        .map(|client| (client, "Docker Engine · localhost", None))
+        .map(|client| (client, "Docker Engine · localhost", None)))
 }
 
 pub async fn run(commands: Receiver<Command>, events: Sender<Event>) {
@@ -534,7 +558,7 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
     loop {
         // After a deliberate stop, probing docker.sock could reactivate systemd's socket.
         let connected = if powered_off {
-            None
+            Ok(None)
         } else {
             bridge.touch_external();
             if bridge.distro().is_some()
@@ -545,11 +569,14 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
             connect(bridge).await
         };
         let status = match &connected {
-            Some((_, label, distro)) => Event::ConnectionChanged(Ok(label), distro.clone(), false),
-            None if powered_off => {
+            Err(error) => Event::ConnectionChanged(Err(error), bridge.distro(), false),
+            Ok(Some((_, label, distro))) => {
+                Event::ConnectionChanged(Ok(label), distro.clone(), false)
+            }
+            Ok(None) if powered_off => {
                 Event::ConnectionChanged(Err("Motor apagado"), bridge.distro(), false)
             }
-            None => Event::ConnectionChanged(
+            Ok(None) => Event::ConnectionChanged(
                 Err(if bridge.wsl_available() {
                     "Docker Engine no disponible"
                 } else {
@@ -566,7 +593,7 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
             let _ = events.send(event).await;
         }
         let mut command = None;
-        if let Some((client, _, distro)) = connected {
+        if let Ok(Some((client, _, distro))) = connected {
             command = session(client, commands, events).await;
             if command.is_none() {
                 let _ = events
