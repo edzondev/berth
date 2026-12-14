@@ -529,10 +529,7 @@ async fn connect(
         };
         return Ok(Some((client, label, bridge.distro())));
     }
-    let http = Docker::connect_with_http("http://127.0.0.1:2375", 5, API_DEFAULT_VERSION);
-    Ok(validated(http)
-        .await
-        .map(|client| (client, "Docker Engine · localhost", None)))
+    Ok(None)
 }
 
 pub async fn run(commands: Receiver<Command>, events: Sender<Event>) {
