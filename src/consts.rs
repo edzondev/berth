@@ -1,3 +1,5 @@
+pub const DOCKERD: &str = "/usr/bin/dockerd --ip 127.0.0.1";
+
 pub const ALPINE_URL: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-minirootfs-3.25.0-x86_64.tar.gz";
 pub const ALPINE_SHA: &str = "2ca566adec81d9e0002c2a50366c3a139236bfc9b5763165fd02809613bab568";
 
