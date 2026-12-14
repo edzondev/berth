@@ -9,6 +9,7 @@ use gpui_kit::{
     *,
 };
 
+use crate::bridge::system32;
 use crate::docker::{
     Command, Container, Event, GroupAction, ImageRow, Inspection, Level, Metrics,
     RawLogLine as LogEntry, VolumeRow,
@@ -358,7 +359,10 @@ impl State {
 
     pub fn open_folder(&mut self, cx: &mut Context<Self>) {
         let task = cx.background_executor().spawn(async {
-            std::process::Command::new("explorer.exe")
+            let windows = system32()
+                .parent()
+                .ok_or_else(|| std::io::Error::other("Directorio de Windows no disponible"))?;
+            std::process::Command::new(windows.join("explorer.exe"))
                 .arg(crate::bridge::home()?)
                 .spawn()
                 .map(|_| ())
@@ -856,13 +860,20 @@ impl State {
 
 const SHELL: &str = "command -v bash >/dev/null && exec bash || exec sh";
 
-fn shell_args<'a>(id: &'a str, distro: Option<&'a str>) -> Vec<&'a str> {
+fn shell_args(id: &str, distro: Option<&str>) -> std::io::Result<Vec<std::ffi::OsString>> {
     let mut args = Vec::new();
     if let Some(distro) = distro {
-        args.extend(["wsl.exe", "-d", distro, "--"]);
+        args.push(system32().join("wsl.exe").into_os_string());
+        args.extend(["-d", distro, "--", "docker"].map(std::ffi::OsString::from));
+    } else {
+        args.push(
+            crate::bridge::home()?
+                .join("bin/docker.exe")
+                .into_os_string(),
+        );
     }
-    args.extend(["docker", "exec", "-it", id, "sh", "-c", SHELL]);
-    args
+    args.extend(["exec", "-it", id, "sh", "-c", SHELL].map(std::ffi::OsString::from));
+    Ok(args)
 }
 
 fn launch_shell(id: &str, name: &str, distro: Option<&str>) -> std::io::Result<()> {
@@ -883,18 +894,27 @@ fn launch_shell(id: &str, name: &str, distro: Option<&str>) -> std::io::Result<(
         ));
     }
     let title = format!("Berth · {name}");
-    let args = shell_args(id, distro);
-    match Command::new("wt.exe")
-        .args(["new-tab", "--title", &title])
-        .args(&args)
-        .spawn()
-    {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Command::new("cmd.exe")
-            .creation_flags(0x0800_0000)
-            .args(["/D", "/C", "start", &title])
-            .args(&args)
-            .spawn()
-            .map(|_| ()),
+    let args = shell_args(id, distro)?;
+    let terminal = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .ok_or(io::Error::from(io::ErrorKind::NotFound))
+        .and_then(|dir| {
+            Command::new(dir.join(r"Microsoft\WindowsApps\wt.exe"))
+                .args(["new-tab", "--title", &title])
+                .args(&args)
+                .spawn()
+        });
+    match terminal {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Command::new(system32().join("cmd.exe"))
+                .current_dir(system32())
+                .creation_flags(0x0800_0000)
+                .args(["/D", "/C", "start", &title])
+                .args(&args)
+                .spawn()
+                .map(|_| ())
+        }
         result => result.map(|_| ()),
     }
 }
@@ -993,9 +1013,18 @@ mod tests {
     #[test]
     fn shell_uses_docker_inside_managed_distro_and_keeps_script_together() {
         let docker = ["docker", "exec", "-it", "abc", "sh", "-c", SHELL];
-        assert_eq!(shell_args("abc", None), docker);
-        let wsl = shell_args("abc", Some("Ubuntu Test"));
-        assert_eq!(&wsl[..4], ["wsl.exe", "-d", "Ubuntu Test", "--"]);
+        let local = shell_args("abc", None).unwrap();
+        assert_eq!(
+            local[0],
+            crate::bridge::home()
+                .unwrap()
+                .join("bin/docker.exe")
+                .as_os_str()
+        );
+        assert_eq!(local[1..], docker[1..]);
+        let wsl = shell_args("abc", Some("Ubuntu Test")).unwrap();
+        assert_eq!(wsl[0], super::system32().join("wsl.exe").as_os_str());
+        assert_eq!(&wsl[1..4], ["-d", "Ubuntu Test", "--"]);
         assert_eq!(&wsl[4..], docker);
     }
 

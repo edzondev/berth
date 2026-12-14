@@ -646,6 +646,7 @@ dependencies = [
  "hyper-named-pipe",
  "hyper-util",
  "tokio",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 

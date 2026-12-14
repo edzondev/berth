@@ -53,6 +53,22 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             dst.flush()
 '"#;
 
+pub(crate) fn system32() -> &'static Path {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, sync::OnceLock};
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let mut buffer = [0u16; 260];
+        // SAFETY: buffer is writable for the supplied number of UTF-16 units.
+        let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        if len == 0 || len >= buffer.len() {
+            return PathBuf::from(r"C:\Windows\System32");
+        }
+        PathBuf::from(OsString::from_wide(&buffer[..len]))
+    })
+}
+
 fn silent(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut cmd = Command::new(program);
     cmd.creation_flags(CREATE_NO_WINDOW)
@@ -68,7 +84,7 @@ fn docker_cli(root: &Path) -> Command {
 }
 
 fn wsl() -> Command {
-    let mut cmd = silent("wsl.exe");
+    let mut cmd = silent(system32().join("wsl.exe"));
     cmd.env_remove("WSL_UTF8").stderr(Stdio::null());
     cmd
 }
@@ -217,7 +233,7 @@ fn install_error(step: &str, err: impl std::fmt::Display) -> String {
 }
 
 fn curl() -> Command {
-    let mut cmd = silent("curl.exe");
+    let mut cmd = silent(system32().join("curl.exe"));
     cmd.arg("-fsSL")
         .arg("--retry")
         .arg("3")
@@ -246,7 +262,7 @@ fn certutil_hash(stdout: &str) -> io::Result<String> {
 
 async fn file_hash(path: &Path) -> io::Result<String> {
     let output = checked(
-        silent("certutil.exe")
+        silent(system32().join("certutil.exe"))
             .arg("-hashfile")
             .arg(path)
             .arg("SHA256"),
@@ -289,7 +305,7 @@ if ($path.Length -and !$path.EndsWith(';')) { $path += ';' }
 
 async fn add_to_path(bin: &Path) -> io::Result<()> {
     checked(
-        silent("powershell.exe")
+        silent(system32().join(r"WindowsPowerShell\v1.0\powershell.exe"))
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -322,7 +338,7 @@ async fn install_cli(root: &Path) -> io::Result<()> {
             "docker/docker.exe"
         };
         checked(
-            silent("tar.exe")
+            silent(system32().join("tar.exe"))
                 .arg("-xf")
                 .arg(zip)
                 .arg("-C")
@@ -397,7 +413,7 @@ async fn install_engine(progress: impl Fn(&'static str)) -> Result<(), String> {
             let dest = root.join("wsl").join(ENGINE);
             fs::create_dir_all(&dest)?;
             checked(
-                silent("wsl.exe")
+                silent(system32().join("wsl.exe"))
                     .args(["--import", ENGINE])
                     .arg(dest)
                     .arg(tarball)
@@ -752,7 +768,7 @@ impl Bridge {
         if stopped.is_err() {
             return Err("dockerd no se detuvo en 15 s".into());
         }
-        let _ = silent("wsl.exe")
+        let _ = silent(system32().join("wsl.exe"))
             .arg("--terminate")
             .arg(ENGINE)
             .status()
@@ -869,7 +885,7 @@ mod tests {
             + "[Console]::Write($path + $bin)";
         let bin = r"C:\Users\Ana Pérez\Berth\bin";
         let run = |path: &str| {
-            let mut cmd = silent("powershell.exe");
+            let mut cmd = silent(system32().join(r"WindowsPowerShell\v1.0\powershell.exe"));
             cmd.args([
                 "-NoProfile",
                 "-NonInteractive",

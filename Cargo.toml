@@ -6,6 +6,7 @@ edition = "2024"
 rust-version = "1.91.0"
 
 [dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
 gpui-kit = { version = "0.13", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "web-threads"] }
 bollard = "0.22"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
