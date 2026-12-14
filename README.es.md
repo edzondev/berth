@@ -1,0 +1,68 @@
+English version: [README.md](README.md)
+
+<p align="center">
+  <img src="docs/icon.png" width="128" alt="Berth" />
+</p>
+
+<h1 align="center">Berth</h1>
+
+<p align="center">Berth: cliente nativo y ligero para Docker Engine en Windows, sin Docker Desktop.</p>
+
+## Features
+
+- Instala tu propio motor Docker en `berth-engine`, una distribución mínima de Alpine Linux para WSL2.
+- Usa `docker` y `docker compose` desde Windows por `\\.\pipe\docker_engine`, sin abrir puertos TCP.
+- Agrupa los contenedores por proyecto Compose e inicia, detén o reinicia todo el grupo.
+- Inicia, detén, reinicia o elimina contenedores. Abre puertos en el navegador o lanza una shell externa.
+- Combina logs de varios contenedores, pausa la vista y filtra por texto o nivel.
+- Consulta CPU, RAM, puertos, variables de entorno y montajes de cada contenedor.
+- Revisa cuánto espacio ocupan las imágenes y los volúmenes y elimina los que ya no usas.
+- Si Docker Desktop ya ofrece el canal de Docker, Berth usa su motor sin arrancar otro.
+
+## Rendimiento
+
+Windows 11, i9-14900KF, 64 GB. Mediana de 3×60 s tras reinicio limpio. RAM y CPU incluyen la VM de WSL2 (VmmemWSL); CPU = % de un núcleo.
+
+| Herramienta    | RAM en reposo | RAM con 3 contenedores | CPU en reposo | CPU con 3 contenedores | Motor listo | Programa en disco |
+| -------------- | ------------- | ---------------------- | ------------- | ---------------------- | ----------- | ----------------- |
+| **Berth**      | **1481 MB**   | **1781 MB**            | **0,10 %**    | **0,36 %**             | **2,3 s**¹  | **64 MB**         |
+| Docker Desktop | 2779 MB       | 3075 MB                | 1,22 %        | 1,09 %                 | 3,9 s       | 3299 MB           |
+| Podman Desktop | 2057 MB       | 2248 MB                | 4,44 %        | 3,80 %                 | 8,2 s       | 632 MB            |
+
+- RAM = memoria privada del proceso más la VM de WSL2.
+- Instalación limpia de Berth (programa + motor): 410 MB.
+- ¹ Incluye el clic manual en "Encender".
+
+## Instalación
+
+Necesitas Windows 10/11 x64 con WSL2. Si aún no lo tienes, ejecuta `wsl --install`.
+
+Descarga `berth.exe` desde [Releases](https://github.com/edzondev/berth/releases) y ábrelo. Es portable y no requiere instalador.
+
+La primera vez, pulsa **Instalar motor**. Para volver a arrancarlo, pulsa **Encender**.
+
+Abre una nueva ventana de PowerShell y prueba:
+
+```powershell
+docker run --rm hello-world
+```
+
+Para compilar desde el código necesitas Rust estable y MSVC Build Tools.
+
+```powershell
+git clone https://github.com/edzondev/berth.git
+cd berth
+cargo build --release --locked
+```
+
+## Desinstalar
+
+- Ejecuta `wsl --unregister berth-engine`. **Esto borra las imágenes, los contenedores y los volúmenes del motor de Berth.**
+- Quita `%LOCALAPPDATA%\Berth\bin` del `PATH` de usuario.
+- Borra la carpeta `%LOCALAPPDATA%\Berth` y el archivo `berth.exe`.
+
+## Licencia
+
+Berth es software libre bajo la licencia MIT. Puedes usarlo, copiarlo, modificarlo y compartirlo gratis; consulta el archivo [LICENSE](LICENSE).
+
+Berth no está afiliado ni respaldado por Docker, Inc. Docker es una marca registrada de Docker, Inc.

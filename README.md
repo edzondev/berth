@@ -4,48 +4,59 @@
 
 <h1 align="center">Berth</h1>
 
-<p align="center">Berth: cliente nativo y ligero para Docker Engine en Windows, sin Docker Desktop.</p>
+<p align="center">
+  <strong>Berth: run containers on Windows without Docker Desktop. Native, light on your PC.</strong><br>
+  A native Docker Desktop alternative for Docker Engine, written in Rust.
+</p>
+
+<p align="center">
+  <a href="https://github.com/edzondev/berth/releases">Download for Windows</a> ·
+  <a href="#build-from-source">Build from source</a> ·
+  <a href="README.es.md">Leer en español</a>
+</p>
 
 ## Features
 
-- Instala tu propio motor Docker en `berth-engine`, una distribución mínima de Alpine Linux para WSL2.
-- Usa `docker` y `docker compose` desde Windows por `\\.\pipe\docker_engine`, sin abrir puertos TCP.
-- Agrupa los contenedores por proyecto Compose e inicia, detén o reinicia todo el grupo.
-- Inicia, detén, reinicia o elimina contenedores. Abre puertos en el navegador o lanza una shell externa.
-- Combina logs de varios contenedores, pausa la vista y filtra por texto o nivel.
-- Consulta CPU, RAM, puertos, variables de entorno y montajes de cada contenedor.
-- Revisa cuánto espacio ocupan las imágenes y los volúmenes y elimina los que ya no usas.
-- Si Docker Desktop ya ofrece el canal de Docker, Berth usa su motor sin arrancar otro.
+- Install your own Docker Engine in `berth-engine`, a minimal Alpine Linux distribution for WSL2.
+- Use `docker` and `docker compose` from Windows through `\\.\pipe\docker_engine` without opening TCP ports.
+- Group containers by Compose project and start, stop, or restart the entire group.
+- Start, stop, restart, or remove containers. Open exposed ports in your browser or launch an external shell.
+- Combine logs from multiple containers, pause the view, and filter by text or log level.
+- Check each container’s CPU and RAM usage, ports, environment variables, and mounts.
+- See how much disk space images and volumes use and remove the ones you no longer need.
+- If Docker Desktop already provides the Docker named pipe, Berth uses its engine without starting another one.
 
-## Rendimiento
+## Light by design
 
-Windows 11, i9-14900KF, 64 GB. Mediana de 3×60 s tras reinicio limpio. RAM y CPU incluyen la VM de WSL2 (VmmemWSL); CPU = % de un núcleo.
+Windows 11, i9-14900KF, 64 GB. Median of three 60-second runs after a clean reboot. RAM and CPU figures include the WSL2 VM (VmmemWSL). CPU usage is a percentage of one core.
 
-| Herramienta    | RAM en reposo | RAM con 3 contenedores | CPU en reposo | CPU con 3 contenedores | Motor listo | Programa en disco |
-| -------------- | ------------- | ---------------------- | ------------- | ---------------------- | ----------- | ----------------- |
-| **Berth**      | **1481 MB**   | **1781 MB**            | **0,10 %**    | **0,36 %**             | **2,3 s**¹  | **64 MB**         |
-| Docker Desktop | 2779 MB       | 3075 MB                | 1,22 %        | 1,09 %                 | 3,9 s       | 3299 MB           |
-| Podman Desktop | 2057 MB       | 2248 MB                | 4,44 %        | 3,80 %                 | 8,2 s       | 632 MB            |
+| Tool           | Idle RAM      | RAM with 3 containers  | Idle CPU      | CPU with 3 containers  | Engine ready | App size on disk  |
+| -------------- | ------------- | ---------------------- | ------------- | ---------------------- | ------------ | ----------------- |
+| **Berth**      | **1481 MB**   | **1781 MB**            | **0.10 %**    | **0.36 %**             | **2.3 s**¹  | **64 MB**         |
+| Docker Desktop | 2779 MB       | 3075 MB                | 1.22 %        | 1.09 %                 | 3.9 s       | 3299 MB           |
+| Podman Desktop | 2057 MB       | 2248 MB                | 4.44 %        | 3.80 %                 | 8.2 s       | 632 MB            |
 
-- RAM = memoria privada del proceso más la VM de WSL2.
-- Instalación limpia de Berth (programa + motor): 410 MB.
-- ¹ Incluye el clic manual en "Encender".
+- RAM includes the process’s private memory and the WSL2 VM.
+- A clean Berth installation (app + engine) takes up 410 MB.
+- ¹ Includes the time it takes to click “Encender” (Power on) manually.
 
-## Instalación
+## Installation
 
-Necesitas Windows 10/11 x64 con WSL2. Si aún no lo tienes, ejecuta `wsl --install`.
+You need Windows 10 or 11 (x64) with WSL2. If you don’t have WSL2 yet, run `wsl --install`.
 
-Descarga `berth.exe` desde [Releases](https://github.com/edzondev/berth/releases) y ábrelo. Es portable y no requiere instalador.
+Download `berth.exe` from [Releases](https://github.com/edzondev/berth/releases) and open it. It’s portable and requires no installer.
 
-La primera vez, pulsa **Instalar motor**. Para volver a arrancarlo, pulsa **Encender**.
+On first launch, click **Instalar motor** (Install engine). To start the engine again, click **Encender** (Power on).
 
-Abre una nueva ventana de PowerShell y prueba:
+Open a new PowerShell window and try the following command.
 
 ```powershell
 docker run --rm hello-world
 ```
 
-Para compilar desde el código necesitas Rust estable y MSVC Build Tools.
+### Build from source
+
+You’ll need stable Rust and MSVC Build Tools.
 
 ```powershell
 git clone https://github.com/edzondev/berth.git
@@ -53,14 +64,14 @@ cd berth
 cargo build --release --locked
 ```
 
-## Desinstalar
+## Uninstall
 
-- Ejecuta `wsl --unregister berth-engine`. **Esto borra las imágenes, los contenedores y los volúmenes del motor de Berth.**
-- Quita `%LOCALAPPDATA%\Berth\bin` del `PATH` de usuario.
-- Borra la carpeta `%LOCALAPPDATA%\Berth` y el archivo `berth.exe`.
+- Run `wsl --unregister berth-engine`. **This deletes all images, containers, and volumes stored by Berth’s engine.**
+- Remove `%LOCALAPPDATA%\Berth\bin` from your user `PATH`.
+- Delete the `%LOCALAPPDATA%\Berth` folder and the `berth.exe` file.
 
-## Licencia
+## License
 
-Berth es software libre bajo la licencia MIT. Puedes usarlo, copiarlo, modificarlo y compartirlo gratis; consulta el archivo [LICENSE](LICENSE).
+Berth is free software under the MIT License. You can use, copy, modify, and share it free of charge. See [LICENSE](LICENSE) for details.
 
-Berth no está afiliado ni respaldado por Docker, Inc. Docker es una marca registrada de Docker, Inc.
+Berth is not affiliated with or endorsed by Docker, Inc. Docker is a registered trademark of Docker, Inc.
