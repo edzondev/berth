@@ -174,7 +174,7 @@ impl State {
             .loading(busy.is_some())
             .disabled(busy.is_some())
             .dropdown_caret(true)
-            .dropdown_menu(move |menu, _, _| {
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                 let check = state.clone();
                 let toggle = state.clone();
                 let restore = state.clone();
@@ -355,6 +355,7 @@ impl State {
         };
         let id = item.id.clone();
         ghost(label, icon, color)
+            .flex_none()
             .w(px(24.))
             .disabled(self.engine_busy)
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -552,10 +553,17 @@ impl State {
         let actions = row()
             .id("actions")
             .flex_none()
-            .w(px(ACTIONS))
+            .min_w(px(ACTIONS))
             .h_full()
+            .justify_end()
             .cursor_default()
-            .on_click(|_, _, cx| cx.stop_propagation());
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(24.))
+                    .child(self.info_button(&id, cx)),
+            );
         if let Some(action) = self.pending_actions.get(&id) {
             let (label, color) = match action {
                 PendingAction::Starting => (strings::STARTING, GREEN),
@@ -568,15 +576,14 @@ impl State {
                 .child(Spinner::new().small().color(rgb(color).into()))
                 .tooltip(move |window, cx| Tooltip::new(label).build(window, cx));
         }
-        let actions = actions.justify_end();
         if self.confirm_delete.as_ref() == Some(&id) && !item.running {
             return actions.child(self.delete_control(&id, cx));
         }
-        let actions = actions.when(!self.compact(), |d| d.child(self.info_button(&id, cx)));
         if item.running {
             actions
                 .child(
                     ghost(strings::OPEN_SHELL, IconName::SquareTerminal, LIGHT_GRAY)
+                        .flex_none()
                         .w(px(24.))
                         .disabled(self.engine_busy)
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -658,6 +665,7 @@ impl State {
                     .id("telemetry")
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .gap_3()
                     .when(self.compact(), |d| {
                         let details = match item.port {
@@ -687,6 +695,7 @@ impl State {
                             .gap_1()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .truncate()
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(item.name.clone()),
