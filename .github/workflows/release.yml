@@ -27,10 +27,19 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: 1.100.1
         run: cargo build --release --locked
+      - name: Build MSI
+        run: |
+          dotnet tool install --tool-path "$env:RUNNER_TEMP\wix" wix --version 7.0.1
+          if ($LASTEXITCODE -ne 0) { throw "WiX installation failed" }
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          & "$env:RUNNER_TEMP\wix\wix.exe" build -acceptEula wix7 -arch x64 -d Version=$version -d ExePath=target\release\berth.exe installer\berth.wxs -o target\release\berth.msi
+          if ($LASTEXITCODE -ne 0) { throw "MSI build failed" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: berth-windows
-          path: target/release/berth.exe
+          path: |
+            target/release/berth.exe
+            target/release/berth.msi
           if-no-files-found: error
 
   publish:
@@ -73,7 +82,9 @@ jobs:
             -in checksums.txt -sigfile checksums.txt.sig
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: dist/berth.exe
+          subject-path: |
+            dist/berth.exe
+            dist/berth.msi
           create-storage-record: false
       - name: Publish verified release
         working-directory: dist
@@ -81,4 +92,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --generate-notes berth.exe checksums.txt checksums.txt.sig
+            --generate-notes berth.exe berth.msi checksums.txt checksums.txt.sig
