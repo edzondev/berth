@@ -1,0 +1,32 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Berth" Manufacturer="edzondev" Version="$(Version)" Scope="perUser"
+           UpgradeCode="86F13987-FD90-4276-936A-653C24CE0CE6">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Berth is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="BerthIcon" SourceFile="assets\berth.ico" />
+    <Property Id="ARPPRODUCTICON" Value="BerthIcon" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Berth">
+        <Component Id="BerthExecutable">
+          <File Id="BerthExe" Source="$(ExePath)" KeyPath="yes" />
+          <RemoveFile Id="UpdaterFiles" Name="berth.exe.*" On="uninstall" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcut">
+        <Shortcut Id="BerthShortcut" Name="Berth" Target="[#BerthExe]"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\edzondev\Berth" Name="Installed"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="Berth">
+      <ComponentRef Id="BerthExecutable" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>
