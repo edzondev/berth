@@ -3,6 +3,7 @@
 mod bridge;
 mod consts;
 mod docker;
+mod instance;
 mod state;
 mod strings;
 mod theme;
@@ -41,6 +42,9 @@ fn install_panic_hook() {
 
 fn main() {
     install_panic_hook();
+    if !instance::claim() {
+        return;
+    }
     let (send, commands) = async_channel::unbounded();
     let (events, receive) = async_channel::bounded(32);
     let worker = std::thread::spawn(move || {
