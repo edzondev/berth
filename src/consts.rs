@@ -27,7 +27,10 @@ pub const ENGINE_POOL_SIZE: usize = 2;
 pub const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 pub const ENGINE_TIMEOUT_SECS: u64 = 120;
 
-pub const DOCKERD: &str = "/usr/bin/dockerd --ip 127.0.0.1";
+// With WSL's default network, the way out of the virtual machine is Windows itself.
+pub const DOCKERD: &str = r#"[ "$(wslinfo --networking-mode)" = nat ] &&
+    host=$(ip route show default | awk '{ print $3; exit }')
+exec /usr/bin/dockerd --ip 127.0.0.1 ${host:+--host-gateway-ip "$host"}"#;
 
 // FILETIME counts 100 ns intervals since 1601-01-01 UTC.
 pub const UNIX_EPOCH_TICKS: i128 = 116_444_736_000_000_000;

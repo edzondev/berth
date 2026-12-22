@@ -423,7 +423,11 @@ async fn install_engine(progress: impl Fn(&'static str)) -> Result<(), String> {
     result.map_err(|err| install_error(step, err))
 }
 
-async fn relay(pipe: NamedPipeServer, mut command: Command) -> io::Result<()> {
+async fn relay(
+    pipe: NamedPipeServer,
+    mut command: Command,
+    own_engine: bool,
+) -> io::Result<()> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -439,7 +443,7 @@ async fn relay(pipe: NamedPipeServer, mut command: Command) -> io::Result<()> {
     let (mut client, mut answer) = split(pipe);
     let input = async {
         // The engine may close before it reads everything. Its answer still has to arrive.
-        let _ = requests::forward(&mut client, &mut stdin).await;
+        let _ = requests::forward(&mut client, &mut stdin, own_engine).await;
         let _ = stdin.shutdown().await;
         // "docker exec -i" ends its input with an empty message and waits for the answer.
         // The pipe of a client that left also reads as empty, but it does so every time.
@@ -582,6 +586,7 @@ fn instance(name: &str, first: bool) -> io::Result<NamedPipeServer> {
 }
 
 async fn listen(mut pipe: NamedPipeServer, distro: String, mut stop: oneshot::Receiver<()>) {
+    let own_engine = distro.eq_ignore_ascii_case(ENGINE);
     let mut clients = JoinSet::new();
     loop {
         tokio::select! {
@@ -590,7 +595,7 @@ async fn listen(mut pipe: NamedPipeServer, distro: String, mut stop: oneshot::Re
             result = pipe.connect() => {
                 if result.is_err() { break; }
                 let Ok(next) = instance(PIPE, false) else { break };
-                clients.spawn(relay(pipe, shell(&distro, RELAY)));
+                clients.spawn(relay(pipe, shell(&distro, RELAY), own_engine));
                 pipe = next;
             }
         }
@@ -947,7 +952,7 @@ mod tests {
             client(fs::OpenOptions::new().read(true).write(true).open(name)?)
         });
         pipe.connect().await?;
-        timeout(Duration::from_secs(20), relay(pipe, command)).await??;
+        timeout(Duration::from_secs(20), relay(pipe, command, true)).await??;
         client.await?
     }
 

@@ -15,10 +15,14 @@ enum Body {
     Chunked,
 }
 
+const HOST: &str = "host.docker.internal";
+
 /// Copies requests until the client ends its input. Only the creation of containers changes.
+/// Berth's own engine also lets them reach Windows as `host.docker.internal`.
 pub async fn forward(
     client: impl AsyncRead + Unpin,
     engine: &mut (impl AsyncWrite + Unpin),
+    own_engine: bool,
 ) -> io::Result<()> {
     let mut client = BufReader::new(client);
     loop {
@@ -36,7 +40,7 @@ pub async fn forward(
         if creates {
             let start = head.len();
             copy_body(&mut client, body, &mut head).await?;
-            let adapted = adapt(&head[..start], &head[start..], body);
+            let adapted = adapt(&head[..start], &head[start..], body, own_engine);
             engine.write_all(adapted.as_ref().unwrap_or(&head)).await?;
         } else {
             engine.write_all(&head).await?;
@@ -133,12 +137,16 @@ fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The request to create a container, as the engine expects it. None if it cannot be read.
-fn adapt(head: &[u8], body: &[u8], kind: Body) -> Option<Vec<u8>> {
+fn adapt(head: &[u8], body: &[u8], kind: Body, own_engine: bool) -> Option<Vec<u8>> {
     let mut config: Value = match kind {
         Body::Length(_) => serde_json::from_slice(body).ok()?,
         Body::Chunked => serde_json::from_slice(&dechunk(body)?).ok()?,
     };
-    share_folders(&mut config)?;
+    let host = config.get_mut("HostConfig")?.as_object_mut()?;
+    share_folders(host);
+    if own_engine {
+        name_windows(host);
+    }
     let body = serde_json::to_vec(&config).ok()?;
     let mut request = Vec::with_capacity(head.len() + body.len());
     for line in head.split_inclusive(|&byte| byte == b'\n') {
@@ -155,8 +163,7 @@ fn adapt(head: &[u8], body: &[u8], kind: Body) -> Option<Vec<u8>> {
     Some(request)
 }
 
-fn share_folders(config: &mut Value) -> Option<()> {
-    let host = config.get_mut("HostConfig")?.as_object_mut()?;
+fn share_folders(host: &mut Map<String, Value>) {
     for bind in items(host, "Binds") {
         if let Some(shared) = bind.as_str().and_then(linux_bind) {
             *bind = shared.into();
@@ -169,7 +176,26 @@ fn share_folders(config: &mut Value) -> Option<()> {
             mount["Source"] = shared.into();
         }
     }
-    Some(())
+}
+
+fn name_windows(host: &mut Map<String, Value>) {
+    // The engine rejects names for a container that uses the network of another one.
+    let shares_network = host
+        .get("NetworkMode")
+        .and_then(Value::as_str)
+        .is_some_and(|mode| mode.starts_with("container:"));
+    let named = items(host, "ExtraHosts")
+        .any(|name| name.as_str().is_some_and(|name| name.starts_with(HOST)));
+    if shares_network || named {
+        return;
+    }
+    let names = host.entry("ExtraHosts").or_insert(Value::Null);
+    if names.is_null() {
+        *names = Value::Array(Vec::new());
+    }
+    if let Some(names) = names.as_array_mut() {
+        names.push(format!("{HOST}:host-gateway").into());
+    }
 }
 
 fn items<'a>(host: &'a mut Map<String, Value>, key: &str) -> impl Iterator<Item = &'a mut Value> {
@@ -203,7 +229,7 @@ mod tests {
 
     async fn forwarded(input: &[u8]) -> Vec<u8> {
         let mut output = Vec::new();
-        forward(input, &mut output).await.expect("forward");
+        forward(input, &mut output, false).await.expect("forward");
         output
     }
 
@@ -275,6 +301,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn containers_can_name_windows() {
+        let windows = "host.docker.internal:host-gateway";
+        let taken = json!(["host.docker.internal:10.0.0.2"]);
+        for (mut config, expected) in [
+            (json!({}), json!([windows])),
+            (json!({ "ExtraHosts": null }), json!([windows])),
+            (
+                json!({ "ExtraHosts": ["db:10.0.0.2"] }),
+                json!(["db:10.0.0.2", windows]),
+            ),
+            (json!({ "ExtraHosts": taken }), taken.clone()),
+            (json!({ "NetworkMode": "container:db" }), Value::Null),
+        ] {
+            name_windows(config.as_object_mut().expect("config"));
+            assert_eq!(config["ExtraHosts"], expected);
+        }
+    }
+
     #[tokio::test]
     async fn finds_a_container_after_other_requests() {
         let create = "POST /containers/create HTTP/1.1\r\nContent-Length: 40\r\n\r\n\
@@ -315,7 +360,7 @@ mod tests {
             "POST /images/load HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nx\r\n",
         ] {
             assert!(
-                forward(request.as_bytes(), &mut tokio::io::sink())
+                forward(request.as_bytes(), &mut tokio::io::sink(), true)
                     .await
                     .is_err()
             );
