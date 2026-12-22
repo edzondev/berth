@@ -423,11 +423,7 @@ async fn install_engine(progress: impl Fn(&'static str)) -> Result<(), String> {
     result.map_err(|err| install_error(step, err))
 }
 
-async fn relay(
-    pipe: NamedPipeServer,
-    mut command: Command,
-    own_engine: bool,
-) -> io::Result<()> {
+async fn relay(pipe: NamedPipeServer, mut command: Command, own_engine: bool) -> io::Result<()> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -902,6 +898,23 @@ impl Bridge {
         }
     }
 
+    /// Gives Windows the space that the engine no longer uses, and returns how much.
+    pub async fn shrink_disk(&mut self) -> Result<u64, String> {
+        let size = || -> io::Result<u64> {
+            Ok(fs::metadata(home()?.join("wsl").join(ENGINE).join("ext4.vhdx"))?.len())
+        };
+        let before = size().unwrap_or_default();
+        self.power(false).await?;
+        let result = checked(wsl().args(["--manage", ENGINE, "--compact"])).await;
+        self.power(true).await?;
+        match result.map_err(|e| e.to_string()) {
+            Ok(_) => Ok(before.saturating_sub(size().unwrap_or(before))),
+            // Older versions name the option that they do not know, in any language.
+            Err(error) if error.contains("--compact") => Err(strings::WSL_OUTDATED.into()),
+            Err(error) => Err(strings::shrink_failed(error)),
+        }
+    }
+
     pub async fn power(&mut self, start: bool) -> Result<(), String> {
         let name = self.distro().ok_or(strings::WSL_ENGINE_MISSING)?;
         if !start {
@@ -961,7 +974,8 @@ mod tests {
         use std::io::{Read, Write};
 
         // sort.exe only answers once its input ends.
-        let answer = relayed("input-test", silent(system32().join("sort.exe")), |mut pipe| {
+        let sort = silent(system32().join("sort.exe"));
+        let answer = relayed("input-test", sort, |mut pipe| {
             pipe.write_all(b"b\r\na\r\n")?;
             // Docker clients end their input with an empty message.
             assert_eq!(pipe.write(&[])?, 0);

@@ -109,6 +109,13 @@ pub const DISMISS: &str = "Dismiss";
 pub const DELETE: &str = "Delete";
 pub const STOP_ENGINE_ASK: &str = "Stop the engine?";
 pub const STOP_ENGINE_HINT: &str = "Running containers will stop. Images and volumes stay on disk.";
+pub const SHRINK_ASK: &str = "Shrink the disk?";
+pub const SHRINK_WARNING: &str =
+    "Running containers will stop. The engine starts again when it finishes, in a few minutes.";
+pub const SHRINK: &str = "Shrink";
+pub const CLEAR_CACHE_ASK: &str = "Clear the build cache?";
+pub const CLEAR_CACHE_HINT: &str =
+    "Images and volumes stay on disk. The next builds will take longer.";
 pub const DELETE_CONTAINER_HINT: &str = "Its image and named volumes stay on disk.";
 pub const DELETE_IMAGE_ASK: &str = "Delete this image?";
 pub const DELETE_IMAGE_HINT: &str = "You will have to pull it or build it again.";
@@ -143,6 +150,9 @@ pub const RESTART_WARNING: &str = "Restarting Berth stops the engine and its con
 pub const ENGINE: &str = "Engine";
 pub const OWN_ENGINE: &str = "Docker Engine on WSL2";
 pub const OPEN_FOLDER: &str = "Open folder";
+pub const DISK: &str = "Disk";
+pub const DISK_HINT: &str = "What you delete stays reserved until you shrink the disk";
+pub const SHRINK_DISK: &str = "Shrink…";
 pub const SPACE_UNKNOWN: &str =
     "Volume deleted. The engine does not report how much space it freed.";
 
@@ -151,7 +161,7 @@ pub const WINDOWS_MISSING: &str = "Windows directory unavailable";
 pub const ACTION_FAILED: &str = "Could not send the action to Docker";
 pub const CLI_MISSING: &str = "Docker CLI not found";
 pub const INVALID_NAME: &str = "Invalid name or ID";
-pub const DOCKER_TIMEOUT: &str = "Docker did not respond within 60 seconds";
+pub const DOCKER_TIMEOUT: &str = "Docker did not respond in time";
 pub const RESOURCE_BUSY: &str = "is in use";
 pub const HOST_ENGINE: &str = "DOCKER_HOST · Docker Engine";
 pub const WINDOWS_ENGINE: &str = "Docker Engine · Windows";
@@ -160,6 +170,9 @@ pub const ENGINE_UNAVAILABLE: &str = "Docker Engine unavailable";
 pub const ENGINE_TIMEOUT: &str = "Engine not responding";
 pub const EXTERNAL_ENGINE: &str = "External engine";
 pub const RECONNECTING: &str = "Reconnecting…";
+pub const SHRINKING: &str = "Shrinking the disk…";
+pub const WSL_OUTDATED: &str =
+    "This version of WSL cannot shrink disks. Run \"wsl --update\" and try again.";
 pub const CONNECTED: &str = "The engine is already connected";
 pub const COMMAND_FAILED: &str = "Command failed";
 pub const UNKNOWN_ERROR: &str = "Unknown error";
@@ -312,6 +325,10 @@ pub fn unused(size: impl Display) -> String {
     format!("{size} unused")
 }
 
+pub fn clear_cache(size: impl Display) -> String {
+    format!("Clear build cache ({size})")
+}
+
 pub fn untagged(id: &str) -> String {
     format!("<none> {id}")
 }
@@ -378,6 +395,10 @@ pub fn hash_mismatch(url: impl Display) -> String {
 
 pub fn daemon_exit(status: impl Display) -> String {
     format!("dockerd exited during startup ({status})")
+}
+
+pub fn shrink_failed(detail: impl Display) -> String {
+    format!("WSL could not shrink the disk · {detail}")
 }
 
 pub fn power_failed(action: impl Display, name: impl Display) -> String {

@@ -335,6 +335,9 @@ impl State {
         let (kind, status) = match (self.engine_busy, online) {
             (true, _) if self.install_progress.is_some() => (Slot::Busy, strings::INSTALLING),
             (true, true) => (Slot::Busy, strings::STOPPING),
+            (true, false) if self.connection == Err(strings::SHRINKING) => {
+                (Slot::Busy, strings::ENGINE_IS_OFF)
+            }
             (true, false) => (Slot::Busy, strings::STARTING),
             (false, true) => (Slot::Running, strings::ENGINE_ON),
             (false, false) => (Slot::Empty, strings::ENGINE_IS_OFF),
@@ -519,6 +522,7 @@ impl State {
             (strings::INSTALL_ENGINE, strings::INSTALL_HINT)
         } else if self.distro.is_some() {
             let heading = match self.connection {
+                Err(strings::SHRINKING) => strings::SHRINKING,
                 _ if self.engine_busy => strings::STARTING_ENGINE,
                 Ok(text) | Err(text) => text,
             };
@@ -1681,6 +1685,17 @@ impl State {
             })
             .child(div().flex_1())
             .child(self.refresh_button(cx))
+            .when(images && self.build_cache > 0, |d| {
+                let label = strings::clear_cache(size_text(self.build_cache));
+                d.child(
+                    button("clear-build-cache", label)
+                        .loading(self.disk_job == Some(DiskJob::ClearBuildCache))
+                        .disabled(self.engine_busy || self.disk_job.is_some())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.ask(Dialog::ClearBuildCache, cx);
+                        })),
+                )
+            })
             .child(
                 button("prune", prune)
                     .icon(glyph(IconName::Trash).size(px(14.)))
@@ -1826,13 +1841,23 @@ impl State {
                 )
             });
         let engine = own_engine.then(|| {
-            group(strings::ENGINE).child(
-                line(ENGINE, Some(strings::OWN_ENGINE.into())).child(
-                    button("open-folder", strings::OPEN_FOLDER)
-                        .icon(Icon::new(IconName::Folder).size(px(14.)))
-                        .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx))),
-                ),
-            )
+            group(strings::ENGINE)
+                .child(
+                    line(ENGINE, Some(strings::OWN_ENGINE.into())).child(
+                        button("open-folder", strings::OPEN_FOLDER)
+                            .icon(Icon::new(IconName::Folder).size(px(14.)))
+                            .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx))),
+                    ),
+                )
+                .child(
+                    line(strings::DISK, Some(strings::DISK_HINT.into())).child(
+                        button("shrink-disk", strings::SHRINK_DISK)
+                            .disabled(self.engine_busy || self.connection.is_err())
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.ask(Dialog::ShrinkDisk, cx)),
+                            ),
+                    ),
+                )
         });
         let content = column()
             .max_w(px(660.))
@@ -1923,6 +1948,16 @@ impl State {
                 strings::STOP_ENGINE_ASK.into(),
                 strings::STOP_ENGINE_HINT,
                 strings::POWER_OFF.into(),
+            ),
+            Some(Dialog::ShrinkDisk) => (
+                strings::SHRINK_ASK.into(),
+                strings::SHRINK_WARNING,
+                strings::SHRINK.into(),
+            ),
+            Some(Dialog::ClearBuildCache) => (
+                strings::CLEAR_CACHE_ASK.into(),
+                strings::CLEAR_CACHE_HINT,
+                strings::CLEAR.into(),
             ),
             Some(Dialog::Delete(id)) if self.view == View::Containers => {
                 let item = self.containers.iter().find(|c| c.id == *id)?;
