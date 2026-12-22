@@ -29,8 +29,8 @@ use windows_sys::Win32::{
 };
 
 use crate::consts::{
-    ALPINE_SHA, ALPINE_URL, COMPOSE_SHA, COMPOSE_URL, CREATE_NO_WINDOW, DOCKER_SHA, DOCKER_URL,
-    DOCKERD, WSL_LIST_TIMEOUT, WSL_RUNNING,
+    ALPINE_SHA, ALPINE_URL, BUILDX_SHA, BUILDX_URL, COMPOSE_SHA, COMPOSE_URL, CREATE_NO_WINDOW,
+    DOCKER_SHA, DOCKER_URL, DOCKERD, WSL_LIST_TIMEOUT, WSL_RUNNING,
 };
 
 use crate::{
@@ -40,6 +40,7 @@ use crate::{
 
 pub const PIPE: &str = r"\\.\pipe\docker_engine";
 pub const ENGINE: &str = "berth-engine";
+const BUILDX: &str = "docker-buildx.exe";
 const ALPINE_PATH: &str =
     "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin;";
 const PROBE: &str = "grep -qi wsl2 /proc/sys/kernel/osrelease && command -v dockerd && (command -v socat || command -v python3)";
@@ -303,10 +304,14 @@ async fn add_to_path(bin: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn plugins() -> io::Result<PathBuf> {
+    Ok(folder("USERPROFILE")?.join(r".docker\cli-plugins"))
+}
+
 async fn install_cli(root: &Path) -> io::Result<()> {
     let bin = root.join("bin");
     let cache = root.join("cache");
-    let plugins = folder("USERPROFILE")?.join(r".docker\cli-plugins");
+    let plugins = plugins()?;
     fs::create_dir_all(&bin)?;
     fs::create_dir_all(&plugins)?;
     if !bin.join("docker.exe").is_file() {
@@ -323,11 +328,25 @@ async fn install_cli(root: &Path) -> io::Result<()> {
         .await?;
         fs::rename(cache.join("docker.exe"), bin.join("docker.exe"))?;
     }
-    let compose = plugins.join("docker-compose.exe");
-    if !compose.is_file() {
-        download(COMPOSE_URL, COMPOSE_SHA, &compose).await?;
+    for (name, url, sha) in [
+        ("docker-compose.exe", COMPOSE_URL, COMPOSE_SHA),
+        (BUILDX, BUILDX_URL, BUILDX_SHA),
+    ] {
+        let plugin = plugins.join(name);
+        if !plugin.is_file() {
+            download(url, sha, &plugin).await?;
+        }
     }
     add_to_path(&bin).await
+}
+
+/// Berth 0.1.2 and earlier installed docker.exe without buildx.
+async fn add_buildx() -> io::Result<()> {
+    let root = home()?;
+    if !root.join("bin/docker.exe").is_file() || plugins()?.join(BUILDX).is_file() {
+        return Ok(());
+    }
+    install_cli(&root).await
 }
 
 async fn install_packages() -> io::Result<()> {
@@ -788,6 +807,9 @@ impl Bridge {
                             Ok(Err(e)) => eprintln!("Berth: docker context: {e}"),
                             Err(_) => eprintln!("Berth: docker context timed out"),
                         }
+                        if let Err(error) = add_buildx().await {
+                            eprintln!("Berth: buildx: {error}");
+                        }
                     });
                 }
             }
@@ -1031,6 +1053,7 @@ mod tests {
             (ALPINE_URL, ALPINE_SHA),
             (DOCKER_URL, DOCKER_SHA),
             (COMPOSE_URL, COMPOSE_SHA),
+            (BUILDX_URL, BUILDX_SHA),
         ] {
             assert!(!url.contains("latest"));
             assert_eq!(sha.len(), 64);
@@ -1148,6 +1171,7 @@ mod tests {
         let result = async {
             let root = home()?;
             checked(docker_cli(&root).args(["run", "--rm", "hello-world"])).await?;
+            checked(docker_cli(&root).args(["buildx", "version"])).await?;
             checked(docker_cli(&root).args(["compose", "version"])).await
         }
         .await;

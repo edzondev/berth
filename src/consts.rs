@@ -48,3 +48,8 @@ pub const DOCKER_SHA: &str = "2900a025f479acbfed0ccfe5ef219ada8a8ee166d204e773ba
 
 pub const COMPOSE_URL: &str = "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-windows-x86_64.exe";
 pub const COMPOSE_SHA: &str = "7a0e8c884521adfb5dbf7c6250f89172cd7f5cb68ce284c401cc3fe1a116f988";
+
+// Docker's checksums.txt leaves out the Windows build. Without its signature, this file
+// matches the SHA-256 in its provenance.json.
+pub const BUILDX_URL: &str = "https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.windows-amd64.exe";
+pub const BUILDX_SHA: &str = "4a665d2c71f6f87a42313cb8847b8e834e2dfb1626a1b57fcdbaacf41a6c8387";

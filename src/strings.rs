@@ -89,7 +89,7 @@ pub const LOG_ERROR: &str = "ERROR";
 
 // Engine
 pub const INSTALL_ENGINE: &str = "Install the Berth engine";
-pub const INSTALL_HINT: &str = "Berth runs Docker in its own small Linux system inside WSL2. It downloads about 60 MB and leaves your other distributions untouched.";
+pub const INSTALL_HINT: &str = "Berth runs Docker in its own small Linux system inside WSL2. It downloads about 130 MB and leaves your other distributions untouched.";
 pub const INSTALL: &str = "Install engine";
 pub const INSTALLING_ENGINE: &str = "Installing the engine";
 pub const INSTALLING_HINT: &str = "You can keep using your PC while this finishes.";
