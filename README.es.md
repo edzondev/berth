@@ -12,11 +12,15 @@ English version: [README.md](README.md)
 
 - Instala tu propio motor Docker en `berth-engine`, una distribución mínima de Alpine Linux para WSL2.
 - Usa `docker` y `docker compose` desde Windows por `\\.\pipe\docker_engine`, sin abrir puertos TCP.
+- Monta tus carpetas de Windows como siempre, con `-v C:\codigo:/app` o `./src:/app` en Compose.
+- Construye imágenes con BuildKit, incluidos los montajes de caché y los secretos.
+- Llega desde cualquier contenedor a los servidores que corren en Windows con `host.docker.internal`.
 - Agrupa los contenedores por proyecto Compose e inicia, detén o reinicia todo el grupo.
 - Inicia, detén, reinicia o elimina contenedores. Abre puertos en el navegador o lanza una shell externa.
 - Sigue los logs de un proyecto entero o combina contenedores con Ctrl+clic. Pausa la vista y filtra por texto o nivel.
 - Consulta CPU, RAM, puertos, variables de entorno y montajes de cada contenedor.
 - Revisa cuánto espacio ocupan las imágenes y los volúmenes y elimina los que ya no usas.
+- Borra la caché de build y devuelve a Windows el espacio liberado.
 - Elige tema oscuro o claro.
 - Si Docker Desktop ya ofrece el canal de Docker, Berth usa su motor sin arrancar otro.
 
@@ -32,6 +36,7 @@ Windows 11, i9-14900KF, 64 GB. Mediana de 3×60 s tras reinicio limpio. RAM y CP
 
 - RAM = memoria privada del proceso más la VM de WSL2.
 - Instalación limpia de Berth (programa + motor): 410 MB.
+- Los dos tamaños son de la versión 0.1.2. El cliente de BuildKit, incluido desde la 0.1.3, suma 70 MB.
 - ¹ Incluye el clic manual en "Start engine".
 
 ## Instalación
@@ -55,6 +60,13 @@ git clone https://github.com/edzondev/berth.git
 cd berth
 cargo build --release --locked
 ```
+
+## Conviene saber
+
+- Las carpetas de Windows son más lentas que los volúmenes de Docker, y los contenedores no reciben aviso cuando cambia un archivo en ellas. Para recargar tu código, usa `docker compose watch`.
+- `host.docker.internal` llega a los servidores que escuchan en todas las interfaces (`0.0.0.0`), no solo en `127.0.0.1`, y el firewall de Windows tiene que permitirlo. No está disponible con la red en modo `mirrored` de WSL.
+- El motor guarda hasta 20 GB de caché de build y los últimos 30 MB de logs de cada contenedor nuevo. Para cambiarlo, edita `/etc/docker/daemon.json` en `berth-engine`. Berth nunca reemplaza ese archivo.
+- Encoger el disco necesita WSL 3.0 o posterior. Para tenerlo, ejecuta `wsl --update`.
 
 ## Desinstalar
 
