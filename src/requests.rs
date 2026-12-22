@@ -9,16 +9,16 @@ use tokio::io::{
     copy_buf,
 };
 
-enum Kind {
-    Create,
-    Exec,
-    Other,
-}
-
 #[derive(Clone, Copy)]
 enum Body {
     Length(u64),
     Chunked,
+}
+
+enum Request {
+    Create(Body),
+    Exec,
+    Other(Body),
 }
 
 const HOST: &str = "host.docker.internal";
@@ -38,24 +38,27 @@ pub async fn forward(
                 return engine.write_all(&head).await;
             }
         }
-        let Some((kind, body)) = parse(&head) else {
-            engine.write_all(&head).await?;
-            break;
-        };
-        if let Kind::Other = kind {
-            engine.write_all(&head).await?;
-            copy_body(&mut client, body, engine).await?;
-            continue;
-        }
-        let start = head.len();
-        copy_body(&mut client, body, &mut head).await?;
-        let config = json_body(&head[start..], body);
-        if let Kind::Create = kind {
-            let adapted = config.and_then(|config| adapt(&head[..start], config, own_engine));
-            engine.write_all(adapted.as_ref().unwrap_or(&head)).await?;
-        } else {
-            engine.write_all(&head).await?;
-            if config.is_none_or(|config| config["Detach"] != true) {
+        match parse(&head) {
+            Some(Request::Create(body)) => {
+                let start = head.len();
+                copy_body(&mut client, body, &mut head).await?;
+                let adapted = adapt(&head[..start], &head[start..], body, own_engine);
+                engine.write_all(adapted.as_ref().unwrap_or(&head)).await?;
+            }
+            Some(Request::Exec) => {
+                // If the engine refuses it, the client must not reuse a connection that is
+                // no longer read here.
+                head.truncate(head.len() - 2);
+                head.extend_from_slice(b"Connection: close\r\n\r\n");
+                engine.write_all(&head).await?;
+                break;
+            }
+            Some(Request::Other(body)) => {
+                engine.write_all(&head).await?;
+                copy_body(&mut client, body, engine).await?;
+            }
+            None => {
+                engine.write_all(&head).await?;
                 break;
             }
         }
@@ -65,23 +68,20 @@ pub async fn forward(
 }
 
 /// None if what follows is not HTTP: attaching to a container and BuildKit take over the
-/// connection. So does "docker exec", but without an Upgrade header only its body tells.
-fn parse(head: &[u8]) -> Option<(Kind, Body)> {
+/// connection, as "docker exec" does.
+fn parse(head: &[u8]) -> Option<Request> {
     let mut headers = [EMPTY_HEADER; 100];
     let mut request = httparse::Request::new(&mut headers);
     request.parse(head).ok()?;
     let path = request.path?.split('?').next()?;
-    let kind = if request.method? != "POST" {
-        Kind::Other
-    } else if path.ends_with("/attach") {
+    let post = request.method? == "POST";
+    // Some clients do not send an Upgrade header for these two.
+    if post && path.ends_with("/attach") {
         return None;
-    } else if path.ends_with("/containers/create") {
-        Kind::Create
-    } else if path.contains("/exec/") && path.ends_with("/start") {
-        Kind::Exec
-    } else {
-        Kind::Other
-    };
+    }
+    if post && path.contains("/exec/") && path.ends_with("/start") {
+        return Some(Request::Exec);
+    }
     let header = |name| {
         let mut headers = request.headers.iter();
         headers.find(|header| header.name.eq_ignore_ascii_case(name))
@@ -95,7 +95,11 @@ fn parse(head: &[u8]) -> Option<(Kind, Body)> {
     } else {
         Body::Length(0)
     };
-    Some((kind, body))
+    Some(if post && path.ends_with("/containers/create") {
+        Request::Create(body)
+    } else {
+        Request::Other(body)
+    })
 }
 
 async fn copy_exact(
@@ -156,15 +160,12 @@ fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-fn json_body(body: &[u8], kind: Body) -> Option<Value> {
-    match kind {
-        Body::Length(_) => serde_json::from_slice(body).ok(),
-        Body::Chunked => serde_json::from_slice(&dechunk(body)?).ok(),
-    }
-}
-
 /// The request to create a container, as the engine expects it. None if it is not valid.
-fn adapt(head: &[u8], mut config: Value, own_engine: bool) -> Option<Vec<u8>> {
+fn adapt(head: &[u8], body: &[u8], kind: Body, own_engine: bool) -> Option<Vec<u8>> {
+    let mut config: Value = match kind {
+        Body::Length(_) => serde_json::from_slice(body).ok()?,
+        Body::Chunked => serde_json::from_slice(&dechunk(body)?).ok()?,
+    };
     let host = entry(config.as_object_mut()?, "HostConfig", json!({})).as_object_mut()?;
     share_folders(host);
     if own_engine {
@@ -355,12 +356,21 @@ mod tests {
         let others = "GET /_ping HTTP/1.1\r\n\r\n\
             PUT /containers/a/archive HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\
             4;x=y\r\n\r\n\r\n\r\n0\r\nChecksum: 1\r\n\r\n\
-            POST /exec/1/start HTTP/1.1\r\nContent-Length: 15\r\n\r\n{\"Detach\":true}\
             POST /containers/a/start HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}";
         let output = forwarded(format!("{others}{CREATE}").as_bytes()).await;
         let (before, after) = output.split_at(others.len());
         assert_eq!(before, others.as_bytes());
         assert_eq!(split(after).1["HostConfig"]["Binds"][0], "/mnt/c/a:/a:ro");
+    }
+
+    #[tokio::test]
+    async fn an_exec_uses_up_its_connection() {
+        for upgrade in ["", "Upgrade: tcp\r\n"] {
+            let head = format!("POST /exec/1/start HTTP/1.1\r\n{upgrade}");
+            let output = forwarded(format!("{head}\r\n{CREATE}").as_bytes()).await;
+            let expected = format!("{head}Connection: close\r\n\r\n{CREATE}");
+            assert_eq!(str::from_utf8(&output), Ok(expected.as_str()));
+        }
     }
 
     #[tokio::test]
@@ -382,9 +392,8 @@ mod tests {
     async fn the_rest_passes_untouched() {
         let create = "POST /containers/create HTTP/1.1\r\n";
         for request in [
-            // Whatever follows belongs to the container.
-            format!("POST /exec/1/start HTTP/1.1\r\nUpgrade: tcp\r\n\r\n{CREATE}"),
-            format!("POST /exec/1/start HTTP/1.1\r\nContent-Length: 2\r\n\r\n{{}}{CREATE}"),
+            // Whatever follows is not a request.
+            format!("POST /session HTTP/1.1\r\nUpgrade: h2c\r\n\r\n{CREATE}"),
             format!("POST /containers/a/attach?stdin=1 HTTP/1.1\r\n\r\n{CREATE}"),
             format!("{create}Content-Length: 3\r\n\r\n{{}}?"),
             format!("{create}Content-Length: 2\r\n\r\n[]"),

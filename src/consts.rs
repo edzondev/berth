@@ -29,8 +29,9 @@ pub const ENGINE_TIMEOUT_SECS: u64 = 120;
 
 // By default the build cache can take 80 % of the disk, and logs have no limit. Without a
 // maximum, the space reserved for the cache is its limit.
-// WSL only mounts the fixed drives that it finds when it starts. For any other, the engine would
-// create the folder inside its own disk, so /mnt itself is read-only. The drives are not.
+// WSL only mounts the fixed drives that it finds when it starts, and leaves the folders of
+// earlier ones. For any other drive, the engine would create the folder inside its own disk, so
+// /mnt itself is read-only. The drives are not.
 // With WSL's default network, the way out of the virtual machine is Windows itself.
 pub const DOCKERD: &str = r#"[ -s /etc/docker/daemon.json ] || {
     mkdir -p /etc/docker
@@ -40,6 +41,7 @@ pub const DOCKERD: &str = r#"[ -s /etc/docker/daemon.json ] || {
   "builder": { "gc": { "defaultReservedSpace": "20GB" } }
 }' > /etc/docker/daemon.json
 }
+rmdir /mnt/?
 mount -o rbind /mnt /mnt && mount -o remount,ro,bind /mnt
 [ "$(wslinfo --networking-mode)" = nat ] &&
     host=$(ip route show default | awk '{ print $3; exit }')
