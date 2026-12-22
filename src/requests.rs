@@ -3,11 +3,17 @@
 use std::io::{self, Write};
 
 use httparse::{EMPTY_HEADER, Status, parse_chunk_size};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
     copy_buf,
 };
+
+enum Kind {
+    Create,
+    Exec,
+    Other,
+}
 
 #[derive(Clone, Copy)]
 enum Body {
@@ -32,35 +38,50 @@ pub async fn forward(
                 return engine.write_all(&head).await;
             }
         }
-        let Some((creates, body)) = parse(&head) else {
+        let Some((kind, body)) = parse(&head) else {
             engine.write_all(&head).await?;
-            copy_buf(&mut client, engine).await?;
-            return Ok(());
+            break;
         };
-        if creates {
-            let start = head.len();
-            copy_body(&mut client, body, &mut head).await?;
-            let adapted = adapt(&head[..start], &head[start..], body, own_engine);
+        if let Kind::Other = kind {
+            engine.write_all(&head).await?;
+            copy_body(&mut client, body, engine).await?;
+            continue;
+        }
+        let start = head.len();
+        copy_body(&mut client, body, &mut head).await?;
+        let config = json_body(&head[start..], body);
+        if let Kind::Create = kind {
+            let adapted = config.and_then(|config| adapt(&head[..start], config, own_engine));
             engine.write_all(adapted.as_ref().unwrap_or(&head)).await?;
         } else {
             engine.write_all(&head).await?;
-            copy_body(&mut client, body, engine).await?;
+            if config.is_none_or(|config| config["Detach"] != true) {
+                break;
+            }
         }
     }
+    copy_buf(&mut client, engine).await?;
+    Ok(())
 }
 
-/// Whether a request creates a container, and its body. None if what follows is not HTTP:
-/// "docker exec", "docker attach" and BuildKit take over the connection.
-fn parse(head: &[u8]) -> Option<(bool, Body)> {
+/// None if what follows is not HTTP: attaching to a container and BuildKit take over the
+/// connection. So does "docker exec", but without an Upgrade header only its body tells.
+fn parse(head: &[u8]) -> Option<(Kind, Body)> {
     let mut headers = [EMPTY_HEADER; 100];
     let mut request = httparse::Request::new(&mut headers);
     request.parse(head).ok()?;
-    let creates = request.method? == "POST"
-        && request
-            .path?
-            .split('?')
-            .next()?
-            .ends_with("/containers/create");
+    let path = request.path?.split('?').next()?;
+    let kind = if request.method? != "POST" {
+        Kind::Other
+    } else if path.ends_with("/attach") {
+        return None;
+    } else if path.ends_with("/containers/create") {
+        Kind::Create
+    } else if path.contains("/exec/") && path.ends_with("/start") {
+        Kind::Exec
+    } else {
+        Kind::Other
+    };
     let header = |name| {
         let mut headers = request.headers.iter();
         headers.find(|header| header.name.eq_ignore_ascii_case(name))
@@ -74,7 +95,7 @@ fn parse(head: &[u8]) -> Option<(bool, Body)> {
     } else {
         Body::Length(0)
     };
-    Some((creates, body))
+    Some((kind, body))
 }
 
 async fn copy_exact(
@@ -108,9 +129,8 @@ async fn copy_body(
         if size == 0 {
             break;
         }
-        copy_exact(client, size, out).await?;
-        // The line break that ends each chunk.
-        copy_exact(client, 2, out).await?;
+        // Each chunk ends with a line break.
+        copy_exact(client, size.saturating_add(2), out).await?;
     }
     // Trailers, up to an empty line.
     while line != b"\r\n" {
@@ -136,13 +156,16 @@ fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// The request to create a container, as the engine expects it. None if it cannot be read.
-fn adapt(head: &[u8], body: &[u8], kind: Body, own_engine: bool) -> Option<Vec<u8>> {
-    let mut config: Value = match kind {
-        Body::Length(_) => serde_json::from_slice(body).ok()?,
-        Body::Chunked => serde_json::from_slice(&dechunk(body)?).ok()?,
-    };
-    let host = config.get_mut("HostConfig")?.as_object_mut()?;
+fn json_body(body: &[u8], kind: Body) -> Option<Value> {
+    match kind {
+        Body::Length(_) => serde_json::from_slice(body).ok(),
+        Body::Chunked => serde_json::from_slice(&dechunk(body)?).ok(),
+    }
+}
+
+/// The request to create a container, as the engine expects it. None if it is not valid.
+fn adapt(head: &[u8], mut config: Value, own_engine: bool) -> Option<Vec<u8>> {
+    let host = entry(config.as_object_mut()?, "HostConfig", json!({})).as_object_mut()?;
     share_folders(host);
     if own_engine {
         name_windows(host);
@@ -189,13 +212,18 @@ fn name_windows(host: &mut Map<String, Value>) {
     if shares_network || named {
         return;
     }
-    let names = host.entry("ExtraHosts").or_insert(Value::Null);
-    if names.is_null() {
-        *names = Value::Array(Vec::new());
-    }
-    if let Some(names) = names.as_array_mut() {
+    if let Some(names) = entry(host, "ExtraHosts", json!([])).as_array_mut() {
         names.push(format!("{HOST}:host-gateway").into());
     }
+}
+
+/// The engine reads null as absent.
+fn entry<'a>(object: &'a mut Map<String, Value>, key: &str, empty: Value) -> &'a mut Value {
+    let value = object.entry(key).or_insert(Value::Null);
+    if value.is_null() {
+        *value = empty;
+    }
+    value
 }
 
 fn items<'a>(host: &'a mut Map<String, Value>, key: &str) -> impl Iterator<Item = &'a mut Value> {
@@ -211,25 +239,23 @@ fn linux_bind(bind: &str) -> Option<String> {
 
 /// WSL mounts `C:\` in `/mnt/c`. Volumes have at least two characters, so `c:` is a drive.
 fn linux_path(path: &str) -> Option<String> {
-    let (drive, folder) = path.split_once(':')?;
-    if drive.len() != 1
-        || !drive.bytes().all(|byte| byte.is_ascii_alphabetic())
-        || !folder.starts_with(['\\', '/'])
-    {
+    let [drive @ (b'a'..=b'z' | b'A'..=b'Z'), b':', b'\\' | b'/', ..] = path.as_bytes() else {
         return None;
-    }
-    let drive = drive.to_ascii_lowercase();
-    Some(format!("/mnt/{drive}{}", folder.replace('\\', "/")))
+    };
+    let drive = char::from(drive.to_ascii_lowercase());
+    Some(format!("/mnt/{drive}{}", path[2..].replace('\\', "/")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
+    const CREATE: &str = "POST /containers/create HTTP/1.1\r\nContent-Length: 40\r\n\r\n\
+        {\"HostConfig\":{\"Binds\":[\"C:\\\\a:/a:ro\"]}}";
 
     async fn forwarded(input: &[u8]) -> Vec<u8> {
         let mut output = Vec::new();
-        forward(input, &mut output, false).await.expect("forward");
+        forward(input, &mut output, true).await.expect("forward");
         output
     }
 
@@ -298,6 +324,10 @@ mod tests {
             assert_eq!(host["Memory"], 9_007_199_254_740_993_u64);
             assert_eq!(host["Mounts"][0]["Source"], "/mnt/c/code");
             assert_eq!(host["Mounts"][1]["Source"], "data");
+            assert_eq!(
+                host["ExtraHosts"],
+                json!(["host.docker.internal:host-gateway"])
+            );
         }
     }
 
@@ -322,26 +352,42 @@ mod tests {
 
     #[tokio::test]
     async fn finds_a_container_after_other_requests() {
-        let create = "POST /containers/create HTTP/1.1\r\nContent-Length: 40\r\n\r\n\
-            {\"HostConfig\":{\"Binds\":[\"C:\\\\a:/a:ro\"]}}";
         let others = "GET /_ping HTTP/1.1\r\n\r\n\
             PUT /containers/a/archive HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\
             4;x=y\r\n\r\n\r\n\r\n0\r\nChecksum: 1\r\n\r\n\
+            POST /exec/1/start HTTP/1.1\r\nContent-Length: 15\r\n\r\n{\"Detach\":true}\
             POST /containers/a/start HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}";
-        let output = forwarded(format!("{others}{create}").as_bytes()).await;
+        let output = forwarded(format!("{others}{CREATE}").as_bytes()).await;
         let (before, after) = output.split_at(others.len());
         assert_eq!(before, others.as_bytes());
         assert_eq!(split(after).1["HostConfig"]["Binds"][0], "/mnt/c/a:/a:ro");
     }
 
     #[tokio::test]
+    async fn adds_the_name_without_host_settings() {
+        for body in ["{}", r#"{"HostConfig":null}"#] {
+            let length = body.len();
+            let request = format!(
+                "POST /containers/create HTTP/1.1\r\nContent-Length: {length}\r\n\r\n{body}"
+            );
+            let (_, config) = split(&forwarded(request.as_bytes()).await);
+            assert_eq!(
+                config["HostConfig"]["ExtraHosts"][0],
+                "host.docker.internal:host-gateway"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn the_rest_passes_untouched() {
         let create = "POST /containers/create HTTP/1.1\r\n";
         for request in [
-            // Whatever follows an upgrade belongs to the container.
-            format!("POST /exec/1/start HTTP/1.1\r\nUpgrade: tcp\r\n\r\n{create}\r\n"),
+            // Whatever follows belongs to the container.
+            format!("POST /exec/1/start HTTP/1.1\r\nUpgrade: tcp\r\n\r\n{CREATE}"),
+            format!("POST /exec/1/start HTTP/1.1\r\nContent-Length: 2\r\n\r\n{{}}{CREATE}"),
+            format!("POST /containers/a/attach?stdin=1 HTTP/1.1\r\n\r\n{CREATE}"),
             format!("{create}Content-Length: 3\r\n\r\n{{}}?"),
-            format!("{create}Content-Length: 2\r\n\r\n{{}}"),
+            format!("{create}Content-Length: 2\r\n\r\n[]"),
             format!("{create}Transfer-Encoding: chunked\r\n\r\n2\r\n{{]\r\n0\r\n\r\n"),
             "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_owned(),
             "no request at all".to_owned(),

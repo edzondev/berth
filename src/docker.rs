@@ -281,13 +281,13 @@ impl References {
 struct Totals {
     images: u64,
     volumes: Option<u64>,
+    /// Bytes that clearing the build cache would free.
+    build_cache: u64,
 }
 
 struct Disk {
     images: Vec<ImageRow>,
     volumes: Vec<VolumeRow>,
-    /// Bytes that clearing the cache would free.
-    build_cache: u64,
     totals: Totals,
 }
 
@@ -303,10 +303,6 @@ async fn load_disk(client: &Docker) -> Result<Disk, Error> {
         .unwrap_or_default();
     let image_usage = usage.image_usage.unwrap_or_default();
     let volume_usage = usage.volume_usage.unwrap_or_default();
-    let build_cache = usage
-        .build_cache_usage
-        .and_then(|cache| u64::try_from(cache.reclaimable?).ok())
-        .unwrap_or_default();
     let mut images: Vec<ImageRow> = if let Some(items) = image_usage.items {
         items
             .into_iter()
@@ -391,11 +387,14 @@ async fn load_disk(client: &Docker) -> Result<Disk, Error> {
             .total_size
             .and_then(|n| n.try_into().ok())
             .or_else(|| volumes.iter().map(|v| v.size).sum()),
+        build_cache: usage
+            .build_cache_usage
+            .and_then(|cache| cache.reclaimable?.try_into().ok())
+            .unwrap_or_default(),
     };
     Ok(Disk {
         images,
         volumes,
-        build_cache,
         totals,
     })
 }
@@ -448,12 +447,13 @@ async fn disk_action(
                 all: Some(true),
                 ..Default::default()
             };
-            client.prune_build(Some(options)).await?.space_reclaimed
+            client.prune_build(Some(options)).await?;
+            None
         }
         _ => unreachable!(),
     };
-    // DELETE has no SpaceReclaimed field. Compare daemon totals to avoid
-    // counting shared image layers as freed space.
+    // DELETE has no SpaceReclaimed field, and the build cache's includes layers that images
+    // keep. Compare daemon totals to avoid counting shared image layers as freed space.
     let disk = load_disk(client).await?;
     let reclaimed = match command {
         Command::RemoveImage(_) => Some(before.images.saturating_sub(disk.totals.images)),
@@ -461,7 +461,10 @@ async fn disk_action(
             .volumes
             .zip(disk.totals.volumes)
             .map(|(old, new)| old.saturating_sub(new)),
-        Command::PruneImages | Command::PruneVolumes | Command::ClearBuildCache => {
+        Command::ClearBuildCache => {
+            Some(before.build_cache.saturating_sub(disk.totals.build_cache))
+        }
+        Command::PruneImages | Command::PruneVolumes => {
             Some(pruned.unwrap_or_default().max(0) as u64)
         }
         _ => None,
@@ -1173,7 +1176,7 @@ async fn session(
                     Completed::Disk(mut disk, reclaimed) => {
                         totals = disk.totals;
                         references.mark(&mut disk.images, &mut disk.volumes);
-                        let _ = events.send(Event::DiskUpdated { images: disk.images, volumes: disk.volumes, build_cache: disk.build_cache }).await;
+                        let _ = events.send(Event::DiskUpdated { images: disk.images, volumes: disk.volumes, build_cache: totals.build_cache }).await;
                         if let Some(reclaimed) = reclaimed {
                             let _ = events.send(Event::DiskFreed { reclaimed }).await;
                         }

@@ -192,9 +192,16 @@ fn folder(key: &str) -> io::Result<PathBuf> {
 
 async fn checked(cmd: &mut Command) -> io::Result<String> {
     let program = cmd.as_std().get_program().to_string_lossy().into_owned();
-    let out = timeout(Duration::from_secs(600), cmd.output())
+    timeout(Duration::from_secs(600), run(cmd))
         .await
-        .map_err(|_| io::Error::other(strings::timed_out(&program)))?
+        .map_err(|_| io::Error::other(strings::timed_out(program)))?
+}
+
+async fn run(cmd: &mut Command) -> io::Result<String> {
+    let program = cmd.as_std().get_program().to_string_lossy().into_owned();
+    let out = cmd
+        .output()
+        .await
         .map_err(|e| io::Error::other(strings::detail(program, e)))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
@@ -441,9 +448,11 @@ async fn relay(pipe: NamedPipeServer, mut command: Command, own_engine: bool) ->
         // The engine may close before it reads everything. Its answer still has to arrive.
         let _ = requests::forward(&mut client, &mut stdin, own_engine).await;
         let _ = stdin.shutdown().await;
-        // "docker exec -i" ends its input with an empty message and waits for the answer.
-        // The pipe of a client that left also reads as empty, but it does so every time.
-        while matches!(client.read(&mut [0; 1024]).await, Ok(1..)) {}
+        // "docker exec -i" ends its input with an empty message, which may still be unread,
+        // and waits for the answer. The pipe of a client that left reads as empty every time.
+        for _ in 0..2 {
+            while matches!(client.read(&mut [0; 1024]).await, Ok(1..)) {}
+        }
     };
     tokio::select! {
         _ = input => {},
@@ -903,16 +912,20 @@ impl Bridge {
         let size = || -> io::Result<u64> {
             Ok(fs::metadata(home()?.join("wsl").join(ENGINE).join("ext4.vhdx"))?.len())
         };
+        // Without a distribution this does nothing. Versions that cannot do it name the
+        // option they do not know, in any language.
+        if let Err(error) = checked(wsl().args(["--manage", "--compact"])).await
+            && error.to_string().contains("--")
+        {
+            return Err(strings::WSL_OUTDATED.into());
+        }
         let before = size().unwrap_or_default();
         self.power(false).await?;
-        let result = checked(wsl().args(["--manage", ENGINE, "--compact"])).await;
+        // WSL cannot cancel this and keeps the engine locked until it ends, so do not limit it.
+        let result = run(wsl().args(["--manage", ENGINE, "--compact"])).await;
         self.power(true).await?;
-        match result.map_err(|e| e.to_string()) {
-            Ok(_) => Ok(before.saturating_sub(size().unwrap_or(before))),
-            // Older versions name the option that they do not know, in any language.
-            Err(error) if error.contains("--compact") => Err(strings::WSL_OUTDATED.into()),
-            Err(error) => Err(strings::shrink_failed(error)),
-        }
+        result.map_err(strings::shrink_failed)?;
+        Ok(before.saturating_sub(size().unwrap_or(before)))
     }
 
     pub async fn power(&mut self, start: bool) -> Result<(), String> {

@@ -89,7 +89,7 @@ pub const LOG_ERROR: &str = "ERROR";
 
 // Engine
 pub const INSTALL_ENGINE: &str = "Install the Berth engine";
-pub const INSTALL_HINT: &str = "Berth runs Docker in its own small Linux system inside WSL2. It downloads about 130 MB and leaves your other distributions untouched.";
+pub const INSTALL_HINT: &str = "Berth runs Docker in its own small Linux system inside WSL2. It downloads about 220 MB and leaves your other distributions untouched.";
 pub const INSTALL: &str = "Install engine";
 pub const INSTALLING_ENGINE: &str = "Installing the engine";
 pub const INSTALLING_HINT: &str = "You can keep using your PC while this finishes.";
@@ -333,8 +333,8 @@ pub fn untagged(id: &str) -> String {
     format!("<none> {id}")
 }
 
-pub fn freed(mb: f64) -> String {
-    format!("Freed {mb:.1} MB")
+pub fn freed(size: impl Display) -> String {
+    format!("Freed {size}")
 }
 
 pub fn minor_update(tag: &str) -> String {
@@ -405,12 +405,13 @@ pub fn power_failed(action: impl Display, name: impl Display) -> String {
     format!("Could not {action} Docker in {name}")
 }
 
-pub fn decimal_size(n: f64, unit: &str) -> String {
-    format!("{n:.1} {unit}")
+pub fn size_text(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.1} GB", bytes as f64 / 1_000_000_000.)
+    } else {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.)
+    }
 }
-
-pub const GB: &str = "GB";
-pub const MB: &str = "MB";
 
 pub fn cpu_percent(n: f64) -> String {
     format!("{n:.1}%")

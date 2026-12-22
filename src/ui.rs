@@ -162,16 +162,8 @@ fn cell(width: f32) -> Div {
     div().w(px(width)).flex_none()
 }
 
-fn size_text(bytes: u64) -> String {
-    if bytes >= 1_000_000_000 {
-        strings::decimal_size(bytes as f64 / 1_000_000_000., strings::GB)
-    } else {
-        strings::decimal_size(bytes as f64 / 1_000_000., strings::MB)
-    }
-}
-
 fn size_label(bytes: Option<u64>) -> String {
-    bytes.map_or_else(|| strings::UNKNOWN.into(), size_text)
+    bytes.map_or_else(|| strings::UNKNOWN.into(), strings::size_text)
 }
 
 fn title(text: impl Into<SharedString>) -> Div {
@@ -1686,7 +1678,7 @@ impl State {
             .child(div().flex_1())
             .child(self.refresh_button(cx))
             .when(images && self.build_cache > 0, |d| {
-                let label = strings::clear_cache(size_text(self.build_cache));
+                let label = strings::clear_cache(strings::size_text(self.build_cache));
                 d.child(
                     button("clear-build-cache", label)
                         .loading(self.disk_job == Some(DiskJob::ClearBuildCache))
@@ -1729,11 +1721,11 @@ impl State {
                         row()
                             .justify_between()
                             .text_size(px(12.))
-                            .child(strings::used(size_text(used)))
+                            .child(strings::used(strings::size_text(used)))
                             .child(
                                 div()
                                     .text_color(rgb(p.muted))
-                                    .child(strings::unused(size_text(free))),
+                                    .child(strings::unused(strings::size_text(free))),
                             ),
                     )
             }));
@@ -1852,7 +1844,11 @@ impl State {
                 .child(
                     line(strings::DISK, Some(strings::DISK_HINT.into())).child(
                         button("shrink-disk", strings::SHRINK_DISK)
-                            .disabled(self.engine_busy || self.connection.is_err())
+                            .disabled(
+                                self.engine_busy
+                                    || self.disk_job.is_some()
+                                    || self.connection.is_err(),
+                            )
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.ask(Dialog::ShrinkDisk, cx)),
                             ),
@@ -2147,7 +2143,8 @@ impl gpui_kit::Render for State {
 
 #[cfg(test)]
 mod tests {
-    use super::{size_label, size_text};
+    use super::size_label;
+    use crate::strings::size_text;
 
     #[test]
     fn decimal_sizes_and_unknown_usage() {

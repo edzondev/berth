@@ -63,8 +63,9 @@ cargo build --release --locked
 
 ## Conviene saber
 
-- Las carpetas de Windows son más lentas que los volúmenes de Docker, y los contenedores no reciben aviso cuando cambia un archivo en ellas. Para recargar tu código, usa `docker compose watch`.
-- `host.docker.internal` llega a los servidores que escuchan en todas las interfaces (`0.0.0.0`), no solo en `127.0.0.1`, y el firewall de Windows tiene que permitirlo. No está disponible con la red en modo `mirrored` de WSL.
+- Las carpetas de Windows son más lentas que los volúmenes de Docker, y los contenedores no reciben aviso cuando cambia un archivo en ellas. Para recargar tu código, usa `docker compose watch` con una sección `develop.watch` en lugar de montar la carpeta.
+- Los contenedores pueden usar los discos fijos conectados al arrancar el motor. Para memorias USB y unidades de red, copia antes los archivos.
+- `host.docker.internal` llega a los servidores que escuchan en todas las interfaces (`0.0.0.0`), no solo en `127.0.0.1`, y el firewall de Windows tiene que permitirlo. Necesita el modo de red predeterminado de WSL (NAT).
 - El motor guarda hasta 20 GB de caché de build y los últimos 30 MB de logs de cada contenedor nuevo. Para cambiarlo, edita `/etc/docker/daemon.json` en `berth-engine`. Berth nunca reemplaza ese archivo.
 - Encoger el disco necesita WSL 3.0 o posterior. Para tenerlo, ejecuta `wsl --update`.
 

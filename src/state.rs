@@ -810,7 +810,7 @@ impl State {
 
     fn show_freed(&mut self, bytes: Option<u64>, cx: &mut Context<Self>) {
         let message = match bytes {
-            Some(bytes) => strings::freed(bytes as f64 / 1_000_000.),
+            Some(bytes) => strings::freed(strings::size_text(bytes)),
             None => strings::SPACE_UNKNOWN.into(),
         };
         let start = Instant::now();
@@ -1002,10 +1002,10 @@ impl State {
             Event::EngineFinished(error) => {
                 self.install_progress = None;
                 self.engine_busy = false;
-                self.error = error;
                 if self.view.is_disk() && self.connection.is_ok() {
                     self.refresh(cx);
                 }
+                self.error = error;
             }
             Event::ConnectionChanged {
                 status,

@@ -27,19 +27,20 @@ pub const ENGINE_POOL_SIZE: usize = 2;
 pub const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 pub const ENGINE_TIMEOUT_SECS: u64 = 120;
 
-// By default the build cache can take 80 % of the disk, and logs have no limit. The cache needs
-// both keys: with only the maximum, RUN --mount=type=cache would lose its files after two days.
+// By default the build cache can take 80 % of the disk, and logs have no limit. Without a
+// maximum, the space reserved for the cache is its limit.
+// WSL only mounts the fixed drives that it finds when it starts. For any other, the engine would
+// create the folder inside its own disk, so /mnt itself is read-only. The drives are not.
 // With WSL's default network, the way out of the virtual machine is Windows itself.
-pub const DOCKERD: &str = r#"[ -e /etc/docker/daemon.json ] || {
+pub const DOCKERD: &str = r#"[ -s /etc/docker/daemon.json ] || {
     mkdir -p /etc/docker
     echo '{
   "log-driver": "json-file",
   "log-opts": { "max-size": "10m", "max-file": "3" },
-  "builder": {
-    "gc": { "enabled": true, "defaultReservedSpace": "20GB", "defaultMaxUsedSpace": "20GB" }
-  }
+  "builder": { "gc": { "defaultReservedSpace": "20GB" } }
 }' > /etc/docker/daemon.json
 }
+mount -o rbind /mnt /mnt && mount -o remount,ro,bind /mnt
 [ "$(wslinfo --networking-mode)" = nat ] &&
     host=$(ip route show default | awk '{ print $3; exit }')
 exec /usr/bin/dockerd --ip 127.0.0.1 ${host:+--host-gateway-ip "$host"}"#;

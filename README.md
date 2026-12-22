@@ -72,8 +72,9 @@ cargo build --release --locked
 
 ## Good to know
 
-- Windows folders are slower than Docker volumes, and containers get no notice when a file changes in them. To reload your code, use `docker compose watch`.
-- `host.docker.internal` reaches servers that listen on every interface (`0.0.0.0`), not only on `127.0.0.1`, and Windows Firewall has to allow them. It is not available with WSL’s mirrored networking.
+- Windows folders are slower than Docker volumes, and containers get no notice when a file changes in them. To reload your code, use `docker compose watch` with a `develop.watch` section instead of mounting the folder.
+- Containers can use the fixed drives that are connected when the engine starts. For USB sticks and network drives, copy the files first.
+- `host.docker.internal` reaches servers that listen on every interface (`0.0.0.0`), not only on `127.0.0.1`, and Windows Firewall has to allow them. It needs WSL’s default networking mode (NAT).
 - The engine keeps up to 20 GB of build cache and the last 30 MB of logs of each new container. To change it, edit `/etc/docker/daemon.json` in `berth-engine`. Berth never replaces that file.
 - Shrinking the disk needs WSL 3.0 or later. To get it, run `wsl --update`.
 
