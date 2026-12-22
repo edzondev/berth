@@ -79,6 +79,7 @@ pub const LOG_HINT: &str =
     "Select a project or a container to follow its logs. Ctrl+click adds more.";
 pub const FILTER_LOGS: &str = "Search logs";
 pub const ALL: &str = "All";
+pub const WRAP_LINES: &str = "Wrap lines";
 pub const PAUSE: &str = "Pause";
 pub const RESUME: &str = "Resume";
 pub const CLEAR: &str = "Clear";

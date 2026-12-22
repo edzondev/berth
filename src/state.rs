@@ -19,6 +19,8 @@ use crate::theme::{self, SERIES};
 use crate::{strings, timestamp, update};
 
 const LIMIT: usize = 5000;
+/// Height of a log line that takes a single row.
+pub const LOG_ROW: f32 = 22.;
 pub const PAUSE_LIMIT: usize = 1000;
 pub const REFRESH_PERIOD: Duration = Duration::from_millis(480);
 
@@ -93,7 +95,6 @@ fn color_for(id: &str, selected: &HashMap<String, usize>) -> usize {
         .unwrap_or(first)
 }
 
-#[derive(Default)]
 pub struct Logs {
     lines: VecDeque<LogEntry>,
     pending: VecDeque<LogEntry>,
@@ -104,6 +105,28 @@ pub struct Logs {
     first: usize,
     visible: Vec<usize>,
     head: usize,
+    /// Height and scroll position of every visible line.
+    pub list: ListState,
+}
+
+impl Default for Logs {
+    fn default() -> Self {
+        let list =
+            ListState::new(0, ListAlignment::Top, px(200.)).with_uniform_item_height(px(LOG_ROW));
+        // Stay on the newest line until the user scrolls up.
+        list.set_follow_mode(FollowMode::Tail);
+        Self {
+            lines: VecDeque::new(),
+            pending: VecDeque::new(),
+            paused: false,
+            filter: None,
+            query: String::new(),
+            first: 0,
+            visible: Vec::new(),
+            head: 0,
+            list,
+        }
+    }
 }
 
 impl Logs {
@@ -138,6 +161,8 @@ impl Logs {
             .enumerate()
             .filter_map(|(i, l)| self.matches(l).then_some(i))
             .collect();
+        self.list.reset(self.len());
+        self.list.set_follow_mode(FollowMode::Tail);
     }
     fn append(&mut self, batch: impl IntoIterator<Item = LogEntry>) {
         for line in batch {
@@ -159,6 +184,7 @@ impl Logs {
             self.lines.pop_front();
             if self.visible.get(self.head) == Some(&self.first) {
                 self.head += 1;
+                self.list.splice(0..1, 0);
                 // Compact only after a full buffer of evictions, keeping append amortized O(1).
                 if self.head == LIMIT {
                     self.visible.drain(..self.head);
@@ -178,6 +204,8 @@ impl Logs {
         }
         if self.matches(&line) {
             self.visible.insert(shown, index);
+            let row = shown - self.head;
+            self.list.splice(row..row, 1);
         }
         self.lines.insert(at, line);
     }
@@ -186,6 +214,7 @@ impl Logs {
         if !self.paused {
             let pending = std::mem::take(&mut self.pending);
             self.append(pending);
+            self.list.set_follow_mode(FollowMode::Tail);
         }
     }
     fn remove(&mut self, id: &str) {
@@ -199,6 +228,7 @@ impl Logs {
         self.visible.clear();
         self.head = 0;
         self.first = 0;
+        self.list.reset(0);
     }
 }
 
@@ -299,7 +329,7 @@ pub struct State {
     pub details: bool,
     pub logs: Logs,
     pub log_input: Entity<InputState>,
-    pub scroll: UniformListScrollHandle,
+    pub wrap_logs: bool,
     pub search: Entity<InputState>,
     pub query: String,
     pub error: Option<String>,
@@ -337,7 +367,6 @@ impl State {
             if matches!(event, InputEvent::Change) {
                 this.logs.query = input.read(cx).value().trim().to_lowercase();
                 this.logs.refilter();
-                this.scroll.scroll_to_bottom();
                 cx.notify();
             }
         })
@@ -409,7 +438,7 @@ impl State {
             details: false,
             logs: Logs::default(),
             log_input,
-            scroll: UniformListScrollHandle::new(),
+            wrap_logs: false,
             query: String::new(),
             error: None,
         };
@@ -937,15 +966,11 @@ impl State {
     }
 
     fn accept_logs(&mut self, batch: Vec<LogEntry>) {
-        let follow = self.scroll.is_scrolled_to_end().unwrap_or(true);
         self.logs.append(
             batch
                 .into_iter()
                 .filter(|line| self.selected.contains_key(line.id.as_ref())),
         );
-        if follow && !self.logs.paused && self.logs.len() > 0 {
-            self.scroll.scroll_to_bottom();
-        }
     }
     fn apply(&mut self, event: Event, cx: &mut Context<Self>) -> bool {
         match event {
@@ -1450,6 +1475,7 @@ mod tests {
             .map(|l| l as *const _)
             .collect();
         assert_eq!(rows, expected);
+        assert_eq!(logs.list.item_count(), logs.len());
         assert_eq!(logs.lines.len(), 5000);
         assert!(logs.lines.iter().is_sorted_by_key(|l| l.timestamp_ms));
     }
@@ -1481,6 +1507,7 @@ mod tests {
         assert!(logs.lines.is_empty());
         logs.push(line("worker", Level::Error, "TIMEOUT"));
         assert_eq!(logs.len(), 1);
+        assert_eq!(logs.list.item_count(), 1);
     }
 
     #[test]
