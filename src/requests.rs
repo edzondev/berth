@@ -6,7 +6,7 @@ use httparse::{EMPTY_HEADER, Status, parse_chunk_size};
 use serde_json::{Map, Value, json};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
-    copy_buf,
+    copy, copy_buf,
 };
 
 #[derive(Clone, Copy)]
@@ -63,7 +63,9 @@ pub async fn forward(
             }
         }
     }
-    copy_buf(&mut client, engine).await?;
+    // The empty message that ends the input can only be read once. If the engine is still
+    // taking the data, copy_buf forgets that it ended and reads again.
+    copy(&mut client, engine).await?;
     Ok(())
 }
 
@@ -249,6 +251,18 @@ fn linux_path(path: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+        time::Duration,
+    };
+
+    use tokio::{
+        io::{BufWriter, ReadBuf, duplex},
+        time::timeout,
+        try_join,
+    };
+
     use super::*;
 
     const CREATE: &str = "POST /containers/create HTTP/1.1\r\nContent-Length: 40\r\n\r\n\
@@ -371,6 +385,44 @@ mod tests {
             let expected = format!("{head}Connection: close\r\n\r\n{CREATE}");
             assert_eq!(str::from_utf8(&output), Ok(expected.as_str()));
         }
+    }
+
+    /// The pipe of a client that waits for its answer. An empty message is only there once.
+    struct Messages<'a>(&'a [&'a [u8]]);
+
+    impl AsyncRead for Messages<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let Some((message, rest)) = self.0.split_first() else {
+                return Poll::Pending;
+            };
+            buf.put_slice(message);
+            self.0 = rest;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_input_ends_while_the_engine_still_takes_it() -> io::Result<()> {
+        for path in ["/containers/a/attach", "/exec/1/start"] {
+            let head = format!("POST {path} HTTP/1.1\r\n\r\n");
+            let client = Messages(&[head.as_bytes(), b"data", b""]);
+            // It takes one byte at a time.
+            let (engine, mut received) = duplex(1);
+            let mut engine = BufWriter::new(engine);
+            let mut output = String::new();
+            let input = async {
+                forward(client, &mut engine, true).await?;
+                engine.shutdown().await
+            };
+            let answer = received.read_to_string(&mut output);
+            timeout(Duration::from_secs(5), async { try_join!(input, answer) }).await??;
+            assert!(output.ends_with("\r\n\r\ndata"), "{output}");
+        }
+        Ok(())
     }
 
     #[tokio::test]

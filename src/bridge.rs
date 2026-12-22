@@ -990,15 +990,19 @@ mod tests {
         // sort.exe only answers once its input ends.
         let sort = silent(system32().join("sort.exe"));
         let answer = relayed("input-test", sort, |mut pipe| {
+            pipe.write_all(b"POST /containers/a/attach HTTP/1.1\r\n\r\n")?;
             pipe.write_all(b"b\r\na\r\n")?;
-            // Docker clients end their input with an empty message.
+            // Docker clients end their input with an empty message, right after the data.
             assert_eq!(pipe.write(&[])?, 0);
             let mut answer = String::new();
             pipe.read_to_string(&mut answer)?;
             Ok(answer)
         })
         .await?;
-        assert_eq!(answer, "a\r\nb\r\n");
+        assert_eq!(
+            answer,
+            "\r\na\r\nb\r\nPOST /containers/a/attach HTTP/1.1\r\n"
+        );
         Ok(())
     }
 
