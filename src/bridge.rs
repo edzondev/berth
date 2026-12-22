@@ -49,11 +49,12 @@ const STOP: &str = "systemctl stop docker 2>/dev/null || service docker stop";
 
 // A client can end its input and still wait for the answer, and wsl.exe only exits with
 // its Linux process. One socat waits half a second after either end closes: it cuts the
-// answer and delays every "docker run". With one process per direction, only cat decides.
+// answer and delays every "docker run". With one process per direction, only dd decides.
+// Alpine's cat would lock the output while it waits for more, so WSL could not read it.
 // -u and read1 keep short requests and long-lived log frames flowing immediately.
 const RELAY: &str = r#"if command -v socat >/dev/null; then
     exec 3<&0 4>&1
-    exec socat UNIX-CONNECT:/var/run/docker.sock 'EXEC:sh -c \"socat -u 3 1\,shut-down 4>&- 2>/dev/null & exec cat >&4 3<&-\",nofork'
+    exec socat UNIX-CONNECT:/var/run/docker.sock 'EXEC:sh -c \"socat -u 3 1\,shut-down 4>&- 2>/dev/null & exec dd bs=64k >&4 3<&-\",nofork'
 fi
 exec python3 -u -c '
 import select, socket, sys
