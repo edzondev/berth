@@ -15,6 +15,7 @@ use crate::{bridge, consts::*, strings::*, timestamp};
 pub struct Settings {
     pub auto_update: bool,
     pub last_check: u64,
+    pub light: bool,
 }
 
 impl Settings {
@@ -34,6 +35,7 @@ impl Settings {
                 Some(("last_check", value)) => {
                     settings.last_check = value.parse().unwrap_or_default()
                 }
+                Some(("theme", value)) => settings.light = value == "light",
                 _ => {}
             }
         }
@@ -52,9 +54,10 @@ impl Settings {
         fs::write(
             &temp,
             format!(
-                "auto_update={}\nlast_check={}\n",
+                "auto_update={}\nlast_check={}\ntheme={}\n",
                 u8::from(self.auto_update),
-                self.last_check
+                self.last_check,
+                if self.light { "light" } else { "dark" }
             ),
         )?;
         fs::rename(temp, path)
@@ -365,6 +368,13 @@ mod tests {
         assert!(!s.due(49));
         assert!(!s.due(50 + UPDATE_INTERVAL));
         assert!(s.due(51 + UPDATE_INTERVAL));
+    }
+
+    #[test]
+    fn dark_theme_unless_light_was_chosen() {
+        assert!(!Settings::parse("auto_update=1\n").light);
+        assert!(!Settings::parse("theme=dark\n").light);
+        assert!(Settings::parse("theme=light\n").light);
     }
 
     #[test]

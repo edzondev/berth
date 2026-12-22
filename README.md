@@ -21,9 +21,10 @@
 - Use `docker` and `docker compose` from Windows through `\\.\pipe\docker_engine` without opening TCP ports.
 - Group containers by Compose project and start, stop, or restart the entire group.
 - Start, stop, restart, or remove containers. Open exposed ports in your browser or launch an external shell.
-- Combine logs from multiple containers, pause the view, and filter by text or log level.
+- Follow the logs of a whole project, or combine containers with Ctrl+click. Pause the view and filter by text or log level.
 - Check each container’s CPU and RAM usage, ports, environment variables, and mounts.
 - See how much disk space images and volumes use and remove the ones you no longer need.
+- Choose a dark or a light theme.
 - If Docker Desktop already provides the Docker named pipe, Berth uses its engine without starting another one.
 
 ## Light by design
@@ -38,7 +39,7 @@ Windows 11, i9-14900KF, 64 GB. Median of three 60-second runs after a clean rebo
 
 - RAM includes the process’s private memory and the WSL2 VM.
 - A clean Berth installation (app + engine) takes up 410 MB.
-- ¹ Includes the time it takes to click “Encender” (Power on) manually.
+- ¹ Includes the time it takes to click “Start engine” manually.
 
 ## Installation
 
@@ -46,7 +47,7 @@ You need Windows 10 or 11 (x64) with WSL2. If you don’t have WSL2 yet, run `ws
 
 Download `berth.exe` from [Releases](https://github.com/edzondev/berth/releases) and open it. It’s portable and requires no installer.
 
-On first launch, click **Instalar motor** (Install engine). To start the engine again, click **Encender** (Power on).
+On first launch, click **Install engine**. To start the engine again, click **Start engine**.
 
 Open a new PowerShell window and try the following command.
 

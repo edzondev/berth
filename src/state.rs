@@ -15,12 +15,11 @@ use crate::docker::{
     Command, Container, Event, GroupAction, ImageRow, Inspection, Level, Metrics,
     RawLogLine as LogEntry, VolumeRow,
 };
+use crate::theme::{self, SERIES};
 use crate::{strings, timestamp, update};
 
-const COLORS: [u32; 6] = [0x70aaff, 0xf5b84b, 0x54d6a0, 0xb096ff, 0xf58bb9, 0x53dbea];
 const LIMIT: usize = 5000;
-const PAUSE_LIMIT: usize = 1000;
-pub const DEFAULT_SIDEBAR_WIDTH: f32 = 460.;
+pub const PAUSE_LIMIT: usize = 1000;
 pub const REFRESH_PERIOD: Duration = Duration::from_millis(480);
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -29,15 +28,21 @@ pub enum View {
     Containers,
     Images,
     Volumes,
+    Settings,
 }
 
 impl View {
-    fn refresh(self) -> Command {
-        match self {
-            Self::Containers => Command::Refresh,
-            Self::Images | Self::Volumes => Command::LoadDisk,
-        }
+    pub fn is_disk(self) -> bool {
+        matches!(self, Self::Images | Self::Volumes)
     }
+}
+
+/// A question that blocks the window until it is answered.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Dialog {
+    StopEngine,
+    Delete(String),
+    Prune,
 }
 
 #[derive(PartialEq, Eq)]
@@ -47,13 +52,12 @@ pub enum DiskJob {
     Prune(View),
 }
 
-pub fn masked_env(line: &str) -> Option<String> {
-    let (key, value) = line.split_once('=')?;
+pub fn is_secret(key: &str, value: &str) -> bool {
     let upper = key.to_ascii_uppercase();
-    let sensitive = crate::consts::SECRET_ENV_PARTS
+    crate::consts::SECRET_ENV_PARTS
         .iter()
-        .any(|part| upper.contains(part));
-    (sensitive || has_url_credentials(value)).then(|| strings::masked_env(key))
+        .any(|part| upper.contains(part))
+        || has_url_credentials(value)
 }
 
 fn has_url_credentials(value: &str) -> bool {
@@ -73,20 +77,20 @@ fn has_url_credentials(value: &str) -> bool {
     })
 }
 
-pub fn sidebar_width(width: f32) -> f32 {
-    width.clamp(250., 560.)
+pub fn list_width(width: f32) -> f32 {
+    width.clamp(340., 560.)
 }
 
-fn color_for(id: &str, selected: &HashMap<String, u32>) -> u32 {
+fn color_for(id: &str, selected: &HashMap<String, usize>) -> usize {
     let hash = id
         .bytes()
         .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
-    let first = hash as usize % COLORS.len();
+    let first = hash as usize % SERIES;
     // Resolve collisions without changing the colors of existing chips.
-    (0..COLORS.len())
-        .map(|i| COLORS[(first + i) % COLORS.len()])
+    (0..SERIES)
+        .map(|i| (first + i) % SERIES)
         .find(|color| !selected.values().any(|used| used == color))
-        .unwrap_or(COLORS[first])
+        .unwrap_or(first)
 }
 
 #[derive(Default)]
@@ -109,6 +113,15 @@ impl Logs {
     pub fn at(&self, index: usize) -> Option<&LogEntry> {
         self.lines
             .get(self.visible.get(self.head + index)? - self.first)
+    }
+    pub fn has_lines(&self) -> bool {
+        !self.lines.is_empty()
+    }
+    pub fn count(&self, level: Level) -> usize {
+        self.lines.iter().filter(|l| l.level == level).count()
+    }
+    pub fn waiting(&self) -> usize {
+        self.pending.len()
     }
     fn matches(&self, line: &LogEntry) -> bool {
         self.filter.is_none_or(|f| f == line.level)
@@ -212,23 +225,31 @@ impl From<GroupAction> for PendingAction {
     }
 }
 
-fn retain_confirmation(confirm: &mut Option<String>, items: &[Container]) {
-    if let Some(id) = confirm.as_deref()
-        && !items.iter().any(|c| c.id == id && !c.running)
+fn retain_dialog(dialog: &mut Option<Dialog>, items: &[Container]) {
+    if let Some(Dialog::Delete(id)) = dialog
+        && !items.iter().any(|c| c.id == *id && !c.running)
     {
-        *confirm = None;
+        *dialog = None;
     }
 }
 
-fn group_targets(
-    items: &[Container],
-    project: &str,
+/// Whether a failed action still left the container short of what was asked.
+fn still_failed(action: PendingAction, item: &Container) -> bool {
+    match action {
+        PendingAction::Starting => !item.running,
+        PendingAction::Stopping => item.running,
+        PendingAction::Restarting | PendingAction::Removing => true,
+    }
+}
+
+fn targets<'a>(
+    items: impl IntoIterator<Item = &'a Container>,
     action: GroupAction,
     pending: &HashMap<String, PendingAction>,
 ) -> Vec<String> {
     items
-        .iter()
-        .filter(|c| c.project == project && action.targets(c) && !pending.contains_key(&c.id))
+        .into_iter()
+        .filter(|c| action.targets(c) && !pending.contains_key(&c.id))
         .map(|c| c.id.clone())
         .collect()
 }
@@ -247,18 +268,21 @@ pub enum UpdateState {
 pub struct State {
     pub settings: update::Settings,
     pub updater: UpdateState,
+    pub has_previous: bool,
     pub view: View,
     window_visible: bool,
     pub images: Vec<ImageRow>,
     pub volumes: Vec<VolumeRow>,
     pub disk_indices: Vec<usize>,
-    pub disk_size: Option<u64>,
+    /// Bytes in use and bytes no container uses, unless the engine cannot tell.
+    pub disk_usage: Option<(u64, u64)>,
     pub disk_job: Option<DiskJob>,
     pub notice: Option<(String, Instant)>,
     pub inspecting: Option<String>,
     pub inspection: Option<Inspection>,
     pub revealed: HashSet<usize>,
-    pub sidebar_width: f32,
+    /// Set once the user drags the divider. Until then it follows the window.
+    pub list_width: Option<f32>,
     pub refreshing: Option<Instant>,
     pub engine_busy: bool,
     pub can_install: bool,
@@ -271,8 +295,13 @@ pub struct State {
     pub metrics: HashMap<String, Metrics>,
     pub collapsed: HashSet<String>,
     pub pending_actions: HashMap<String, PendingAction>,
-    pub confirm_delete: Option<String>,
-    pub selected: HashMap<String, u32>,
+    pub failures: HashMap<String, (PendingAction, String)>,
+    pub dialog: Option<Dialog>,
+    /// Set while a whole project is selected, so containers added to it join in.
+    pub project: Option<String>,
+    /// Containers whose logs are open, with their color in the theme's series.
+    pub selected: HashMap<String, usize>,
+    pub details: bool,
     pub logs: Logs,
     pub log_input: Entity<InputState>,
     pub scroll: UniformListScrollHandle,
@@ -280,6 +309,7 @@ pub struct State {
     pub query: String,
     pub error: Option<String>,
     pub focus: FocusHandle,
+    pub dialog_focus: FocusHandle,
     pub commands: Sender<Command>,
 }
 
@@ -343,21 +373,24 @@ impl State {
             }
         })
         .detach();
+        let settings = update::Settings::load();
+        theme::apply(settings.light, cx);
         let mut state = Self {
-            settings: update::Settings::load(),
+            settings,
             updater: UpdateState::Idle,
+            has_previous: update::has_previous(),
             view: View::default(),
             window_visible: window.is_visible(),
             images: Vec::new(),
             volumes: Vec::new(),
             disk_indices: Vec::new(),
-            disk_size: None,
+            disk_usage: None,
             disk_job: None,
             notice: None,
             inspecting: None,
             inspection: None,
             revealed: HashSet::new(),
-            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            list_width: None,
             refreshing: None,
             engine_busy: false,
             can_install: false,
@@ -368,13 +401,17 @@ impl State {
             commands,
             search,
             focus,
+            dialog_focus: cx.focus_handle(),
             connection: Err(strings::CONNECTING),
             containers: Vec::new(),
             metrics: HashMap::new(),
             collapsed: HashSet::new(),
             pending_actions: HashMap::new(),
-            confirm_delete: None,
+            failures: HashMap::new(),
+            dialog: None,
+            project: None,
             selected: HashMap::new(),
+            details: false,
             logs: Logs::default(),
             log_input,
             scroll: UniformListScrollHandle::new(),
@@ -393,6 +430,15 @@ impl State {
             self.settings.auto_update = !self.settings.auto_update;
             self.error = Some(error.to_string());
         }
+        cx.notify();
+    }
+
+    pub fn set_light(&mut self, light: bool, cx: &mut Context<Self>) {
+        self.settings.light = light;
+        if let Err(error) = self.settings.save() {
+            self.error = Some(error.to_string());
+        }
+        theme::apply(light, cx);
         cx.notify();
     }
 
@@ -522,8 +568,19 @@ impl State {
     fn filter_disk(&mut self) {
         self.disk_indices.clear();
         let query = self.query.as_str();
-        self.disk_size = match self.view {
-            View::Containers => None,
+        let usage = |rows: Vec<(Option<u64>, bool)>| {
+            rows.into_iter()
+                .try_fold((0, 0), |(used, free), (size, in_use)| {
+                    let size = size?;
+                    Some(if in_use {
+                        (used + size, free)
+                    } else {
+                        (used, free + size)
+                    })
+                })
+        };
+        self.disk_usage = match self.view {
+            View::Containers | View::Settings => None,
             View::Images => {
                 for (i, image) in self.images.iter().enumerate() {
                     if query.is_empty()
@@ -537,7 +594,12 @@ impl State {
                         self.disk_indices.push(i);
                     }
                 }
-                Some(self.images.iter().map(|i| i.size).sum())
+                usage(
+                    self.images
+                        .iter()
+                        .map(|i| (Some(i.size), i.in_use))
+                        .collect(),
+                )
             }
             View::Volumes => {
                 for (i, volume) in self.volumes.iter().enumerate() {
@@ -545,7 +607,7 @@ impl State {
                         self.disk_indices.push(i);
                     }
                 }
-                self.volumes.iter().map(|v| v.size).sum()
+                usage(self.volumes.iter().map(|v| (v.size, v.in_use)).collect())
             }
         };
     }
@@ -564,36 +626,46 @@ impl State {
         }
         self.view = view;
         self.update_stats_visibility();
+        self.query.clear();
         self.filter_disk();
-        self.confirm_delete = None;
-        self.close_inspection();
+        self.dialog = None;
         self.refreshing = None;
         let hint = match view {
-            View::Containers => strings::SEARCH_CONTAINERS,
             View::Images => strings::SEARCH_IMAGES,
             View::Volumes => strings::SEARCH_VOLUMES,
+            View::Containers | View::Settings => strings::SEARCH_CONTAINERS,
         };
-        self.search
-            .update(cx, |input, cx| input.set_placeholder(hint, window, cx));
-        if view != View::Containers {
+        self.search.update(cx, |input, cx| {
+            input.set_placeholder(hint, window, cx);
+            input.set_value("", window, cx);
+        });
+        if view.is_disk() {
             self.refresh(cx);
         }
         cx.notify();
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        if !self.can_refresh || self.engine_busy {
+        if !self.can_refresh || self.engine_busy || self.view == View::Settings {
             return;
         }
+        let disk = self.view.is_disk();
         if self.connection.is_err() {
             let _ = self.commands.try_send(Command::Refresh);
             return;
         }
         if self.refreshing.is_none()
-            && (self.view == View::Containers || self.disk_job.is_none())
-            && self.commands.try_send(self.view.refresh()).is_ok()
+            && !(disk && self.disk_job.is_some())
+            && self
+                .commands
+                .try_send(if disk {
+                    Command::LoadDisk
+                } else {
+                    Command::Refresh
+                })
+                .is_ok()
         {
-            if self.view != View::Containers {
+            if disk {
                 self.disk_job = Some(DiskJob::Load);
                 self.error = None;
             }
@@ -602,38 +674,61 @@ impl State {
         }
     }
 
-    pub fn confirm_removal(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.engine_busy || self.confirm_delete.as_deref() != Some(id) {
-            return;
-        }
-        if self.view == View::Containers {
-            self.run_one(id, PendingAction::Removing, cx);
-            return;
-        }
-        if self.disk_job.is_some() {
-            return;
-        }
-        // Docker IDs and volume names are nonempty. The empty key is the header confirmation.
-        let command = match self.view {
-            View::Images if id.is_empty() => Command::PruneImages,
-            View::Volumes if id.is_empty() => Command::PruneVolumes,
-            View::Images if self.images.iter().any(|i| i.id == id && !i.in_use) => {
-                Command::RemoveImage(id.into())
+    pub fn ask(&mut self, dialog: Dialog, cx: &mut Context<Self>) {
+        self.dialog = Some(dialog);
+        cx.notify();
+    }
+
+    pub fn is_asking(&self) -> bool {
+        self.dialog.is_some() || matches!(self.updater, UpdateState::Confirm(_))
+    }
+
+    pub fn cancel(&mut self, cx: &mut Context<Self>) {
+        self.dialog = None;
+        self.updater = match std::mem::replace(&mut self.updater, UpdateState::Idle) {
+            UpdateState::Confirm(Some(file)) => UpdateState::Ready(file),
+            UpdateState::Confirm(None) => UpdateState::Idle,
+            other => other,
+        };
+        cx.notify();
+    }
+
+    pub fn confirm(&mut self, cx: &mut Context<Self>) {
+        match self.dialog.take() {
+            Some(Dialog::StopEngine) => self.set_engine_power(false, cx),
+            Some(Dialog::Delete(id)) if self.view == View::Containers => {
+                self.run_one(&id, PendingAction::Removing, cx);
             }
-            View::Volumes if self.volumes.iter().any(|v| v.name == id && !v.in_use) => {
-                Command::RemoveVolume(id.into())
+            Some(Dialog::Delete(id)) => self.clean_disk(Some(id), cx),
+            Some(Dialog::Prune) => self.clean_disk(None, cx),
+            None => self.confirm_update(cx),
+        }
+        cx.notify();
+    }
+
+    fn clean_disk(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if self.engine_busy || self.disk_job.is_some() {
+            return;
+        }
+        let (command, job) = match (self.view, id) {
+            (View::Images, None) => (Command::PruneImages, DiskJob::Prune(self.view)),
+            (View::Volumes, None) => (Command::PruneVolumes, DiskJob::Prune(self.view)),
+            (View::Images, Some(id)) if self.images.iter().any(|i| i.id == id && !i.in_use) => (
+                Command::RemoveImage(id.clone()),
+                DiskJob::Remove(self.view, id),
+            ),
+            (View::Volumes, Some(id)) if self.volumes.iter().any(|v| v.name == id && !v.in_use) => {
+                (
+                    Command::RemoveVolume(id.clone()),
+                    DiskJob::Remove(self.view, id),
+                )
             }
             _ => return,
         };
-        self.confirm_delete = None;
         self.notice = None;
         self.error = None;
         if self.commands.try_send(command).is_ok() {
-            self.disk_job = Some(if id.is_empty() {
-                DiskJob::Prune(self.view)
-            } else {
-                DiskJob::Remove(self.view, id.into())
-            });
+            self.disk_job = Some(job);
         } else {
             self.error = Some(strings::ACTION_FAILED.into());
         }
@@ -646,20 +741,26 @@ impl State {
         self.revealed.clear();
     }
 
-    pub fn inspect(&mut self, id: &str, open: bool, cx: &mut Context<Self>) {
-        if !open && self.inspecting.as_deref() != Some(id) {
+    pub fn show_details(&mut self, details: bool, cx: &mut Context<Self>) {
+        self.details = details;
+        self.sync_inspection();
+        cx.notify();
+    }
+
+    /// Inspects the container on screen, and only while its details are open.
+    fn sync_inspection(&mut self) {
+        let target = self.single().filter(|_| self.details).map(|c| c.id.clone());
+        if target == self.inspecting {
             return;
         }
         self.close_inspection();
-        if open {
-            self.confirm_delete = None;
-            if self.commands.try_send(Command::Inspect(id.into())).is_ok() {
-                self.inspecting = Some(id.into());
+        if let Some(id) = target {
+            if self.commands.try_send(Command::Inspect(id.clone())).is_ok() {
+                self.inspecting = Some(id);
             } else {
                 self.error = Some(strings::INSPECT_FAILED.into());
             }
         }
-        cx.notify();
     }
 
     fn show_freed(&mut self, bytes: Option<u64>, cx: &mut Context<Self>) {
@@ -700,13 +801,19 @@ impl State {
         .detach();
     }
 
-    pub fn run_group(&mut self, project: &str, action: GroupAction, cx: &mut Context<Self>) {
-        if self.engine_busy || project == STANDALONE {
-            return;
-        }
-        // Search only changes the rows shown, never the scope of a stack action.
-        let ids = group_targets(&self.containers, project, action, &self.pending_actions);
-        if ids.is_empty() {
+    pub fn run_project(&mut self, project: &str, action: GroupAction, cx: &mut Context<Self>) {
+        // Search only changes the rows shown, never the scope of a project action.
+        let items = self.containers.iter().filter(|c| c.project == project);
+        self.run_all(targets(items, action, &self.pending_actions), action, cx);
+    }
+
+    pub fn run_chosen(&mut self, action: GroupAction, cx: &mut Context<Self>) {
+        let ids = targets(self.chosen(), action, &self.pending_actions);
+        self.run_all(ids, action, cx);
+    }
+
+    fn run_all(&mut self, ids: Vec<String>, action: GroupAction, cx: &mut Context<Self>) {
+        if self.engine_busy || ids.is_empty() {
             return;
         }
         let command = Command::Group {
@@ -727,11 +834,7 @@ impl State {
             PendingAction::Starting if !item.running => Command::Start(id.into()),
             PendingAction::Stopping if item.running => Command::Stop(id.into()),
             PendingAction::Restarting if item.running => Command::Restart(id.into()),
-            PendingAction::Removing
-                if !item.running && self.confirm_delete.as_deref() == Some(id) =>
-            {
-                Command::Remove(id.into())
-            }
+            PendingAction::Removing if !item.running => Command::Remove(id.into()),
             _ => return,
         };
         self.dispatch(command, [id.into()], pending, cx);
@@ -746,9 +849,7 @@ impl State {
     ) {
         if self.commands.try_send(command).is_ok() {
             for id in ids {
-                if self.confirm_delete.as_ref() == Some(&id) {
-                    self.confirm_delete = None;
-                }
+                self.failures.remove(&id);
                 self.pending_actions.insert(id, pending);
             }
             self.error = None;
@@ -782,6 +883,47 @@ impl State {
         .detach();
     }
 
+    /// The only container selected, if it was not picked as part of a project.
+    pub fn single(&self) -> Option<&Container> {
+        let mut ids = self.selected.keys();
+        let id = ids.next()?;
+        (self.project.is_none() && ids.next().is_none())
+            .then(|| self.containers.iter().find(|c| c.id == *id))?
+    }
+
+    /// What the detail pane is about: a whole project, or the picked containers.
+    pub fn chosen(&self) -> impl Iterator<Item = &Container> {
+        self.containers.iter().filter(|c| match &self.project {
+            Some(project) => c.project == *project,
+            None => self.selected.contains_key(&c.id),
+        })
+    }
+
+    pub fn select(&mut self, id: &str, add: bool, cx: &mut Context<Self>) {
+        self.project = None;
+        if add {
+            self.toggle_logs(id);
+        } else {
+            self.show_logs(HashSet::from([id.into()]));
+        }
+        self.sync_inspection();
+        cx.notify();
+    }
+
+    pub fn select_project(&mut self, project: &str, cx: &mut Context<Self>) {
+        self.project = Some(project.into());
+        self.show_logs(self.chosen().map(|c| c.id.clone()).collect());
+        self.sync_inspection();
+        cx.notify();
+    }
+
+    fn show_logs(&mut self, ids: HashSet<String>) {
+        let current: HashSet<String> = self.selected.keys().cloned().collect();
+        for id in current.symmetric_difference(&ids) {
+            self.toggle_logs(id);
+        }
+    }
+
     pub fn toggle_logs(&mut self, id: &str) {
         if self.selected.remove(id).is_some() {
             let _ = self.commands.try_send(Command::UnsubscribeLogs(id.into()));
@@ -794,7 +936,7 @@ impl State {
                 .insert(id.into(), color_for(id, &self.selected));
             let _ = self.commands.try_send(Command::SubscribeLogs {
                 id: id.into(),
-                name: item.name.clone(),
+                name: item.label().into(),
             });
         }
     }
@@ -814,14 +956,13 @@ impl State {
         match event {
             Event::LogsBatch(batch) => {
                 self.accept_logs(batch);
-                return !self.logs.paused;
             }
             Event::InstallProgress(step) => self.install_progress = Some(step),
             Event::EngineFinished(error) => {
                 self.install_progress = None;
                 self.engine_busy = false;
                 self.error = error;
-                if self.view != View::Containers && self.connection.is_ok() {
+                if self.view.is_disk() && self.connection.is_ok() {
                     self.refresh(cx);
                 }
             }
@@ -852,8 +993,9 @@ impl State {
                     self.containers.clear();
                     self.metrics.clear();
                     self.pending_actions.clear();
-                    self.confirm_delete = None;
-                } else if self.view != View::Containers {
+                    self.failures.clear();
+                    self.dialog = None;
+                } else if self.view.is_disk() {
                     self.refresh(cx);
                 }
             }
@@ -875,12 +1017,9 @@ impl State {
                     return redraw;
                 }
                 if self.view == View::Containers {
-                    retain_confirmation(&mut self.confirm_delete, &items);
+                    retain_dialog(&mut self.dialog, &items);
                 }
                 let ids: HashSet<_> = items.iter().map(|c| &c.id).collect();
-                if self.inspecting.as_ref().is_some_and(|id| !ids.contains(id)) {
-                    self.close_inspection();
-                }
                 let removed: Vec<_> = self
                     .selected
                     .keys()
@@ -896,13 +1035,34 @@ impl State {
                         if self.selected.contains_key(&c.id) {
                             let _ = self.commands.try_send(Command::SubscribeLogs {
                                 id: c.id.clone(),
-                                name: c.name.clone(),
+                                name: c.label().into(),
                             });
                         }
                     }
                 }
                 self.metrics.retain(|id, _| ids.contains(id));
+                self.failures.retain(|id, (action, _)| {
+                    items
+                        .iter()
+                        .any(|c| c.id == *id && still_failed(*action, c))
+                });
+                // `docker compose up` replaces containers. Follow the new ones too.
+                let joined: Vec<_> = items
+                    .iter()
+                    .filter(|c| self.project.as_ref() == Some(&c.project))
+                    .filter(|c| !self.containers.iter().any(|old| old.id == c.id))
+                    .filter(|c| !self.selected.contains_key(&c.id))
+                    .map(|c| c.id.clone())
+                    .collect();
                 self.containers = items;
+                for id in joined {
+                    self.toggle_logs(&id);
+                }
+                self.sync_inspection();
+                // Ports exist only while the container runs.
+                if let Some(id) = &self.inspecting {
+                    let _ = self.commands.try_send(Command::Inspect(id.clone()));
+                }
             }
             Event::DiskUpdated { images, volumes } => {
                 if let Some(DiskJob::Remove(View::Volumes, name)) = &self.disk_job
@@ -924,8 +1084,8 @@ impl State {
                 self.images = images;
                 self.volumes = volumes;
                 self.filter_disk();
-                if self.view != View::Containers {
-                    self.confirm_delete = None;
+                if self.view.is_disk() {
+                    self.dialog.take_if(|d| *d != Dialog::StopEngine);
                     self.finish_refresh(cx);
                 }
             }
@@ -946,7 +1106,7 @@ impl State {
                     }
                     _ => message,
                 });
-                if self.view != View::Containers {
+                if self.view.is_disk() {
                     self.finish_refresh(cx);
                 }
             }
@@ -969,13 +1129,9 @@ impl State {
                 return self.window_visible && self.view == View::Containers;
             }
             Event::ActionError(id, message) => {
-                self.pending_actions.remove(&id);
-                let name = self
-                    .containers
-                    .iter()
-                    .find(|c| c.id == id)
-                    .map_or(&id, |c| &c.name);
-                self.error = Some(strings::detail(name, message));
+                if let Some(action) = self.pending_actions.remove(&id) {
+                    self.failures.insert(id, (action, message));
+                }
             }
         }
         true
@@ -983,11 +1139,6 @@ impl State {
 
     pub fn groups(&self) -> impl Iterator<Item = &[Container]> {
         self.containers.chunk_by(|a, b| a.project == b.project)
-    }
-
-    pub fn counts(&self) -> String {
-        let active = running(&self.containers);
-        strings::container_counts(active, self.containers.len() - active)
     }
 }
 
@@ -1072,8 +1223,8 @@ fn sort(items: &mut [Container]) {
     });
 }
 
-pub fn running(items: &[Container]) -> usize {
-    items.iter().filter(|c| c.running).count()
+pub fn running<'a>(items: impl IntoIterator<Item = &'a Container>) -> usize {
+    items.into_iter().filter(|c| c.running).count()
 }
 
 pub fn matches(c: &Container, query: &str) -> bool {
@@ -1093,12 +1244,12 @@ pub fn toggle(set: &mut HashSet<String>, key: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Container, GroupAction, HashMap, Level, LogEntry, Logs, PendingAction, SHELL, color_for,
-        group_targets, matches, retain_confirmation, running, shell_args, sort,
+        Container, Dialog, GroupAction, HashMap, Level, LogEntry, Logs, PendingAction, SHELL,
+        color_for, matches, retain_dialog, running, shell_args, sort, still_failed, targets,
     };
 
     #[test]
-    fn masks_sensitive_keys_and_url_credentials() {
+    fn hides_sensitive_keys_and_url_credentials() {
         for name in [
             "db_PassWord",
             "secret_id",
@@ -1110,10 +1261,7 @@ mod tests {
             "db_dsn",
             "ConnString",
         ] {
-            assert_eq!(
-                super::masked_env(&format!("{name}=abc=xyz")),
-                Some(format!("{name}=••••••"))
-            );
+            assert!(super::is_secret(name, "abc=xyz"), "{name}");
         }
         for value in [
             "postgres://user:p%40ss@db:5432/app",
@@ -1121,67 +1269,75 @@ mod tests {
             "jdbc:custom+tcp://user:a=b:c@host",
             "https://example.org/ https://user:pass@host",
         ] {
-            assert_eq!(
-                super::masked_env(&format!("URL={value}")),
-                Some("URL=••••••".into())
-            );
+            assert!(super::is_secret("URL", value), "{value}");
         }
-        for line in [
-            "MESSAGE=key or token",
-            "PORT=3000",
-            "PWD=/app",
-            "OLDPWD=/home",
-            "PATH=/bin:/usr/bin",
-            "URL=ssh://git@host:22",
-            "URL=https://localhost:8080/x@y",
-            "URL=https://host?mail=x:y@host",
+        for (key, value) in [
+            ("MESSAGE", "key or token"),
+            ("PORT", "3000"),
+            ("PWD", "/app"),
+            ("OLDPWD", "/home"),
+            ("PATH", "/bin:/usr/bin"),
+            ("URL", "ssh://git@host:22"),
+            ("URL", "https://localhost:8080/x@y"),
+            ("URL", "https://host?mail=x:y@host"),
         ] {
-            assert_eq!(super::masked_env(line), None, "{line}");
+            assert!(!super::is_secret(key, value), "{key}={value}");
         }
     }
 
     #[test]
-    fn containers_updated_clears_confirmation_on_removal_or_start() {
+    fn delete_dialog_closes_when_the_container_starts_or_goes_away() {
         let mut items = [Container {
             id: "api".into(),
             ..Default::default()
         }];
-        let mut confirm = Some("api".into());
-        retain_confirmation(&mut confirm, &items);
-        assert_eq!(confirm.as_deref(), Some("api"));
-        retain_confirmation(&mut confirm, &[]);
-        assert!(confirm.is_none());
-        confirm = Some("api".into());
+        let delete = || Some(Dialog::Delete("api".into()));
+        let mut dialog = delete();
+        retain_dialog(&mut dialog, &items);
+        assert_eq!(dialog, delete());
+        retain_dialog(&mut dialog, &[]);
+        assert!(dialog.is_none());
+        dialog = delete();
         items[0].running = true;
-        retain_confirmation(&mut confirm, &items);
-        assert!(confirm.is_none());
+        retain_dialog(&mut dialog, &items);
+        assert!(dialog.is_none());
+        dialog = Some(Dialog::StopEngine);
+        retain_dialog(&mut dialog, &[]);
+        assert_eq!(dialog, Some(Dialog::StopEngine));
     }
 
     #[test]
-    fn stack_actions_skip_pending_and_other_projects() {
-        let items = [
-            ("web", "app", true),
-            ("api", "app", true),
-            ("job", "app", false),
-            ("db", "other", true),
-            ("test", "other", false),
-        ]
-        .map(|(id, project, running)| Container {
+    fn failures_clear_once_the_container_gets_there() {
+        for (action, running, expected) in [
+            (PendingAction::Starting, false, true),
+            (PendingAction::Starting, true, false),
+            (PendingAction::Stopping, true, true),
+            (PendingAction::Stopping, false, false),
+            (PendingAction::Restarting, true, true),
+            (PendingAction::Removing, false, true),
+        ] {
+            let item = Container {
+                running,
+                ..Default::default()
+            };
+            assert_eq!(still_failed(action, &item), expected);
+        }
+    }
+
+    #[test]
+    fn project_actions_skip_pending_and_already_done() {
+        let items = [("web", true), ("api", true), ("job", false)].map(|(id, running)| Container {
             id: id.into(),
-            project: project.into(),
             running,
             ..Default::default()
         });
         let mut pending = HashMap::from([("api".into(), PendingAction::Restarting)]);
-        assert_eq!(
-            group_targets(&items, "app", GroupAction::Start, &pending),
-            ["job"]
-        );
+        assert_eq!(targets(&items, GroupAction::Start, &pending), ["job"]);
         for action in [GroupAction::Stop, GroupAction::Restart] {
-            assert_eq!(group_targets(&items, "app", action, &pending), ["web"]);
+            assert_eq!(targets(&items, action, &pending), ["web"]);
         }
         pending.insert("web".into(), PendingAction::Stopping);
-        assert!(group_targets(&items, "app", GroupAction::Stop, &pending).is_empty());
+        assert!(targets(&items, GroupAction::Stop, &pending).is_empty());
     }
 
     #[test]
@@ -1216,16 +1372,9 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_width_clamps_at_both_edges() {
-        for (input, expected) in [
-            (-1., 250.),
-            (250., 250.),
-            (349.5, 349.5),
-            (350., 350.),
-            (430., 430.),
-            (900., 560.),
-        ] {
-            assert_eq!(super::sidebar_width(input), expected);
+    fn list_width_clamps_at_both_edges() {
+        for (input, expected) in [(-1., 340.), (430.5, 430.5), (900., 560.)] {
+            assert_eq!(super::list_width(input), expected);
         }
     }
 
@@ -1275,7 +1424,9 @@ mod tests {
         }
         assert_eq!(logs.pending.len(), 1000);
         assert_eq!(logs.at(4999).expect("frozen").message, "5099");
+        assert_eq!(logs.waiting(), 1000);
         logs.toggle_pause();
+        assert_eq!(logs.waiting(), 0);
         assert_eq!(logs.len(), 5000);
         assert_eq!(logs.at(4000).expect("resumed").message, "5200");
         assert_eq!(logs.at(4999).expect("latest").message, "6199");

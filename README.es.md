@@ -14,9 +14,10 @@ English version: [README.md](README.md)
 - Usa `docker` y `docker compose` desde Windows por `\\.\pipe\docker_engine`, sin abrir puertos TCP.
 - Agrupa los contenedores por proyecto Compose e inicia, detén o reinicia todo el grupo.
 - Inicia, detén, reinicia o elimina contenedores. Abre puertos en el navegador o lanza una shell externa.
-- Combina logs de varios contenedores, pausa la vista y filtra por texto o nivel.
+- Sigue los logs de un proyecto entero o combina contenedores con Ctrl+clic. Pausa la vista y filtra por texto o nivel.
 - Consulta CPU, RAM, puertos, variables de entorno y montajes de cada contenedor.
 - Revisa cuánto espacio ocupan las imágenes y los volúmenes y elimina los que ya no usas.
+- Elige tema oscuro o claro.
 - Si Docker Desktop ya ofrece el canal de Docker, Berth usa su motor sin arrancar otro.
 
 ## Rendimiento
@@ -31,7 +32,7 @@ Windows 11, i9-14900KF, 64 GB. Mediana de 3×60 s tras reinicio limpio. RAM y CP
 
 - RAM = memoria privada del proceso más la VM de WSL2.
 - Instalación limpia de Berth (programa + motor): 410 MB.
-- ¹ Incluye el clic manual en "Encender".
+- ¹ Incluye el clic manual en "Start engine".
 
 ## Instalación
 
@@ -39,7 +40,7 @@ Necesitas Windows 10/11 x64 con WSL2. Si aún no lo tienes, ejecuta `wsl --insta
 
 Descarga `berth.exe` desde [Releases](https://github.com/edzondev/berth/releases) y ábrelo. Es portable y no requiere instalador.
 
-La primera vez, pulsa **Instalar motor**. Para volver a arrancarlo, pulsa **Encender**.
+La primera vez, pulsa **Install engine**. Para volver a arrancarlo, pulsa **Start engine**.
 
 Abre una nueva ventana de PowerShell y prueba:
 
