@@ -140,25 +140,8 @@ impl Logs {
             .collect();
     }
     fn append(&mut self, batch: impl IntoIterator<Item = LogEntry>) {
-        let mut dirty = false;
         for line in batch {
-            if !self.paused
-                && (dirty
-                    || self
-                        .lines
-                        .back()
-                        .is_some_and(|last| last.timestamp_ms > line.timestamp_ms))
-            {
-                dirty = true;
-                self.lines.push_back(line);
-            } else {
-                self.push(line);
-            }
-        }
-        if dirty {
-            self.lines.make_contiguous().sort_by_key(|l| l.timestamp_ms);
-            self.lines.drain(..self.lines.len().saturating_sub(LIMIT));
-            self.refilter();
+            self.push(line);
         }
     }
     fn push(&mut self, line: LogEntry) {
@@ -170,6 +153,9 @@ impl Logs {
             return;
         }
         if self.lines.len() == LIMIT {
+            if self.lines[0].timestamp_ms > line.timestamp_ms {
+                return;
+            }
             self.lines.pop_front();
             if self.visible.get(self.head) == Some(&self.first) {
                 self.head += 1;
@@ -181,10 +167,19 @@ impl Logs {
             }
             self.first += 1;
         }
-        if self.matches(&line) {
-            self.visible.push(self.first + self.lines.len());
+        // Several containers interleave, so a line can be a little late. Place it
+        // from the end: sorting and filtering the whole buffer again costs far more.
+        let late = |l: &&LogEntry| l.timestamp_ms > line.timestamp_ms;
+        let at = self.lines.len() - self.lines.iter().rev().take_while(late).count();
+        let index = self.first + at;
+        let shown = self.visible[self.head..].partition_point(|&i| i < index) + self.head;
+        for i in &mut self.visible[shown..] {
+            *i += 1;
         }
-        self.lines.push_back(line);
+        if self.matches(&line) {
+            self.visible.insert(shown, index);
+        }
+        self.lines.insert(at, line);
     }
     pub fn toggle_pause(&mut self) {
         self.paused = !self.paused;
@@ -1417,19 +1412,46 @@ mod tests {
             logs.push(line("a", Level::Info, &i.to_string()));
         }
         assert_eq!(logs.len(), 5000);
-        assert_eq!(logs.at(0).expect("oldest").message, "100");
+        assert_eq!(&*logs.at(0).expect("oldest").message, "100");
         logs.toggle_pause();
         for i in 5100..6200 {
             logs.push(line("b", Level::Warn, &i.to_string()));
         }
         assert_eq!(logs.pending.len(), 1000);
-        assert_eq!(logs.at(4999).expect("frozen").message, "5099");
+        assert_eq!(&*logs.at(4999).expect("frozen").message, "5099");
         assert_eq!(logs.waiting(), 1000);
         logs.toggle_pause();
         assert_eq!(logs.waiting(), 0);
         assert_eq!(logs.len(), 5000);
-        assert_eq!(logs.at(4000).expect("resumed").message, "5200");
-        assert_eq!(logs.at(4999).expect("latest").message, "6199");
+        assert_eq!(&*logs.at(4000).expect("resumed").message, "5200");
+        assert_eq!(&*logs.at(4999).expect("latest").message, "6199");
+    }
+
+    #[test]
+    fn late_lines_keep_the_filtered_rows_in_step() {
+        let mut logs = Logs {
+            filter: Some(Level::Warn),
+            ..Default::default()
+        };
+        for i in 0..12_000i64 {
+            let level = if i % 3 == 0 { Level::Warn } else { Level::Info };
+            logs.push(LogEntry {
+                timestamp_ms: i - i * 7 % 40,
+                ..line("API", level, "")
+            });
+        }
+        let rows: Vec<_> = (0..logs.len())
+            .map(|i| logs.at(i).expect("row") as *const _)
+            .collect();
+        let expected: Vec<_> = logs
+            .lines
+            .iter()
+            .filter(|l| l.level == Level::Warn)
+            .map(|l| l as *const _)
+            .collect();
+        assert_eq!(rows, expected);
+        assert_eq!(logs.lines.len(), 5000);
+        assert!(logs.lines.iter().is_sorted_by_key(|l| l.timestamp_ms));
     }
 
     #[test]
@@ -1442,7 +1464,7 @@ mod tests {
         logs.filter = Some(Level::Warn);
         logs.refilter();
         assert_eq!(logs.len(), 1);
-        assert_eq!(logs.at(0).expect("warn").message, "Slow");
+        assert_eq!(&*logs.at(0).expect("warn").message, "Slow");
         logs.filter = Some(Level::Error);
         logs.query = "timeout".into();
         logs.refilter();

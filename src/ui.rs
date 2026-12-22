@@ -29,6 +29,8 @@ const SIDEBAR: f32 = 188.;
 const RAIL: f32 = 56.;
 /// At this width the sidebar shrinks to icons and the log buttons lose their text.
 const NARROW: f32 = 1040.;
+// Bytes of a log line worth laying out: more than the widest row can show.
+const LOG_ROW: usize = 1000;
 const SPLITTER: f32 = 6.;
 const PORT: f32 = 58.;
 const CPU: f32 = 50.;
@@ -1330,6 +1332,7 @@ impl State {
                         .filter_map(|i| this.logs.at(i).map(|line| (i, line)))
                         .map(|(i, line)| {
                             let message = SharedString::from(line.message.clone());
+                            let shown = &message[..message.floor_char_boundary(LOG_ROW)];
                             let color = this
                                 .selected
                                 .get(line.id.as_ref())
@@ -1364,7 +1367,7 @@ impl State {
                                             .w(px(80.))
                                             .truncate()
                                             .text_color(rgb(color))
-                                            .child(line.name.to_string()),
+                                            .child(SharedString::from(line.name.clone())),
                                     )
                                 })
                                 .when_some(level, |d, (label, fg, _)| {
@@ -1374,8 +1377,8 @@ impl State {
                                     grow()
                                         .id("message")
                                         .truncate()
-                                        .tooltip(tip(message.clone()))
-                                        .child(message),
+                                        .child(shown.to_owned())
+                                        .tooltip(tip(message)),
                                 )
                         })
                         .collect()

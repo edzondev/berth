@@ -21,7 +21,9 @@ pub const BINARY_LIMIT: &str = "134217728";
 
 pub const PIPE_BUSY_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 pub const ENGINE_HOST: &str = "npipe:////./pipe/docker_engine";
-pub const ENGINE_POOL_SIZE: usize = 6;
+// Each connection to Berth's engine keeps a wsl.exe alive. Two are enough to read
+// the stats of dozens of containers, even if one of them does not answer.
+pub const ENGINE_POOL_SIZE: usize = 2;
 pub const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 pub const ENGINE_TIMEOUT_SECS: u64 = 120;
 

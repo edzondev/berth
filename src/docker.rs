@@ -43,6 +43,15 @@ use tower_service::Service;
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY};
 
 const POLL: Duration = Duration::from_secs(2);
+// Every flush redraws the window. Ten a second still reads as live.
+const LOG_FLUSH: Duration = Duration::from_millis(100);
+const LOG_BATCH: usize = 1000;
+// Docker sends up to 16 KB per line and the window keeps thousands of them.
+const MAX_LINE: usize = 4096;
+// The events that change a row in the container list.
+const LISTED_EVENTS: [&str; 8] = [
+    "create", "start", "stop", "die", "pause", "unpause", "rename", "destroy",
+];
 
 fn next_retry(delay: Duration) -> Duration {
     (delay * 2).min(MAX_RETRY)
@@ -825,7 +834,7 @@ pub struct RawLogLine {
     pub timestamp_ms: i64,
     pub timestamp_ns: Option<i64>,
     pub level: Level,
-    pub message: String,
+    pub message: Arc<str>,
 }
 
 fn strip_ansi(text: &str) -> String {
@@ -884,7 +893,12 @@ fn parse_line(id: &Arc<str>, name: &Arc<str>, text: &str) -> RawLogLine {
             Some((Some(ns), timestamp::clock(&local), body))
         })
         .unwrap_or((None, String::new(), text));
-    let message = strip_ansi(body);
+    let mut message = strip_ansi(body);
+    let level = level(&message);
+    if message.len() > MAX_LINE {
+        message.truncate(message.floor_char_boundary(MAX_LINE));
+        message.push('…');
+    }
     RawLogLine {
         id: id.clone(),
         name: name.clone(),
@@ -894,8 +908,8 @@ fn parse_line(id: &Arc<str>, name: &Arc<str>, text: &str) -> RawLogLine {
             |ns| ns.div_euclid(NS_PER_MS),
         ),
         timestamp_ns,
-        level: level(&message),
-        message,
+        level,
+        message: message.into(),
     }
 }
 
@@ -987,19 +1001,23 @@ async fn session(
     let since = timestamp::now();
     let mut changes = client.events(Some(EventsOptions {
         since: Some(format!("{}.{:09}", since.as_secs(), since.subsec_nanos())),
-        filters: Some(HashMap::from([("type".into(), vec!["container".into()])])),
+        filters: Some(HashMap::from([
+            ("type".into(), vec!["container".into()]),
+            // Health checks alone send three events per run. Keep them in the daemon.
+            ("event".into(), LISTED_EVENTS.map(Into::into).to_vec()),
+        ])),
         ..Default::default()
     }));
     let mut stats_visible = false;
     let mut running = Vec::<String>::new();
     let mut next_sample = time::Instant::now();
-    let mut flush = time::interval(Duration::from_millis(50));
+    let mut flush = time::interval(LOG_FLUSH);
     flush.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let (tx, lines) = async_channel::bounded::<RawLogLine>(500);
     let mut streams = Streams::default();
     let mut latest = HashMap::<Arc<str>, i64>::new();
     let mut stopped = std::collections::HashSet::<String>::new();
-    let mut batch = Vec::with_capacity(100);
+    let mut batch = Vec::new();
     let mut actions = JoinSet::new();
     let mut references = References::default();
     let mut totals = Totals::default();
@@ -1050,7 +1068,7 @@ async fn session(
                     }
                 };
                 if change.typ == Some(EventMessageTypeEnum::CONTAINER)
-                    && matches!(change.action.as_deref(), Some("start" | "stop" | "die" | "create" | "destroy" | "rename"))
+                    && change.action.is_some_and(|action| LISTED_EVENTS.contains(&action.as_str()))
                     && relist_at.is_none()
                 {
                     relist_at = Some(time::Instant::now() + Duration::from_millis(150));
@@ -1103,7 +1121,7 @@ async fn session(
                         *last = (*last).max(ns);
                     }
                     batch.push(line);
-                    flush_now = batch.len() == 100;
+                    flush_now = batch.len() == LOG_BATCH;
                 }
             }
             _ = flush.tick(), if !batch.is_empty() => flush_now = true,
@@ -1159,7 +1177,7 @@ async fn session(
             }
         }
         if flush_now {
-            let logs = std::mem::replace(&mut batch, Vec::with_capacity(100));
+            let logs = std::mem::take(&mut batch);
             if events.send(Event::LogsBatch(logs)).await.is_err() {
                 return None;
             }
@@ -1245,7 +1263,7 @@ async fn sample(
                 (id, result)
             }
         })
-        .buffer_unordered(6);
+        .buffer_unordered(ENGINE_POOL_SIZE);
     let mut metrics = HashMap::new();
     let mut next = HashMap::new();
     while let Some((id, response)) = results.next().await {
@@ -1606,10 +1624,17 @@ mod tests {
             line.time,
             format!("{:02}:{:02}:03.004", local.wHour, local.wMinute)
         );
-        assert_eq!(line.message, "WARN: connection ECONNREFUSED");
+        assert_eq!(&*line.message, "WARN: connection ECONNREFUSED");
         assert_eq!(line.level, Level::Error);
+        let long = parse_line(
+            &"123".into(),
+            &"web".into(),
+            &format!("{} error", "ñ".repeat(MAX_LINE)),
+        );
+        assert_eq!(long.message.len(), MAX_LINE + '…'.len_utf8());
+        assert_eq!(long.level, Level::Error);
         let plain = parse_line(&"123".into(), &"web".into(), "🚢 without timestamp");
-        assert_eq!(plain.message, "🚢 without timestamp");
+        assert_eq!(&*plain.message, "🚢 without timestamp");
         assert!(plain.time.is_empty());
         assert_eq!(plain.timestamp_ns, None);
     }
