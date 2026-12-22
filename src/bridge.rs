@@ -98,7 +98,14 @@ fn docker_cli(root: &Path) -> Command {
 }
 
 fn wsl() -> Command {
-    let mut cmd = silent(system32().join("wsl.exe"));
+    // The one in System32 only starts this one and waits, so every connection to the
+    // engine would keep two processes. Older versions of WSL only have the former.
+    let installed = system32()
+        .ancestors()
+        .last()
+        .map(|drive| drive.join(r"Program Files\WSL\wsl.exe"))
+        .filter(|exe| exe.is_file());
+    let mut cmd = silent(installed.unwrap_or_else(|| system32().join("wsl.exe")));
     cmd.env_remove("WSL_UTF8").stderr(Stdio::null());
     cmd
 }

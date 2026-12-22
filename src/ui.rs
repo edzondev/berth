@@ -3,7 +3,7 @@ use std::time::Duration;
 use gpui_kit::{
     assets::IconName,
     component::{
-        Disableable, FocusTrapElement, Icon, Sizable,
+        Disableable, FocusTrapElement, Icon, Selectable, Sizable,
         button::{Button, ButtonVariants},
         input::{Input, InputState},
         menu::{DropdownMenu, PopupMenuItem},
@@ -20,7 +20,7 @@ use crate::{
     bridge::ENGINE,
     consts::STANDALONE,
     docker::{Container, GroupAction, Level},
-    state::{self, Dialog, DiskJob, PAUSE_LIMIT, PendingAction, State, UpdateState, View},
+    state::{self, Dialog, DiskJob, LOG_ROW, PAUSE_LIMIT, PendingAction, State, UpdateState, View},
     strings,
     theme::{MONO, Palette, REM, SANS, palette},
 };
@@ -29,6 +29,8 @@ const SIDEBAR: f32 = 188.;
 const RAIL: f32 = 56.;
 /// At this width the sidebar shrinks to icons and the log buttons lose their text.
 const NARROW: f32 = 1040.;
+// Bytes of a log line worth laying out in one row: more than the widest can show.
+const LOG_BYTES: usize = 1000;
 const SPLITTER: f32 = 6.;
 const PORT: f32 = 58.;
 const CPU: f32 = 50.;
@@ -38,7 +40,9 @@ struct ListDrag;
 
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
-    [CircleStop, Container, Eraser, Layers, Power, Trash, X]
+    [
+        CircleStop, Container, Eraser, Layers, Power, TextWrap, Trash, X
+    ]
 );
 
 fn row() -> Div {
@@ -1255,7 +1259,6 @@ impl State {
                 move |this, _| {
                     this.logs.filter = level;
                     this.logs.refilter();
-                    this.scroll.scroll_to_bottom();
                 },
                 cx,
             )
@@ -1280,12 +1283,25 @@ impl State {
                                 Some(Level::Error),
                             )),
                     )
+                    .child(
+                        Button::new("wrap")
+                            .secondary()
+                            .size(px(32.))
+                            .px_0()
+                            .accessibility_label(strings::WRAP_LINES)
+                            .tooltip(strings::WRAP_LINES)
+                            .toggled(self.wrap_logs)
+                            .selected(self.wrap_logs)
+                            .icon(glyph(IconName::TextWrap).size(px(14.)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.wrap_logs = !this.wrap_logs;
+                                this.logs.list.remeasure();
+                                cx.notify();
+                            })),
+                    )
                     .child(tool("pause", label, Icon::new(icon)).on_click(cx.listener(
                         |this, _, _, cx| {
                             this.logs.toggle_pause();
-                            if !this.logs.paused {
-                                this.scroll.scroll_to_bottom();
-                            }
                             cx.notify();
                         },
                     )))
@@ -1321,70 +1337,75 @@ impl State {
             }));
         }
         let single = self.single().is_some();
+        let wrap = self.wrap_logs;
         area.child(
-            uniform_list(
-                "logs",
-                self.logs.len(),
-                cx.processor(move |this, range: std::ops::Range<usize>, _, _| {
-                    range
-                        .filter_map(|i| this.logs.at(i).map(|line| (i, line)))
-                        .map(|(i, line)| {
-                            let message = SharedString::from(line.message.clone());
-                            let color = this
-                                .selected
-                                .get(line.id.as_ref())
-                                .map_or(p.muted, |&i| p.series[i]);
-                            let level = match line.level {
-                                Level::Info => None,
-                                Level::Warn => Some((strings::LOG_WARN, p.amber, p.amber_bg)),
-                                Level::Error => Some((strings::LOG_ERROR, p.red, p.red_bg)),
-                            };
-                            row()
-                                .id(i)
-                                .w_full()
-                                .h(px(22.))
-                                .px_4()
-                                .gap_3()
-                                .font_family(MONO)
-                                .text_size(px(12.))
-                                .whitespace_nowrap()
-                                .hover(|d| d.bg(rgb(p.raise)))
-                                .when_some(level, |d, (_, _, bg)| d.bg(rgb(bg)))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .w(px(88.))
-                                        .text_color(rgb(p.muted))
-                                        .child(line.time.clone()),
-                                )
-                                .when(!single, |d| {
-                                    d.child(
-                                        div()
-                                            .flex_none()
-                                            .w(px(80.))
-                                            .truncate()
-                                            .text_color(rgb(color))
-                                            .child(line.name.to_string()),
-                                    )
-                                })
-                                .when_some(level, |d, (label, fg, _)| {
-                                    d.child(div().flex_none().text_color(rgb(fg)).child(label))
-                                })
-                                .child(
-                                    grow()
-                                        .id("message")
-                                        .truncate()
-                                        .tooltip(tip(message.clone()))
-                                        .child(message),
-                                )
+            list(
+                self.logs.list.clone(),
+                cx.processor(move |this, i: usize, _, _| {
+                    let Some(line) = this.logs.at(i) else {
+                        return Empty.into_any_element();
+                    };
+                    let message = SharedString::from(line.message.clone());
+                    let color = this
+                        .selected
+                        .get(line.id.as_ref())
+                        .map_or(p.muted, |&i| p.series[i]);
+                    let level = match line.level {
+                        Level::Info => None,
+                        Level::Warn => Some((strings::LOG_WARN, p.amber, p.amber_bg)),
+                        Level::Error => Some((strings::LOG_ERROR, p.red, p.red_bg)),
+                    };
+                    div()
+                        .flex()
+                        .items_start()
+                        .id(i)
+                        .w_full()
+                        .min_h(px(LOG_ROW))
+                        .px_4()
+                        .py(px(2.))
+                        .gap_3()
+                        .font_family(MONO)
+                        .text_size(px(12.))
+                        .line_height(px(LOG_ROW - 4.))
+                        .hover(|d| d.bg(rgb(p.raise)))
+                        .when_some(level, |d, (_, _, bg)| d.bg(rgb(bg)))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(88.))
+                                .text_color(rgb(p.muted))
+                                .child(line.time.clone()),
+                        )
+                        .when(!single, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .w(px(80.))
+                                    .truncate()
+                                    .text_color(rgb(color))
+                                    .child(SharedString::from(line.name.clone())),
+                            )
                         })
-                        .collect()
+                        .when_some(level, |d, (label, fg, _)| {
+                            d.child(div().flex_none().text_color(rgb(fg)).child(label))
+                        })
+                        .child(if wrap {
+                            grow().child(message).into_any_element()
+                        } else {
+                            let shown = &message[..message.floor_char_boundary(LOG_BYTES)];
+                            grow()
+                                .id("message")
+                                .truncate()
+                                .child(shown.to_owned())
+                                .tooltip(tip(message))
+                                .into_any_element()
+                        })
+                        .into_any_element()
                 }),
             )
-            .track_scroll(&self.scroll)
             .size_full(),
         )
-        .vertical_scrollbar(&self.scroll)
+        .vertical_scrollbar(&self.logs.list)
     }
 
     fn container_details(&self, item: &Container, cx: &Context<Self>) -> Div {
