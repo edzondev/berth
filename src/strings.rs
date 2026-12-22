@@ -1,80 +1,153 @@
 use std::fmt::Display;
 
+use crate::{docker::GroupAction, state::PendingAction};
+
 pub const APP: &str = "Berth";
 pub const UNKNOWN: &str = "—";
-pub const SEPARATOR: &str = "·";
-pub const CLOSE: &str = "×";
-pub const SEARCH_KEYS: &str = "Ctrl K";
-pub const POWER_OFF: &str = "Stop engine";
-pub const POWER_ON: &str = "Start engine";
-pub const OPEN_FOLDER: &str = "Open Berth folder";
-pub const REFRESH_CONTAINERS: &str = "Refresh containers";
-pub const REFRESH_IMAGES: &str = "Refresh images";
-pub const REFRESH_VOLUMES: &str = "Refresh volumes";
-pub const START: &str = "Start";
-pub const RESTART_CONTAINER: &str = "Restart";
-pub const STOP: &str = "Stop";
-pub const START_STACK: &str = "Start stack";
-pub const RESTART_STACK: &str = "Restart stack";
-pub const STOP_STACK: &str = "Stop stack";
-pub const PRUNE: &str = "Prune";
-pub const DELETE: &str = "Delete";
-pub const CONFIRM_DELETE: &str = "Confirm deletion";
-pub const PRUNE_IMAGES: &str = "Only unused, untagged images";
-pub const PRUNE_VOLUMES: &str = "All unused volumes, including named volumes";
-pub const PRUNE_UNUSED: &str = "Prune unused";
-pub const REMOVE: &str = "Remove";
-pub const INSPECT: &str = "Inspect";
-pub const INSPECTING: &str = "Inspecting…";
-pub const PORTS: &str = "Ports";
-pub const ENVIRONMENT: &str = "Environment";
-pub const MOUNTS: &str = "Mounts";
-pub const STARTING: &str = "Starting…";
-pub const STOPPING: &str = "Stopping…";
-pub const RESTARTING: &str = "Restarting…";
-pub const REMOVING: &str = "Removing…";
-pub const OPEN_SHELL: &str = "Open shell";
-pub const LOG_HINT: &str = "Select containers to view live logs";
-pub const PAUSED: &str = "Paused";
-pub const RESUME: &str = "Resume";
-pub const LIVE: &str = "Live";
-pub const PAUSE: &str = "Pause";
-pub const ALL: &str = "All";
-pub const WARN: &str = "Warn";
-pub const ERROR: &str = "Error";
-pub const LOG_INFO: &str = "INFO";
-pub const LOG_WARN: &str = "WARN";
-pub const LOG_ERROR: &str = "ERROR";
-pub const NO_ENGINE: &str = "No Docker engine";
-pub const DISCONNECTED: &str = "Engine disconnected";
-pub const WAITING: &str = "Waiting for Docker Engine…";
-pub const NO_CONTAINERS: &str = "No containers";
-pub const NO_MATCHES: &str = "No matches";
-pub const INSTALL_ENGINE: &str = "Install Berth engine";
-pub const INSTALL_HINT: &str = "~60 MB · Leaves other WSL distributions untouched";
+
+// Sidebar
+pub const WORKLOADS: &str = "Workloads";
+pub const STORAGE: &str = "Storage";
 pub const CONTAINERS: &str = "Containers";
 pub const IMAGES: &str = "Images";
 pub const VOLUMES: &str = "Volumes";
+pub const SETTINGS: &str = "Settings";
+pub const ENGINE_ON: &str = "Engine on";
+pub const ENGINE_IS_OFF: &str = "Engine off";
+pub const POWER_OFF: &str = "Stop engine";
+pub const POWER_ON: &str = "Start engine";
+
+// Lists
+pub const NAME: &str = "Name";
+pub const PORT: &str = "Port";
 pub const CPU: &str = "CPU";
 pub const RAM: &str = "RAM";
-pub const IMAGE: &str = "image";
-pub const IMAGE_PLURAL: &str = "images";
-pub const VOLUME: &str = "volume";
-pub const VOLUME_PLURAL: &str = "volumes";
-pub const IN_USE: &str = "in use";
+pub const USED_BY: &str = "Used by";
+pub const SIZE: &str = "Size";
+pub const SEARCH_CONTAINERS: &str = "Filter by name or image";
+pub const SEARCH_IMAGES: &str = "Filter by tag or ID";
+pub const SEARCH_VOLUMES: &str = "Filter by name";
+pub const SEARCH_KEYS: &str = "Ctrl K";
+pub const REFRESH: &str = "Refresh";
+pub const EXPAND: &str = "Expand";
+pub const COLLAPSE: &str = "Collapse";
+pub const NO_PROJECT: &str = "No project";
+pub const NO_CONTAINERS: &str =
+    "No containers yet. Start one with \"docker run\" or \"docker compose up\".";
+pub const NO_MATCHES: &str = "Nothing matches.";
+pub const NO_IMAGES: &str = "No images yet. They appear here when you pull or build one.";
+pub const NO_VOLUMES: &str = "No volumes yet.";
+pub const NOTHING: &str = "Nothing";
+pub const IN_USE: &str = "In use";
 pub const LOADING: &str = "Loading…";
-pub const NO_IMAGES: &str = "No images";
-pub const NO_VOLUMES: &str = "No volumes";
+pub const PRUNE_IMAGES: &str = "Delete untagged";
+pub const PRUNE_VOLUMES: &str = "Delete unused";
+
+// Containers
+pub const RUNNING: &str = "Running";
+pub const TRY_AGAIN: &str = "Try again";
+pub const SHELL: &str = "Shell";
+pub const OPEN_SHELL: &str = "Open a shell in a new terminal";
+pub const MORE: &str = "More actions";
+pub const COPY_ID: &str = "Copy container ID";
+pub const DELETE_CONTAINER: &str = "Delete container…";
+pub const STOP_TO_DELETE: &str = "Stop it to delete it";
+pub const PORT_TAKEN: &str = "The port is already in use";
+pub const PORT_TAKEN_HINT: &str =
+    "Close the program that is using it, or change the port in your Compose file.";
+pub const LOGS: &str = "Logs";
+pub const DETAILS: &str = "Details";
+pub const CONTAINER: &str = "Container";
+pub const IMAGE: &str = "Image";
+pub const PORTS: &str = "Ports";
+pub const ENVIRONMENT: &str = "Environment";
+pub const MOUNTS: &str = "Mounts";
+pub const NOT_PUBLISHED: &str = "Not published";
+pub const NO_PORTS: &str = "No ports.";
+pub const NO_ENVIRONMENT: &str = "No environment variables.";
+pub const NO_MOUNTS: &str = "No volumes or folders mounted.";
+pub const READ_WRITE: &str = "read and write";
+pub const READ_ONLY: &str = "read only";
+pub const MASKED_VALUE: &str = "••••••••";
+pub const SHOW: &str = "Show";
+pub const HIDE: &str = "Hide";
+pub const OPEN: &str = "Open";
+pub const INSPECT_FAILED: &str = "Could not read the container details";
+
+// Logs
+pub const LOG_HINT: &str =
+    "Select a project or a container to follow its logs. Ctrl+click adds more.";
+pub const FILTER_LOGS: &str = "Search logs";
+pub const ALL: &str = "All";
+pub const PAUSE: &str = "Pause";
+pub const RESUME: &str = "Resume";
 pub const CLEAR: &str = "Clear";
-pub const SEARCH_CONTAINERS: &str = "Search containers or projects...";
-pub const SEARCH_IMAGES: &str = "Search images by tag or ID...";
-pub const SEARCH_VOLUMES: &str = "Search volumes...";
-pub const FILTER_LOGS: &str = "Filter logs...";
+pub const NO_LOGS: &str = "No log lines yet. New ones appear here.";
+pub const LOG_WARN: &str = "WARN";
+pub const LOG_ERROR: &str = "ERROR";
+
+// Engine
+pub const INSTALL_ENGINE: &str = "Install the Berth engine";
+pub const INSTALL_HINT: &str = "Berth runs Docker in its own small Linux system inside WSL2. It downloads about 60 MB and leaves your other distributions untouched.";
+pub const INSTALL: &str = "Install engine";
+pub const INSTALLING_ENGINE: &str = "Installing the engine";
+pub const INSTALLING_HINT: &str = "You can keep using your PC while this finishes.";
+pub const STARTING_ENGINE: &str = "Starting the engine";
+pub const SAFE_ON_DISK: &str = "Your containers, images and volumes are safe on disk.";
+pub const WAITING: &str = "Berth keeps trying to connect.";
+pub const WSL_MISSING: &str = "Berth needs WSL2";
+pub const WSL_REQUIRED: &str =
+    "WSL2 is disabled. Run \"wsl --install\" as administrator and restart Windows.";
+pub const STARTING: &str = "Starting…";
+pub const STOPPING: &str = "Stopping…";
+pub const INSTALLING: &str = "Installing…";
+
+// Dialogs
+pub const CANCEL: &str = "Cancel";
+pub const DISMISS: &str = "Dismiss";
+pub const DELETE: &str = "Delete";
+pub const STOP_ENGINE_ASK: &str = "Stop the engine?";
+pub const STOP_ENGINE_HINT: &str = "Running containers will stop. Images and volumes stay on disk.";
+pub const DELETE_CONTAINER_HINT: &str = "Its image and named volumes stay on disk.";
+pub const DELETE_IMAGE_ASK: &str = "Delete this image?";
+pub const DELETE_IMAGE_HINT: &str = "You will have to pull it or build it again.";
+pub const DELETE_VOLUME_ASK: &str = "Delete this volume?";
+pub const DELETE_VOLUME_HINT: &str = "Its data cannot be recovered.";
+pub const PRUNE_IMAGES_HINT: &str = "No container uses them and they have no tag.";
+pub const PRUNE_VOLUMES_HINT: &str =
+    "No container uses them, but they may hold data. This cannot be undone.";
+
+// Settings
+pub const APPEARANCE: &str = "Appearance";
+pub const THEME: &str = "Theme";
+pub const DARK: &str = "Dark";
+pub const LIGHT: &str = "Light";
+pub const UPDATES: &str = "Updates";
+pub const VERSION: &str = concat!("Berth ", env!("CARGO_PKG_VERSION"));
+pub const UPDATE_SOURCE: &str = "Updates come from GitHub Releases";
+pub const CHECK_UPDATES: &str = "Check for updates";
+pub const AUTO_UPDATE: &str = "Check automatically";
+pub const AUTO_UPDATE_HINT: &str = "Once a day";
+pub const PREVIOUS_VERSION: &str = "Previous version";
+pub const RESTORE_ASK: &str = "Restore…";
+pub const CHECKING: &str = "Checking…";
+pub const DOWNLOADING: &str = "Downloading…";
+pub const UP_TO_DATE: &str = "Berth is up to date";
+pub const READY: &str = "The update is ready to install";
+pub const INSTALL_UPDATE: &str = "Install update";
+pub const DOWNLOAD: &str = "Download";
+pub const RESTART_ASK: &str = "Restart Berth?";
+pub const RESTART: &str = "Restart Berth";
+pub const RESTART_WARNING: &str = "Restarting Berth stops the engine and its containers.";
+pub const ENGINE: &str = "Engine";
+pub const OWN_ENGINE: &str = "Docker Engine on WSL2";
+pub const OPEN_FOLDER: &str = "Open folder";
+pub const SPACE_UNKNOWN: &str =
+    "Volume deleted. The engine does not report how much space it freed.";
+
 pub const CONNECTING: &str = "Connecting…";
 pub const WINDOWS_MISSING: &str = "Windows directory unavailable";
 pub const ACTION_FAILED: &str = "Could not send the action to Docker";
-pub const INSPECT_FAILED: &str = "Could not inspect the container";
-pub const SPACE_UNKNOWN: &str = "Volume removed · Reclaimed space unknown";
 pub const CLI_MISSING: &str = "Docker CLI not found";
 pub const INVALID_NAME: &str = "Invalid name or ID";
 pub const DOCKER_TIMEOUT: &str = "Docker did not respond within 60 seconds";
@@ -99,6 +172,14 @@ pub const SID_ERROR: &str = "SID lock poisoned";
 pub const NO_OWNER: &str = "Missing pipe owner";
 pub const ENGINE_EXISTS: &str = "A Docker engine is already available";
 pub const START_ENGINE: &str = "Starting engine…";
+/// In the order they happen.
+pub const INSTALL_STEPS: [&str; 5] = [
+    ALPINE_PROGRESS,
+    ENGINE_PROGRESS,
+    DOCKER_PROGRESS,
+    CLI_PROGRESS,
+    START_ENGINE,
+];
 pub const PIPE_TIMEOUT: &str = "Docker pipe is not responding";
 pub const PIPE_BUSY: &str = "Docker pipe is busy";
 pub const DAEMON_TIMEOUT: &str = "dockerd did not respond within 60 seconds";
@@ -108,17 +189,146 @@ pub const POWER_START: &str = "start";
 pub const POWER_STOP: &str = "stop";
 pub const NO_PANIC_MESSAGE: &str = "panic without a message";
 pub const TOKIO_UNAVAILABLE: &str = "Tokio unavailable";
-pub const WSL_REQUIRED: &str =
-    "WSL2 is disabled. Run `wsl --install` as administrator and restart Windows.";
-pub const READ_WRITE: &str = "rw";
-pub const READ_ONLY: &str = "ro";
 
-pub fn wsl_label(distro: impl Display) -> String {
-    format!("WSL2 · {distro}")
+pub fn act(action: GroupAction) -> &'static str {
+    match action {
+        GroupAction::Start => "Start",
+        GroupAction::Stop => "Stop",
+        GroupAction::Restart => "Restart",
+    }
 }
 
-pub fn detail(label: impl Display, status: impl Display) -> String {
-    format!("{label} · {status}")
+pub fn act_on(action: GroupAction, name: &str) -> String {
+    format!("{} {name}", act(action))
+}
+
+pub fn doing(action: PendingAction) -> &'static str {
+    match action {
+        PendingAction::Starting => STARTING,
+        PendingAction::Stopping => STOPPING,
+        PendingAction::Restarting => "Restarting…",
+        PendingAction::Removing => "Deleting…",
+    }
+}
+
+pub fn did_not(action: PendingAction) -> &'static str {
+    match action {
+        PendingAction::Starting => "Did not start",
+        PendingAction::Stopping => "Did not stop",
+        PendingAction::Restarting => "Did not restart",
+        PendingAction::Removing => "Was not deleted",
+    }
+}
+
+pub fn detail(name: impl Display, what: impl Display) -> String {
+    format!("{name}: {what}")
+}
+
+/// Docker's two wordings for a published port that something else holds.
+pub fn is_port_conflict(message: &str) -> bool {
+    ["port is already allocated", "address already in use"]
+        .iter()
+        .any(|text| message.contains(text))
+}
+
+pub fn status(status: &str, image: &str) -> String {
+    format!("{status}, {image}")
+}
+
+pub fn running(count: usize) -> String {
+    format!("{count} running")
+}
+
+pub fn running_of(running: usize, total: usize) -> String {
+    format!("{running} of {total} running")
+}
+
+pub fn containers(count: usize) -> String {
+    count_of(count, "container")
+}
+
+fn count_of(count: usize, noun: &str) -> String {
+    let s = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{s}")
+}
+
+pub fn start_stopped(count: usize) -> String {
+    format!("Start {count} stopped")
+}
+
+pub fn toggle_logs(name: &str, shown: bool) -> String {
+    format!("{} {name} logs", if shown { HIDE } else { SHOW })
+}
+
+pub fn warnings(count: usize) -> String {
+    format!("Warnings {count}")
+}
+
+pub fn errors(count: usize) -> String {
+    format!("Errors {count}")
+}
+
+pub fn paused(waiting: usize, limit: usize) -> String {
+    let more = if waiting >= limit { "+" } else { "" };
+    format!("Paused. New lines waiting: {waiting}{more}")
+}
+
+pub fn reveal(action: &str, key: &str) -> String {
+    format!("{action} {key}")
+}
+
+pub fn delete(name: impl Display) -> String {
+    format!("Delete {name}")
+}
+
+pub fn delete_ask(name: &str) -> String {
+    format!("Delete {name}?")
+}
+
+pub fn delete_count(count: usize) -> String {
+    format!("Delete {count}")
+}
+
+pub fn prune_ask(count: usize, images: bool) -> String {
+    let noun = if images {
+        "untagged image"
+    } else {
+        "unused volume"
+    };
+    delete_ask(&count_of(count, noun))
+}
+
+pub fn disk_total(size: impl Display, count: usize, images: bool) -> String {
+    let noun = if images { "image" } else { "volume" };
+    format!("{size} in {}", count_of(count, noun))
+}
+
+pub fn used(size: impl Display) -> String {
+    format!("{size} in use")
+}
+
+pub fn unused(size: impl Display) -> String {
+    format!("{size} unused")
+}
+
+pub fn untagged(id: &str) -> String {
+    format!("<none> {id}")
+}
+
+pub fn freed(mb: f64) -> String {
+    format!("Freed {mb:.1} MB")
+}
+
+pub fn minor_update(tag: &str) -> String {
+    format!("Berth {tag} is available. It may include breaking changes.")
+}
+
+pub fn localhost(port: u16) -> String {
+    format!("http://localhost:{port}")
+}
+
+pub fn mount(target: impl Display, mode: impl Display) -> String {
+    format!("{target} ({mode})")
 }
 
 pub fn port(port: impl Display) -> String {
@@ -131,14 +341,6 @@ pub fn open_url(url: impl Display) -> String {
 
 pub fn ram(n: impl Display) -> String {
     format!("{n} MB")
-}
-
-pub fn telemetry(details: impl Display, cpu: impl Display, ram: impl Display) -> String {
-    format!("{details} · CPU {cpu} · RAM {ram}")
-}
-
-pub fn disk_count(count: impl Display, kind: impl Display, size: impl Display) -> String {
-    format!("{count} {kind} · {size}")
 }
 
 pub fn open_folder_error(error: impl Display) -> String {
@@ -155,14 +357,6 @@ pub fn disk_error(name: impl Display, message: impl Display) -> String {
 
 pub fn terminal_title(name: impl Display) -> String {
     format!("Berth · {name}")
-}
-
-pub fn port_binding(host: impl Display, public: impl Display, private: impl Display) -> String {
-    format!("{host}:{public} → {private}")
-}
-
-pub fn mount(source: impl Display, target: impl Display, mode: impl Display) -> String {
-    format!("{source} → {target} ({mode})")
 }
 
 pub fn log_error(err: impl Display) -> String {
@@ -200,52 +394,8 @@ pub fn cpu_percent(n: f64) -> String {
     format!("{n:.1}%")
 }
 
-pub fn image_port(image: &str, port: u16) -> String {
-    format!("{image} · :{port}")
-}
-
-pub fn running_count(running: usize, total: usize) -> String {
-    format!("{running}/{total}")
-}
-
-pub fn untagged(id: &str) -> String {
-    format!("<none> · {id}")
-}
-
-pub fn freed(mb: f64) -> String {
-    format!("Reclaimed {mb:.1} MB")
-}
-
-pub fn container_counts(active: usize, stopped: usize) -> String {
-    format!("{active} running · {stopped} stopped")
-}
-
 pub fn install_error(step: &str, first: &str) -> String {
     format!("{}: {first}", step.trim_end_matches('…'))
-}
-
-pub fn masked_env(key: &str) -> String {
-    format!("{key}={MASKED_VALUE}")
-}
-
-pub const UPDATES: &str = "Updates";
-pub const CHECK_UPDATES: &str = "Check for updates";
-pub const AUTO_UPDATE: &str = "Check automatically (once a day)";
-pub const RESTORE: &str = "Restore previous version";
-pub const CHECKING: &str = "Checking";
-pub const DOWNLOADING: &str = "Downloading";
-pub const INSTALLING: &str = "Installing";
-pub const UP_TO_DATE: &str = "Berth is up to date";
-pub const READY: &str = "Update ready";
-pub const INSTALL: &str = "Install update";
-pub const DOWNLOAD: &str = "Download";
-pub const RESTART: &str = "Restart Berth";
-pub const RESTART_WARNING: &str = "Restarting Berth will stop the engine and its containers.";
-pub const CANCEL: &str = "Cancel";
-pub const DISMISS: &str = "Dismiss";
-
-pub fn minor_update(tag: &str) -> String {
-    format!("Berth {tag} may include breaking changes. Download this version?")
 }
 
 pub const INVALID_RELEASE: &str = "Invalid Berth release or download URL";
@@ -257,4 +407,3 @@ pub const NO_PREVIOUS: &str = "No previous version is available";
 pub const RESTART_ERROR: &str = "Could not restart Berth";
 
 pub const UNTRUSTED_PIPE: &str = "Untrusted docker_engine pipe owner";
-pub const MASKED_VALUE: &str = "••••••";

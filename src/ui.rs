@@ -1,12 +1,15 @@
+use std::time::Duration;
+
 use gpui_kit::{
     assets::IconName,
     component::{
-        Disableable, Icon, Sizable,
+        Disableable, FocusTrapElement, Icon, Sizable,
         button::{Button, ButtonVariants},
-        input::Input,
+        input::{Input, InputState},
         menu::{DropdownMenu, PopupMenuItem},
-        popover::Popover,
+        scroll::ScrollableElement,
         spinner::Spinner,
+        switch::Switch,
         tooltip::Tooltip,
     },
     prelude::FluentBuilder as _,
@@ -14,25 +17,29 @@ use gpui_kit::{
 };
 
 use crate::{
+    bridge::ENGINE,
     consts::STANDALONE,
     docker::{Container, GroupAction, Level},
-    state::{self, DiskJob, PendingAction, State, UpdateState, View},
-    strings, update,
+    state::{self, Dialog, DiskJob, PAUSE_LIMIT, PendingAction, State, UpdateState, View},
+    strings,
+    theme::{MONO, Palette, REM, SANS, palette},
 };
 
-const BAR: u32 = 0x16191f;
-const PANEL: u32 = 0x12151b;
-const LINE: u32 = 0x282d36;
-const MUTED: u32 = 0x949eaf;
-const GREEN: u32 = 0x49dbaa;
-const AMBER: u32 = 0xf5b84b;
-const RED: u32 = 0xfb7883;
-const ACTIONS: f32 = 96.;
+const SIDEBAR: f32 = 188.;
+const RAIL: f32 = 56.;
+/// At this width the sidebar shrinks to icons and the log buttons lose their text.
+const NARROW: f32 = 1040.;
 const SPLITTER: f32 = 6.;
-const LIGHT_GRAY: u32 = 0xc8d0de;
-struct SidebarDrag;
+const PORT: f32 = 58.;
+const CPU: f32 = 50.;
+const RAM: f32 = 74.;
+const ACTION: f32 = 40.;
+struct ListDrag;
 
-gpui_kit::assets::icon_assets!(ExtraIcons, [Trash, Container, Layers]);
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [CircleStop, Container, Eraser, Layers, Power, Trash, X]
+);
 
 fn row() -> Div {
     div().flex().items_center()
@@ -40,6 +47,10 @@ fn row() -> Div {
 
 fn column() -> Div {
     div().flex().flex_col()
+}
+
+fn grow() -> Div {
+    div().flex_1().min_w_0()
 }
 
 fn glyph(icon: IconName) -> Icon {
@@ -50,15 +61,101 @@ fn glyph(icon: IconName) -> Icon {
     glyph
 }
 
-fn ghost(label: &'static str, icon: IconName, color: u32) -> Button {
-    Button::new(label)
+fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
+    Button::new(id)
+        .secondary()
+        .label(label)
+        .h(px(32.))
+        .px_3()
+        .font_weight(FontWeight::MEDIUM)
+}
+
+fn icon_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: impl Into<Icon>,
+) -> Button {
+    let label = label.into();
+    Button::new(id)
         .ghost()
-        .small()
-        .w(px(30.))
+        .size(px(28.))
         .px_0()
-        .icon(glyph(icon).text_color(rgb(color)))
-        .accessibility_label(label)
+        .icon(icon.into().size(px(16.)))
+        .accessibility_label(label.clone())
         .tooltip(label)
+}
+
+fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |window, cx| Tooltip::new(text.clone()).build(window, cx)
+}
+
+/// Reachable with Tab and pressed with Enter or Space, like a button.
+fn pressable(element: Stateful<Div>, p: &Palette) -> Stateful<Div> {
+    element
+        .cursor_pointer()
+        .role(Role::Button)
+        .tab_index(0)
+        .border_1()
+        .border_color(transparent_black())
+        .focus_visible(|d| d.border_color(rgb(p.blue)))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Empty,
+    Running,
+    Busy,
+    Failed,
+}
+
+/// Berth's sign for a state: a filled berth is running, an empty one is not.
+fn slot(p: &Palette, kind: Slot, size: f32) -> Div {
+    let color = rgb(match kind {
+        Slot::Empty => p.muted,
+        Slot::Running => p.blue,
+        Slot::Busy => p.amber,
+        Slot::Failed => p.red,
+    });
+    div()
+        .size(px(size))
+        .flex_none()
+        .rounded(px(2.))
+        .border_1()
+        .border_color(color)
+        .when(kind != Slot::Empty, |d| d.bg(color))
+}
+
+/// The app mark: two brackets around a square that fills up.
+fn mark(p: &Palette, size: f32, fill: f32) -> Div {
+    let line = px(size * 0.08);
+    let bracket = || {
+        div()
+            .w(px(size * 0.24))
+            .h_full()
+            .border_color(rgb(p.muted))
+            .border_t(line)
+            .border_b(line)
+    };
+    row()
+        .flex_none()
+        .size(px(size))
+        .justify_between()
+        .child(bracket().border_l(line))
+        .child(
+            div()
+                .size(px(size * 0.36))
+                .flex()
+                .items_end()
+                .border_1()
+                .border_color(rgb(if fill == 1. { p.blue } else { p.edge }))
+                .child(div().w_full().h(relative(fill)).bg(rgb(p.blue))),
+        )
+        .child(bracket().border_r(line))
+}
+
+fn cell(width: f32) -> Div {
+    div().w(px(width)).flex_none()
 }
 
 fn size_text(bytes: u64) -> String {
@@ -73,897 +170,661 @@ fn size_label(bytes: Option<u64>) -> String {
     bytes.map_or_else(|| strings::UNKNOWN.into(), size_text)
 }
 
-fn dot(color: u32, solid: bool) -> Div {
+fn title(text: impl Into<SharedString>) -> Div {
     div()
-        .size(px(8.))
-        .flex_none()
-        .rounded_full()
-        .border_1()
-        .border_color(rgb(color))
-        .when(solid, |d| d.bg(rgb(color)))
+        .text_size(px(16.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text.into())
 }
 
-fn metric(width: f32, label: impl Into<SharedString>) -> Div {
-    div()
-        .w(px(width))
+fn segments(p: &Palette) -> Div {
+    row()
         .flex_none()
-        .text_right()
-        .text_size(px(12.))
-        .child(label.into())
+        .h(px(32.))
+        .p(px(2.))
+        .rounded_md()
+        .bg(rgb(p.raise))
+}
+
+fn action_icon(action: GroupAction) -> Icon {
+    glyph(match action {
+        GroupAction::Start => IconName::Play,
+        GroupAction::Stop => IconName::CircleStop,
+        GroupAction::Restart => IconName::RotateCw,
+    })
+}
+
+/// What the interface needs from an image or a volume.
+struct DiskRow<'a> {
+    id: &'a str,
+    label: String,
+    size: Option<u64>,
+    in_use: bool,
+    used_by: &'a str,
 }
 
 impl State {
-    fn compact(&self) -> bool {
-        self.sidebar_width < 350.
+    fn palette(&self) -> &'static Palette {
+        palette(self.settings.light)
     }
 
-    fn engine_selector(&self, cx: &Context<Self>) -> AnyElement {
-        let (status, color) = match self.connection {
-            Ok(label) => (label, GREEN),
-            Err(reason) => (reason, RED),
+    fn slot_of(&self, item: &Container) -> Slot {
+        if self.pending_actions.contains_key(&item.id) {
+            Slot::Busy
+        } else if self.failures.contains_key(&item.id) {
+            Slot::Failed
+        } else if item.running {
+            Slot::Running
+        } else {
+            Slot::Empty
+        }
+    }
+
+    // Sidebar
+
+    fn nav(
+        &self,
+        view: View,
+        label: &'static str,
+        icon: IconName,
+        narrow: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let p = self.palette();
+        let active = self.view == view;
+        let news = view == View::Settings
+            && matches!(self.updater, UpdateState::Minor(_) | UpdateState::Ready(_));
+        pressable(row().id(label), p)
+            .aria_label(label)
+            .aria_selected(active)
+            .h(px(34.))
+            .flex_none()
+            .gap(px(10.))
+            .px(px(9.))
+            .rounded_md()
+            .text_color(rgb(if active { p.text } else { p.muted }))
+            .when(active, |d| {
+                d.bg(rgb(p.raise)).font_weight(FontWeight::MEDIUM)
+            })
+            .hover(|d| d.bg(rgb(p.raise)).text_color(rgb(p.text)))
+            .child(
+                glyph(icon)
+                    .size(px(16.))
+                    .text_color(rgb(if active { p.blue } else { p.muted })),
+            )
+            .map(|d| {
+                if narrow {
+                    d.justify_center().tooltip(tip(label))
+                } else {
+                    d.child(grow().child(label))
+                }
+            })
+            .when(news, |d| d.child(slot(p, Slot::Running, 7.)))
+            .on_click(cx.listener(move |this, _, window, cx| this.switch_view(view, window, cx)))
+    }
+
+    fn sidebar(&self, narrow: bool, cx: &Context<Self>) -> Div {
+        let p = self.palette();
+        let group = |label: &'static str| {
+            column()
+                .flex_none()
+                .gap(px(2.))
+                .mb(px(18.))
+                .when(!narrow, |d| {
+                    d.child(
+                        div()
+                            .px(px(10.))
+                            .pb_1()
+                            .text_size(px(12.))
+                            .text_color(rgb(p.muted))
+                            .child(label),
+                    )
+                })
         };
-        let Some(distro) = &self.distro else {
-            return row()
-                .gap_2()
-                .min_w_0()
-                .child(dot(color, true))
-                .child(div().truncate().child(status))
-                .into_any_element();
-        };
-        let label = strings::wsl_label(distro);
-        let own_engine = distro.eq_ignore_ascii_case(crate::bridge::ENGINE);
+        column()
+            .w(px(if narrow { RAIL } else { SIDEBAR }))
+            .flex_none()
+            .h_full()
+            .px(px(if narrow { 8. } else { 10. }))
+            .pb(px(10.))
+            .child(
+                row()
+                    .flex_none()
+                    .h(px(56.))
+                    .gap(px(10.))
+                    .px(px(9.))
+                    .child(mark(p, 20., 1.))
+                    .when(!narrow, |d| d.child(title(strings::APP))),
+            )
+            .child(group(strings::WORKLOADS).child(self.nav(
+                View::Containers,
+                strings::CONTAINERS,
+                IconName::Container,
+                narrow,
+                cx,
+            )))
+            .child(
+                group(strings::STORAGE)
+                    .child(self.nav(View::Images, strings::IMAGES, IconName::Layers, narrow, cx))
+                    .child(self.nav(
+                        View::Volumes,
+                        strings::VOLUMES,
+                        IconName::HardDrive,
+                        narrow,
+                        cx,
+                    )),
+            )
+            .child(div().flex_1())
+            .child(self.nav(
+                View::Settings,
+                strings::SETTINGS,
+                IconName::Settings,
+                narrow,
+                cx,
+            ))
+            .child(self.engine(narrow, cx))
+    }
+
+    fn engine(&self, narrow: bool, cx: &Context<Self>) -> Div {
+        let p = self.palette();
         let online = self.connection.is_ok();
+        let (kind, status) = match (self.engine_busy, online) {
+            (true, _) if self.install_progress.is_some() => (Slot::Busy, strings::INSTALLING),
+            (true, true) => (Slot::Busy, strings::STOPPING),
+            (true, false) => (Slot::Busy, strings::STARTING),
+            (false, true) => (Slot::Running, strings::ENGINE_ON),
+            (false, false) => (Slot::Empty, strings::ENGINE_IS_OFF),
+        };
+        let detail = match (self.connection, &self.distro) {
+            (Err(reason), _) if reason != strings::ENGINE_OFF => reason,
+            (_, Some(distro)) => distro.as_str(),
+            (Ok(text) | Err(text), None) => text,
+        }
+        .to_owned();
         let action = if online {
             strings::POWER_OFF
         } else {
             strings::POWER_ON
         };
-        let state = cx.weak_entity();
-        Button::new("engine-selector")
-            .ghost()
-            .small()
-            .max_w(px(235.))
-            .accessibility_label(label.clone())
-            .tooltip(strings::detail(&label, status))
-            .loading(self.engine_busy)
-            .disabled(self.engine_busy)
-            .when(!self.engine_busy, |button| button.child(dot(color, true)))
-            .child(div().min_w_0().truncate().child(label.clone()))
-            .dropdown_caret(true)
-            .dropdown_menu(move |menu, _, _| {
-                let state = state.clone();
-                let menu = menu.min_w(px(195.)).label(label.clone()).separator();
-                let menu = if own_engine {
-                    let state = state.clone();
-                    menu.item(
-                        PopupMenuItem::new(strings::OPEN_FOLDER).on_click(move |_, _, cx| {
-                            let _ = state.update(cx, |this, cx| this.open_folder(cx));
-                        }),
-                    )
-                } else {
-                    menu
-                };
-                menu.item(
-                    PopupMenuItem::element(move |_, _| {
-                        div()
-                            .text_color(rgb(if online { AMBER } else { GREEN }))
-                            .child(action)
-                    })
-                    .accessibility_label(action)
-                    .on_click(move |_, _, cx| {
-                        let _ = state.update(cx, |this, cx| this.set_engine_power(!online, cx));
-                    }),
-                )
-            })
-            .into_any_element()
-    }
-
-    fn update_menu(&self, cx: &Context<Self>) -> AnyElement {
-        let state = cx.weak_entity();
-        let automatic = self.settings.auto_update;
-        let busy = match self.updater {
-            UpdateState::Checking => Some(strings::CHECKING),
-            UpdateState::Downloading => Some(strings::DOWNLOADING),
-            UpdateState::Installing => Some(strings::INSTALLING),
-            _ => None,
-        };
-        let pending = !matches!(self.updater, UpdateState::Idle | UpdateState::Message(_));
-        Button::new("update-menu")
-            .ghost()
-            .small()
-            .label(busy.unwrap_or(strings::UPDATES))
-            .loading(busy.is_some())
-            .disabled(busy.is_some())
-            .dropdown_caret(true)
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                let check = state.clone();
-                let toggle = state.clone();
-                let restore = state.clone();
-                let menu = menu
-                    .min_w(px(270.))
-                    .item(
-                        PopupMenuItem::new(strings::CHECK_UPDATES)
-                            .disabled(pending)
-                            .on_click(move |_, _, cx| {
-                                let _ = check.update(cx, |this, cx| this.check_updates(false, cx));
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new(strings::AUTO_UPDATE)
-                            .checked(automatic)
-                            .on_click(move |_, _, cx| {
-                                let _ = toggle.update(cx, |this, cx| this.toggle_updates(cx));
-                            }),
-                    );
-                if update::has_previous() {
-                    menu.separator().item(
-                        PopupMenuItem::new(strings::RESTORE)
-                            .disabled(pending)
-                            .on_click(move |_, _, cx| {
-                                let _ = restore.update(cx, |this, cx| {
-                                    this.updater = UpdateState::Confirm(None);
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                } else {
-                    menu
-                }
-            })
-            .into_any_element()
-    }
-
-    fn update_prompt(&self, cx: &Context<Self>) -> Option<Div> {
-        let (message, action) = match &self.updater {
-            UpdateState::Minor(release) => (
-                strings::minor_update(release.tag()),
-                Some(strings::DOWNLOAD),
-            ),
-            UpdateState::Ready(_) => (strings::READY.into(), Some(strings::INSTALL)),
-            UpdateState::Confirm(file) => (
-                strings::RESTART_WARNING.into(),
-                Some(if file.is_some() {
-                    strings::RESTART
-                } else {
-                    strings::RESTORE
-                }),
-            ),
-            UpdateState::Message(text) => (text.clone(), None),
-            _ => return None,
-        };
-        Some(
-            row()
-                .flex_none()
-                .bg(rgb(PANEL))
-                .px_5()
-                .py_2()
-                .gap_2()
-                .child(div().flex_1().min_w_0().child(message))
-                .child(
-                    Button::new("cancel-update")
-                        .small()
-                        .ghost()
-                        .label(if action.is_some() {
-                            strings::CANCEL
-                        } else {
-                            strings::DISMISS
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.updater = UpdateState::Idle;
-                            cx.notify();
-                        })),
-                )
-                .when_some(action, |d, label| {
-                    d.child(
-                        Button::new("confirm-update")
-                            .small()
-                            .primary()
-                            .label(label)
-                            .on_click(cx.listener(|this, _, _, cx| this.confirm_update(cx))),
-                    )
-                }),
-        )
-    }
-
-    fn toolbar(&self, cx: &Context<Self>) -> Div {
-        let refresh_label = match self.view {
-            View::Containers => strings::REFRESH_CONTAINERS,
-            View::Images => strings::REFRESH_IMAGES,
-            View::Volumes => strings::REFRESH_VOLUMES,
-        };
         row()
-            .h(px(64.))
             .flex_none()
-            .px_5()
-            .bg(rgb(BAR))
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .child(
-                row()
-                    .flex_1()
-                    .min_w_0()
-                    .pr_2()
-                    .child(self.engine_selector(cx)),
-            )
-            .child(
-                div().w(relative(0.4)).max_w(px(490.)).child(
-                    Input::new(&self.search)
-                        .prefix(
-                            Icon::new(IconName::Search)
-                                .size(px(15.))
-                                .text_color(rgb(MUTED)),
-                        )
-                        .suffix(
+            .mt_2()
+            .pt(px(10.))
+            .gap(px(10.))
+            .border_t_1()
+            .border_color(rgb(p.line))
+            .when(narrow, |d| d.justify_center())
+            .when(!narrow, |d| {
+                d.pl(px(10.)).child(slot(p, kind, 10.)).child(
+                    grow()
+                        .child(div().font_weight(FontWeight::MEDIUM).child(status))
+                        .child(
                             div()
-                                .px_1()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(rgb(0x393e49))
-                                .text_size(px(11.))
-                                .text_color(rgb(MUTED))
-                                .child(strings::SEARCH_KEYS),
+                                .id("engine-detail")
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(rgb(p.muted))
+                                .tooltip(tip(detail.clone()))
+                                .child(detail),
                         ),
-                ),
-            )
-            .child(
-                row()
-                    .flex_1()
-                    .justify_end()
-                    .child(self.update_menu(cx))
-                    .child(
-                        Button::new("refresh")
-                            .ghost()
-                            .size(px(32.))
-                            .px_0()
-                            .accessibility_label(refresh_label)
-                            .child({
-                                let icon = Icon::new(IconName::RefreshCw).size(px(16.));
-                                if self.refreshing.is_some() {
-                                    icon.text_color(rgb(0xf2f4fa))
-                                        .with_animation(
-                                            "refresh-spin",
-                                            Animation::new(state::REFRESH_PERIOD).repeat(),
-                                            |icon, phase| {
-                                                icon.transform(Transformation::rotate(percentage(
-                                                    phase,
-                                                )))
-                                            },
-                                        )
-                                        .into_any_element()
-                                } else {
-                                    icon.text_color(rgb(MUTED)).into_any_element()
-                                }
-                            })
-                            .tooltip(refresh_label)
-                            .disabled(
-                                !self.can_refresh
-                                    || self.engine_busy
-                                    || (self.view != View::Containers && self.disk_job.is_some())
-                                    || self.refreshing.is_some(),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-                    ),
-            )
-    }
-
-    fn action_button(&self, item: &Container, action: GroupAction, cx: &Context<Self>) -> Button {
-        let (label, icon, color) = match action {
-            GroupAction::Start => (strings::START, IconName::Play, GREEN),
-            GroupAction::Restart => (strings::RESTART_CONTAINER, IconName::RotateCw, 0xabbad0),
-            GroupAction::Stop => (strings::STOP, IconName::Square, LIGHT_GRAY),
-        };
-        let id = item.id.clone();
-        ghost(label, icon, color)
-            .flex_none()
-            .w(px(24.))
-            .disabled(self.engine_busy)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.run_one(&id, action.into(), cx);
-            }))
-    }
-
-    fn group_actions(&self, group: &[Container], cx: &Context<Self>) -> impl IntoElement + use<> {
-        let mut buttons = row()
-            .id("stack-actions")
-            .flex_none()
-            .ml_auto()
-            .on_click(|_, _, cx| cx.stop_propagation());
-        for (action, label, icon, color) in [
-            (
-                GroupAction::Start,
-                strings::START_STACK,
-                IconName::Play,
-                GREEN,
-            ),
-            (
-                GroupAction::Restart,
-                strings::RESTART_STACK,
-                IconName::RotateCw,
-                LIGHT_GRAY,
-            ),
-            (
-                GroupAction::Stop,
-                strings::STOP_STACK,
-                IconName::Square,
-                LIGHT_GRAY,
-            ),
-        ] {
-            let mut targets = group.iter().filter(|c| action.targets(c)).peekable();
-            if targets.peek().is_none() {
-                continue;
-            }
-            let disabled =
-                self.engine_busy || targets.all(|c| self.pending_actions.contains_key(&c.id));
-            let project = group[0].project.clone();
-            buttons = buttons.child(
-                ghost(label, icon, color)
-                    .disabled(disabled)
-                    .when(disabled, |b| b.opacity(0.4))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.run_group(&project, action, cx);
-                    })),
-            );
-        }
-        buttons
-    }
-
-    fn delete_control(&self, id: &str, cx: &Context<Self>) -> Div {
-        let prune = id.is_empty();
-        let disabled = self.engine_busy
-            || self.connection.is_err()
-            || (self.view != View::Containers && self.disk_job.is_some());
-        let id = id.to_owned();
-        let controls = row().flex_none().justify_end();
-        if self.confirm_delete.as_ref() == Some(&id) {
-            return controls
-                .child(
-                    Button::new("remove")
-                        .ghost()
-                        .small()
-                        .px_1()
-                        .child(div().text_color(rgb(RED)).child(if prune {
-                            strings::PRUNE
-                        } else {
-                            strings::DELETE
-                        }))
-                        .tooltip(strings::CONFIRM_DELETE)
-                        .disabled(disabled)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.confirm_removal(&id, cx);
-                        })),
                 )
-                .child(
-                    Button::new("cancel")
-                        .ghost()
-                        .small()
-                        .px_2()
-                        .label(strings::CLOSE)
-                        .tooltip(strings::CANCEL)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.confirm_delete = None;
-                            cx.notify();
-                        })),
-                );
-        }
-        let button = if prune {
-            let tip = if self.view == View::Images {
-                strings::PRUNE_IMAGES
-            } else {
-                strings::PRUNE_VOLUMES
-            };
-            Button::new("prune")
-                .ghost()
-                .small()
-                .px_1()
-                .label(strings::PRUNE_UNUSED)
-                .tooltip(tip)
-        } else {
-            ghost(strings::REMOVE, IconName::Trash, MUTED)
-        };
-        controls.child(button.disabled(disabled).on_click(cx.listener(
-            move |this, _, window, cx| {
-                cx.stop_propagation();
-                this.confirm_delete = Some(id.clone());
-                this.focus.focus(window, cx);
-                cx.notify();
-            },
-        )))
-    }
-
-    fn info_button(&self, id: &str, cx: &Context<Self>) -> Popover {
-        let open = self.inspecting.as_deref() == Some(id);
-        let id = id.to_owned();
-        let state = cx.weak_entity();
-        Popover::new("inspection")
-            .open(open)
-            .w(px(360.))
-            .bg(rgb(BAR))
-            .trigger(ghost(strings::INSPECT, IconName::Info, MUTED).w(px(24.)))
-            .on_open_change(move |open, _, cx| {
-                cx.stop_propagation();
-                let _ = state.update(cx, |this, cx| this.inspect(&id, *open, cx));
             })
-            .when(open, |popup| popup.child(self.inspection_panel(cx)))
-    }
-
-    fn inspection_panel(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let mut content = column()
-            .id("inspect-content")
-            .max_h(px(340.))
-            .overflow_y_scroll()
-            .gap_1()
-            .font_family("Consolas")
-            .text_size(px(12.))
-            .text_color(rgb(LIGHT_GRAY))
-            .cursor_default()
-            .on_click(|_, _, cx| cx.stop_propagation());
-        let Some(data) = &self.inspection else {
-            return content.child(strings::INSPECTING);
-        };
-        for (title, values, mask_secrets) in [
-            (strings::PORTS, &data.ports, false),
-            (strings::ENVIRONMENT, &data.env, true),
-            (strings::MOUNTS, &data.mounts, false),
-        ] {
-            content = content.child(
-                div()
-                    .flex_none()
-                    .py_1()
-                    .text_color(rgb(MUTED))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            );
-            if values.is_empty() {
-                content = content.child(strings::UNKNOWN);
-            }
-            for (i, value) in values.iter().enumerate() {
-                let line = div().flex_none().w_full();
-                if mask_secrets && let Some(mask) = state::masked_env(value) {
-                    let visible = self.revealed.contains(&i);
-                    content = content.child(
-                        line.id(("secret", i))
-                            .cursor_pointer()
-                            .hover(|d| d.bg(rgb(LINE)))
-                            .child(if visible { value.clone() } else { mask })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                if !this.revealed.remove(&i) {
-                                    this.revealed.insert(i);
-                                }
-                                cx.notify();
-                            })),
-                    );
-                } else {
-                    content = content.child(line.child(value.clone()));
-                }
-            }
-        }
-        content
-    }
-
-    fn item_actions(&self, item: &Container, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let id = item.id.clone();
-        let actions = row()
-            .id("actions")
-            .flex_none()
-            .min_w(px(ACTIONS))
-            .h_full()
-            .justify_end()
-            .cursor_default()
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(24.))
-                    .child(self.info_button(&id, cx)),
-            );
-        if let Some(action) = self.pending_actions.get(&id) {
-            let (label, color) = match action {
-                PendingAction::Starting => (strings::STARTING, GREEN),
-                PendingAction::Stopping => (strings::STOPPING, LIGHT_GRAY),
-                PendingAction::Restarting => (strings::RESTARTING, AMBER),
-                PendingAction::Removing => (strings::REMOVING, RED),
-            };
-            return actions
-                .justify_center()
-                .child(Spinner::new().small().color(rgb(color).into()))
-                .tooltip(move |window, cx| Tooltip::new(label).build(window, cx));
-        }
-        if self.confirm_delete.as_ref() == Some(&id) && !item.running {
-            return actions.child(self.delete_control(&id, cx));
-        }
-        if item.running {
-            actions
-                .child(
-                    ghost(strings::OPEN_SHELL, IconName::SquareTerminal, LIGHT_GRAY)
-                        .flex_none()
-                        .w(px(24.))
+            // Another program owns the engine when there is no distribution to power.
+            .when(self.distro.is_some(), |d| {
+                d.child(
+                    icon_button("engine-power", action, glyph(IconName::Power))
+                        .loading(self.engine_busy)
                         .disabled(self.engine_busy)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.open_shell(&id, cx);
+                            if online && state::running(&this.containers) > 0 {
+                                this.ask(Dialog::StopEngine, cx);
+                            } else {
+                                this.set_engine_power(!online, cx);
+                            }
                         })),
                 )
-                .child(self.action_button(item, GroupAction::Restart, cx))
-                .child(self.action_button(item, GroupAction::Stop, cx))
-        } else {
-            actions
-                .child(self.action_button(item, GroupAction::Start, cx))
-                .child(self.delete_control(&id, cx))
+            })
+    }
+
+    // Shared pieces
+
+    fn banner(&self, cx: &Context<Self>) -> Option<Div> {
+        let p = self.palette();
+        let strip = |text: &str, bg: u32, fg: u32| {
+            row()
+                .flex_none()
+                .gap_3()
+                .pl_4()
+                .pr_2()
+                .min_h(px(40.))
+                .bg(rgb(bg))
+                .text_color(rgb(fg))
+                .child(
+                    grow()
+                        .py_2()
+                        .child(text.chars().take(180).collect::<String>()),
+                )
+        };
+        if let Some(error) = &self.error {
+            return Some(strip(error, p.red_bg, p.red).child(
+                icon_button("dismiss", strings::DISMISS, glyph(IconName::X)).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.error = None;
+                        cx.notify();
+                    },
+                )),
+            ));
         }
+        let (notice, _) = self.notice.as_ref()?;
+        Some(strip(notice, p.selected, p.text))
     }
 
-    fn subtitle(&self, item: &Container) -> Div {
-        row()
-            .min_w_0()
-            .text_size(px(12.))
-            .text_color(rgb(MUTED))
-            .child(div().min_w_0().truncate().child(item.image.clone()))
-            .when_some(item.port, |d, port| {
-                let port_text = strings::port(port);
-                let d = d.child(div().flex_none().px_1().child(strings::SEPARATOR));
-                if item.running && item.public_port == Some(port) {
-                    let url = format!("http://localhost:{port}");
-                    let tip = SharedString::from(strings::open_url(&url));
-                    d.child(
-                        div()
-                            .id("port")
-                            .flex_none()
-                            .cursor_pointer()
-                            .text_color(rgb(0x83b6f8))
-                            .hover(|d| d.underline().text_color(rgb(0xb8d8ff)))
-                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                            .child(port_text)
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                cx.open_url(&url);
-                            }),
-                    )
-                } else {
-                    d.child(div().flex_none().child(port_text))
-                }
-            })
+    fn find(&self, input: &Entity<InputState>) -> Input {
+        let p = self.palette();
+        Input::new(input).h(px(34.)).bg(rgb(p.raise)).prefix(
+            Icon::new(IconName::Search)
+                .size(px(15.))
+                .text_color(rgb(p.muted)),
+        )
     }
 
-    fn item(&self, item: &Container, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let id = item.id.clone();
-        let stats = self.metrics.get(&item.id).filter(|_| item.running);
-        let cpu = stats
-            .and_then(|s| s.cpu)
-            .map_or_else(|| strings::UNKNOWN.into(), strings::cpu_percent);
-        let ram = stats
-            .and_then(|s| s.ram)
-            .map_or_else(|| strings::UNKNOWN.into(), strings::ram);
-        let pending = self.pending_actions.get(&item.id);
-        let status = dot(if item.running { GREEN } else { MUTED }, item.running);
-        row()
-            .id(SharedString::from(id.clone()))
-            .h(px(62.))
-            .flex_none()
-            .pl(px(17.))
-            .pr_3()
-            .border_l(px(3.))
-            .border_color(rgb(PANEL))
-            .when_some(self.selected.get(&id), |d, &color| {
-                d.bg(rgb(0x19232e)).border_color(rgb(color))
+    fn find_items(&self) -> Input {
+        self.find(&self.search).suffix(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(self.palette().muted))
+                .child(strings::SEARCH_KEYS),
+        )
+    }
+
+    fn segment(
+        &self,
+        label: impl Into<SharedString>,
+        active: bool,
+        pick: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let p = self.palette();
+        let label = label.into();
+        pressable(row().id(label.clone()), p)
+            .aria_selected(active)
+            .h_full()
+            .px(px(9.))
+            .rounded(px(5.))
+            .whitespace_nowrap()
+            .text_color(rgb(if active { p.text } else { p.muted }))
+            .hover(|d| d.text_color(rgb(p.text)))
+            .when(active, |d| {
+                d.bg(rgb(p.panel)).font_weight(FontWeight::MEDIUM)
             })
-            .cursor_pointer()
+            .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_logs(&id);
+                pick(this, cx);
                 cx.notify();
             }))
-            .hover(|d| d.bg(rgb(0x202630)))
-            .child(
-                row()
-                    .id("telemetry")
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .gap_3()
-                    .when(self.compact(), |d| {
-                        let details = match item.port {
-                            Some(port) => strings::image_port(&item.image, port),
-                            None => item.image.clone(),
-                        };
-                        let tip = SharedString::from(strings::telemetry(details, &cpu, &ram));
-                        d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    })
-                    .child(if pending.is_some() {
-                        status
-                            .with_animation(
-                                "status-pulse",
-                                Animation::new(std::time::Duration::from_millis(1200)).repeat(),
-                                |dot, phase| {
-                                    dot.opacity(0.6 + 0.25 * (phase * std::f32::consts::TAU).cos())
-                                },
-                            )
-                            .into_any_element()
-                    } else {
-                        status.into_any_element()
-                    })
-                    .child(
-                        column()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(item.name.clone()),
-                            )
-                            .child(self.subtitle(item)),
-                    ),
-            )
-            .when(!self.compact(), |d| {
-                d.child(metric(58., cpu)).child(metric(76., ram))
-            })
-            .child(self.item_actions(item, cx))
     }
 
-    fn log_panel(&self, cx: &Context<Self>) -> Div {
-        let panel = column().flex_1().min_w_0().overflow_hidden().h_full();
-        if self.containers.is_empty() || self.selected.is_empty() {
-            return panel
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .text_color(rgb(MUTED))
-                .child(
-                    Icon::new(IconName::SquareTerminal)
-                        .size(px(28.))
-                        .text_color(rgb(0x586478)),
+    fn refresh_button(&self, cx: &Context<Self>) -> Button {
+        let icon = Icon::new(IconName::RefreshCw).size(px(16.));
+        Button::new("refresh")
+            .ghost()
+            .size(px(28.))
+            .px_0()
+            .accessibility_label(strings::REFRESH)
+            .tooltip(strings::REFRESH)
+            .child(if self.refreshing.is_some() {
+                icon.with_animation(
+                    "refresh-spin",
+                    Animation::new(state::REFRESH_PERIOD).repeat(),
+                    |icon, phase| icon.transform(Transformation::rotate(percentage(phase))),
                 )
-                .child(strings::LOG_HINT);
-        }
-        let (status, color, action, icon) = if self.logs.paused {
-            (strings::PAUSED, AMBER, strings::RESUME, IconName::Play)
-        } else {
-            (strings::LIVE, GREEN, strings::PAUSE, IconName::Pause)
-        };
-        let mut chips = row()
-            .id("chips")
-            .flex_1()
-            .min_w_0()
-            .gap_2()
-            .overflow_x_scroll();
-        for item in &self.containers {
-            let Some(&color) = self.selected.get(&item.id) else {
-                continue;
-            };
-            let id = item.id.clone();
-            chips = chips.child(
-                row()
-                    .flex_none()
-                    .gap_2()
-                    .pl_2()
-                    .pr_1()
-                    .h(px(28.))
-                    .rounded_md()
-                    .bg(rgb(0x20242d))
-                    .border_1()
-                    .border_color(rgb(0x303541))
-                    .child(dot(color, true))
-                    .child(
-                        div()
-                            .text_color(rgb(color))
-                            .max_w(px(160.))
-                            .truncate()
-                            .child(item.name.clone()),
-                    )
-                    .child(
-                        row()
-                            .id(SharedString::from(format!("close-{id}")))
-                            .cursor_pointer()
-                            .justify_center()
-                            .size(px(19.))
-                            .rounded_sm()
-                            .text_color(rgb(MUTED))
-                            .hover(|d| d.bg(rgb(0x383f4c)))
-                            .text_size(px(16.))
-                            .child(strings::CLOSE)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_logs(&id);
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
-        let header = row()
-            .flex_none()
-            .gap_2()
-            .h(px(54.))
-            .px_4()
-            .bg(rgb(PANEL))
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .w_full()
-            .min_w_0()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(chips.w_full()),
+                .into_any_element()
+            } else {
+                icon.into_any_element()
+            })
+            .disabled(
+                !self.can_refresh
+                    || self.engine_busy
+                    || (self.view.is_disk() && self.disk_job.is_some())
+                    || self.refreshing.is_some(),
             )
-            .child(
-                row()
-                    .gap_2()
-                    .flex_none()
-                    .child(
-                        row()
-                            .gap_2()
-                            .flex_none()
-                            .text_size(px(12.))
-                            .text_color(rgb(color))
-                            .child(dot(color, true))
-                            .child(status),
-                    )
-                    .child(
-                        Button::new(action)
-                            .ghost()
-                            .small()
-                            .icon(Icon::new(icon))
-                            .label(action)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.logs.toggle_pause();
-                                cx.notify();
-                                if !this.logs.paused {
-                                    this.scroll.scroll_to_bottom();
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("clear")
-                            .ghost()
-                            .small()
-                            .label(strings::CLEAR)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.logs.clear();
-                                cx.notify();
-                            })),
-                    ),
-            );
-        let mut segments = row()
-            .flex_none()
-            .rounded_md()
-            .p(px(3.))
-            .bg(rgb(0x0d1015))
-            .border_1()
-            .border_color(rgb(LINE));
-        for (title, level, color) in [
-            (strings::ALL, None, 0xe2e7f0),
-            (strings::WARN, Some(Level::Warn), AMBER),
-            (strings::ERROR, Some(Level::Error), RED),
-        ] {
-            segments = segments.child(
-                row()
-                    .id(title)
-                    .justify_center()
-                    .h(px(24.))
-                    .w(px(58.))
-                    .text_size(px(12.))
-                    .cursor_pointer()
-                    .rounded_sm()
-                    .text_color(rgb(MUTED))
-                    .hover(|d| d.bg(rgb(LINE)))
-                    .when(self.logs.filter == level, |d| {
-                        d.bg(rgb(0x2a303b)).text_color(rgb(color))
-                    })
-                    .child(title)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.logs.filter = level;
-                        this.logs.refilter();
-                        this.scroll.scroll_to_bottom();
-                        cx.notify();
-                    })),
-            );
-        }
-        let filters = row()
-            .w_full()
-            .min_w_0()
-            .h(px(54.))
-            .px_4()
-            .gap_4()
-            .flex_none()
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .child(
-                div().flex_1().min_w_0().overflow_hidden().child(
-                    Input::new(&self.log_input)
-                        .w_full()
-                        .min_w_0()
-                        .small()
-                        .prefix(
-                            Icon::new(IconName::Search)
-                                .size(px(14.))
-                                .text_color(rgb(MUTED)),
-                        ),
-                ),
-            )
-            .child(segments);
-        let list = uniform_list(
-            "logs",
-            self.logs.len(),
-            cx.processor(|this, range: std::ops::Range<usize>, _, _| {
-                range
-                    .filter_map(|i| this.logs.at(i).map(|line| (i, line)))
-                    .map(|(i, line)| {
-                        let message = SharedString::from(line.message.clone());
-                        let color = this
-                            .selected
-                            .get(line.id.as_ref())
-                            .copied()
-                            .unwrap_or(MUTED);
-                        let (label, fg, bg) = match line.level {
-                            Level::Info => (strings::LOG_INFO, MUTED, 0x0e1015),
-                            Level::Warn => (strings::LOG_WARN, AMBER, 0x241f17),
-                            Level::Error => (strings::LOG_ERROR, RED, 0x29191f),
-                        };
-                        row()
-                            .w_full()
-                            .h(px(22.))
-                            .px_4()
-                            .gap_3()
-                            .bg(rgb(bg))
-                            .font_family("Consolas")
-                            .text_size(px(12.))
-                            .whitespace_nowrap()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(87.))
-                                    .text_color(rgb(0x808b9e))
-                                    .child(line.time.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(100.))
-                                    .truncate()
-                                    .text_color(rgb(color))
-                                    .child(line.name.to_string()),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(38.))
-                                    .text_color(rgb(fg))
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(message.clone())
-                                    .id(("message", i))
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(message.clone()).build(window, cx)
-                                    }),
-                            )
-                    })
-                    .collect()
-            }),
-        )
-        .track_scroll(&self.scroll)
-        .flex_1()
-        .min_h_0()
-        .w_full();
-        panel.child(header).child(filters).child(list)
+            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
     }
 
-    fn container_list(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let mut list = column()
-            .id("containers")
+    fn empty(&self, text: impl Into<SharedString>) -> Div {
+        div()
+            .px_4()
+            .py_6()
+            .text_center()
+            .text_color(rgb(self.palette().muted))
+            .child(text.into())
+    }
+
+    // The whole pane while there is no engine to talk to
+
+    fn gate(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette();
+        let step = self
+            .install_progress
+            .and_then(|text| strings::INSTALL_STEPS.iter().position(|s| *s == text));
+        let (heading, text) = if step.is_some() {
+            (strings::INSTALLING_ENGINE, strings::INSTALLING_HINT)
+        } else if self.wsl_required {
+            (strings::WSL_MISSING, strings::WSL_REQUIRED)
+        } else if self.can_install {
+            (strings::INSTALL_ENGINE, strings::INSTALL_HINT)
+        } else if self.distro.is_some() {
+            let heading = match self.connection {
+                _ if self.engine_busy => strings::STARTING_ENGINE,
+                Ok(text) | Err(text) => text,
+            };
+            (heading, strings::SAFE_ON_DISK)
+        } else {
+            let (Ok(text) | Err(text)) = self.connection;
+            (text, strings::WAITING)
+        };
+        let fill = match step {
+            Some(step) => (step as f32 + 0.5) / strings::INSTALL_STEPS.len() as f32,
+            None if self.engine_busy => 0.5,
+            None => 0.,
+        };
+        column()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll();
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_8()
+            .text_center()
+            .child(mark(p, 100., fill).mb_2())
+            .child(
+                div()
+                    .text_size(px(20.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(heading),
+            )
+            .child(
+                div()
+                    .max_w(px(420.))
+                    .text_size(px(14.))
+                    .text_color(rgb(p.muted))
+                    .child(text),
+            )
+            .map(|d| {
+                if let Some(step) = step {
+                    return d.child(self.install_steps(step));
+                }
+                let (id, label) = if self.can_install {
+                    ("install-engine", strings::INSTALL)
+                } else if self.distro.is_some() {
+                    ("start-engine", strings::POWER_ON)
+                } else {
+                    return d;
+                };
+                d.child(
+                    button(id, label)
+                        .primary()
+                        .mt_2()
+                        .h(px(38.))
+                        .loading(self.engine_busy)
+                        .disabled(self.engine_busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.can_install {
+                                this.install_engine(cx);
+                            } else {
+                                this.set_engine_power(true, cx);
+                            }
+                        })),
+                )
+            })
+    }
+
+    fn install_steps(&self, current: usize) -> Div {
+        let p = self.palette();
+        column()
+            .mt_2()
+            .gap(px(10.))
+            .children(strings::INSTALL_STEPS.iter().enumerate().map(|(i, step)| {
+                row()
+                    .gap(px(10.))
+                    .text_color(rgb(if i > current { p.muted } else { p.text }))
+                    .child(row().w(px(16.)).justify_center().child(if i < current {
+                        Icon::new(IconName::Check)
+                            .size(px(16.))
+                            .text_color(rgb(p.blue))
+                            .into_any_element()
+                    } else {
+                        let kind = if i == current {
+                            Slot::Busy
+                        } else {
+                            Slot::Empty
+                        };
+                        slot(p, kind, 10.).into_any_element()
+                    }))
+                    .child(step.trim_end_matches('…'))
+            }))
+    }
+
+    // Containers: the list
+
+    fn container_row(&self, item: &Container, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let p = self.palette();
+        let id = item.id.clone();
+        let metrics = self.metrics.get(&id);
+        let pending = self.pending_actions.get(&id).copied();
+        let picked = self.project.is_none() && self.selected.contains_key(&id);
+        let kind = self.slot_of(item);
+        let (detail, color) = match (pending, self.failures.get(&id)) {
+            (Some(action), _) => (strings::doing(action).to_owned(), p.amber),
+            (_, Some((action, _))) => (strings::did_not(*action).to_owned(), p.red),
+            _ => (item.image.clone(), p.muted),
+        };
+        let port = item.port.map(|port| {
+            let text = strings::port(port);
+            if item.running && item.public_port == Some(port) {
+                let url = strings::localhost(port);
+                div()
+                    .id("port")
+                    .cursor_pointer()
+                    .text_color(rgb(p.blue))
+                    .hover(|d| d.underline())
+                    .tooltip(tip(strings::open_url(&url)))
+                    .child(text)
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        cx.open_url(&url);
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .text_color(rgb(p.muted))
+                    .child(text)
+                    .into_any_element()
+            }
+        });
+        let action = if item.running {
+            GroupAction::Stop
+        } else {
+            GroupAction::Start
+        };
+        let (pick, run) = (id.clone(), id.clone());
+        pressable(row().id(SharedString::from(id)), p)
+            .aria_label(item.name.clone())
+            .aria_selected(picked)
+            .group("row")
+            .flex_none()
+            .h(px(48.))
+            .pl(px(37.))
+            .when(picked, |d| d.bg(rgb(p.selected)))
+            .when(!picked, |d| d.hover(|d| d.bg(rgb(p.raise))))
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                this.select(&pick, event.modifiers().control, cx);
+            }))
+            .child(if pending.is_some() {
+                slot(p, kind, 10.)
+                    .with_animation(
+                        "status-pulse",
+                        Animation::new(Duration::from_millis(1200)).repeat(),
+                        |slot, phase| {
+                            slot.opacity(0.6 + 0.25 * (phase * std::f32::consts::TAU).cos())
+                        },
+                    )
+                    .into_any_element()
+            } else {
+                slot(p, kind, 10.).into_any_element()
+            })
+            .child(
+                grow()
+                    .ml(px(11.))
+                    .child(
+                        div()
+                            .id("name")
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .tooltip(tip(item.name.clone()))
+                            .child(item.label().to_owned()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(rgb(color))
+                            .child(detail),
+                    ),
+            )
+            .child(cell(PORT).pl_2().children(port))
+            .child(
+                cell(CPU)
+                    .text_right()
+                    .children(metrics.and_then(|m| m.cpu).map(strings::cpu_percent)),
+            )
+            .child(
+                cell(RAM)
+                    .text_right()
+                    .children(metrics.and_then(|m| m.ram).map(strings::ram)),
+            )
+            .child(
+                row()
+                    .w(px(ACTION))
+                    .flex_none()
+                    .justify_center()
+                    .when(!picked, |d| {
+                        d.invisible().group_hover("row", |d| d.visible())
+                    })
+                    .when(pending.is_none(), |d| {
+                        d.child(
+                            icon_button(
+                                "toggle",
+                                strings::act_on(action, item.label()),
+                                action_icon(action),
+                            )
+                            .disabled(self.engine_busy)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.run_one(&run, action.into(), cx);
+                                },
+                            )),
+                        )
+                    }),
+            )
+    }
+
+    fn project_row(&self, group: &[Container], cx: &Context<Self>) -> impl IntoElement + use<> {
+        let p = self.palette();
+        let name = group[0].project.clone();
+        let loose = name == STANDALONE;
+        let label = if loose { strings::NO_PROJECT } else { &name };
+        let picked = self.project.as_ref() == Some(&name);
+        let collapsed = self.collapsed.contains(&name);
+        let running = state::running(group);
+        let action = if running > 0 {
+            GroupAction::Stop
+        } else {
+            GroupAction::Start
+        };
+        let busy = self.engine_busy
+            || group
+                .iter()
+                .any(|c| self.pending_actions.contains_key(&c.id));
+        let (pick, fold, run) = (name.clone(), name.clone(), name.clone());
+        pressable(row().id(SharedString::from(format!("project-{name}"))), p)
+            .aria_label(label.to_owned())
+            .aria_selected(picked)
+            .group("project")
+            .flex_none()
+            .h(px(38.))
+            .gap_2()
+            .pl(px(9.))
+            .when(picked, |d| d.bg(rgb(p.selected)))
+            .when(!picked, |d| d.hover(|d| d.bg(rgb(p.raise))))
+            .on_click(cx.listener(move |this, _, _, cx| this.select_project(&pick, cx)))
+            .child(
+                icon_button(
+                    "fold",
+                    if collapsed {
+                        strings::EXPAND
+                    } else {
+                        strings::COLLAPSE
+                    },
+                    if collapsed {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronDown
+                    },
+                )
+                .size(px(20.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    state::toggle(&mut this.collapsed, &fold);
+                    cx.notify();
+                })),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(label.to_owned()),
+            )
+            .child(
+                row()
+                    .id("tally")
+                    .flex_none()
+                    .gap(px(3.))
+                    .tooltip(tip(strings::running_of(running, group.len())))
+                    .children(group.iter().map(|c| slot(p, self.slot_of(c), 7.))),
+            )
+            .child(div().flex_1())
+            .when(!loose, |d| {
+                d.child(
+                    row()
+                        .w(px(ACTION))
+                        .flex_none()
+                        .justify_center()
+                        .when(!picked, |d| {
+                            d.invisible().group_hover("project", |d| d.visible())
+                        })
+                        .child(
+                            icon_button(
+                                "toggle",
+                                strings::act_on(action, &name),
+                                action_icon(action),
+                            )
+                            .disabled(busy)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.run_project(&run, action, cx);
+                                },
+                            )),
+                        ),
+                )
+            })
+    }
+
+    fn container_list(&self, width: f32, cx: &Context<Self>) -> Div {
+        let p = self.palette();
+        let mut list = column().pb_3();
         let mut empty = true;
         for group in self.groups() {
             let mut visible = group
@@ -974,268 +835,886 @@ impl State {
                 continue;
             }
             empty = false;
-            let name = group[0].project.clone();
-            let collapsed = self.collapsed.contains(&name);
-            let arrow = if collapsed {
-                IconName::ChevronRight
-            } else {
-                IconName::ChevronDown
-            };
-            list = list.child(
-                row()
-                    .id(SharedString::from(format!("group-{name}")))
-                    .flex_none()
-                    .h(px(36.))
-                    .px_3()
-                    .gap_2()
-                    .bg(rgb(0x1b1f27))
-                    .cursor_pointer()
-                    .hover(|d| d.bg(rgb(LINE)))
-                    .child(Icon::new(arrow).size(px(14.)).text_color(rgb(MUTED)))
-                    .child(
-                        div()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(name.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(rgb(MUTED))
-                            .text_size(px(12.))
-                            .child(strings::running_count(state::running(group), group.len())),
-                    )
-                    .when(name != STANDALONE, |d| {
-                        d.child(self.group_actions(group, cx))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        state::toggle(&mut this.collapsed, &name);
-                        cx.notify();
-                    })),
-            );
-            if !collapsed {
-                list = list.children(visible.map(|item| self.item(item, cx)));
+            list = list.child(self.project_row(group, cx));
+            if !self.collapsed.contains(&group[0].project) {
+                list = list.children(visible.map(|item| self.container_row(item, cx)));
             }
         }
         if empty {
-            let can_start = self.connection.is_err() && self.distro.is_some();
-            let message = if self.wsl_required {
-                strings::WSL_REQUIRED
-            } else if self.can_install {
-                strings::NO_ENGINE
-            } else if can_start {
-                strings::DISCONNECTED
-            } else if self.connection.is_err() {
-                strings::WAITING
-            } else if self.query.is_empty() {
+            list = list.child(self.empty(if self.query.is_empty() {
                 strings::NO_CONTAINERS
             } else {
                 strings::NO_MATCHES
-            };
-            list = list.child(
-                column()
-                    .mt_8()
-                    .items_center()
-                    .gap_3()
-                    .text_center()
-                    .text_color(rgb(MUTED))
-                    .child(message)
-                    .when(self.can_install, |d| {
-                        d.child(
-                            Button::new("install-engine")
-                                .primary()
-                                .label(strings::INSTALL_ENGINE)
-                                .loading(self.engine_busy)
-                                .disabled(self.engine_busy)
-                                .on_click(cx.listener(|this, _, _, cx| this.install_engine(cx))),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .px_2()
-                                .child(self.install_progress.unwrap_or(strings::INSTALL_HINT)),
-                        )
-                    })
-                    .when(can_start, |d| {
-                        d.child(
-                            Button::new("start-engine")
-                                .primary()
-                                .small()
-                                .label(strings::POWER_ON)
-                                .loading(self.engine_busy)
-                                .disabled(self.engine_busy)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.set_engine_power(true, cx)),
-                                ),
-                        )
-                    }),
-            );
+            }));
         }
-        list
-    }
-
-    fn tabs(&self, cx: &Context<Self>) -> Div {
-        let mut tabs = row().gap_2().h(px(28.));
-        for (view, title, icon) in [
-            (View::Containers, strings::CONTAINERS, IconName::Container),
-            (View::Images, strings::IMAGES, IconName::Layers),
-            (View::Volumes, strings::VOLUMES, IconName::HardDrive),
-        ] {
-            let active = self.view == view;
-            let color = if active { 0xf2f4fa } else { MUTED };
-            if !self.compact() && view != View::Containers {
-                tabs = tabs.child(strings::SEPARATOR);
-            }
-            tabs = tabs.child(
+        column()
+            .w(px(width))
+            .flex_none()
+            .h_full()
+            .child(
                 row()
-                    .id(title)
-                    .h_full()
-                    .cursor_pointer()
-                    .text_color(rgb(color))
-                    .hover(|d| d.text_color(rgb(0xf2f4fa)))
-                    .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
-                    .when(self.compact(), |d| {
-                        d.w(px(30.))
-                            .justify_center()
-                            .rounded_md()
-                            .when(active, |d| d.bg(rgb(LINE)))
-                            .child(glyph(icon).size(px(16.)).text_color(rgb(color)))
-                            .tooltip(move |window, cx| Tooltip::new(title).build(window, cx))
-                    })
-                    .when(!self.compact(), |d| d.child(title))
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.switch_view(view, window, cx)),
-                    ),
-            );
-        }
-        tabs
-    }
-
-    fn summary(&self, cx: &Context<Self>) -> Div {
-        let bar = row().text_size(px(12.)).h(px(28.));
-        if self.view == View::Containers {
-            return bar
-                .child(div().flex_1().truncate().child(self.counts()))
-                .when(!self.compact(), |d| {
-                    d.child(metric(30., strings::CPU))
-                        .child(metric(76., strings::RAM))
-                        .child(div().flex_none().w(px(ACTIONS)))
-                });
-        }
-        let (count, kind) = if self.view == View::Images {
-            (
-                self.images.len(),
-                if self.images.len() == 1 {
-                    strings::IMAGE
-                } else {
-                    strings::IMAGE_PLURAL
-                },
+                    .flex_none()
+                    .h(px(56.))
+                    .gap(px(10.))
+                    .pl_4()
+                    .pr_3()
+                    .child(title(strings::CONTAINERS))
+                    .child(
+                        div()
+                            .text_color(rgb(p.muted))
+                            .child(strings::running(state::running(&self.containers))),
+                    )
+                    .child(div().flex_1())
+                    .child(self.refresh_button(cx)),
             )
-        } else {
-            (
-                self.volumes.len(),
-                if self.volumes.len() == 1 {
-                    strings::VOLUME
-                } else {
-                    strings::VOLUME_PLURAL
-                },
+            .child(div().flex_none().pl_4().pr_3().child(self.find_items()))
+            .child(
+                row()
+                    .flex_none()
+                    .h(px(36.))
+                    .pl(px(38.))
+                    .text_size(px(12.))
+                    .text_color(rgb(p.muted))
+                    .child(grow().child(strings::NAME))
+                    .child(cell(PORT).pl_2().child(strings::PORT))
+                    .child(cell(CPU).text_right().child(strings::CPU))
+                    .child(cell(RAM).text_right().child(strings::RAM))
+                    .child(cell(ACTION)),
             )
-        };
-        let summary =
-            if self.connection.is_err() || (count == 0 && self.disk_job == Some(DiskJob::Load)) {
-                strings::UNKNOWN.to_string()
-            } else {
-                let size = size_label(self.disk_size);
-                if self.compact() {
-                    strings::detail(count, size)
-                } else {
-                    strings::disk_count(count, kind, size)
-                }
-            };
-        bar.child(div().flex_1().truncate().child(summary))
-            .when(self.connection.is_ok(), |d| {
-                if self.disk_job == Some(DiskJob::Prune(self.view)) {
-                    d.child(Spinner::new().small().color(rgb(RED).into()))
-                } else {
-                    d.child(self.delete_control("", cx))
-                }
-            })
-    }
-
-    fn disk_row(&self, index: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let (id, label, size, in_use) = if self.view == View::Images {
-            let image = &self.images[index];
-            let name = image
-                .tags
-                .first()
-                .cloned()
-                .unwrap_or_else(|| strings::untagged(image.short_id()));
-            (&image.id, name, Some(image.size), image.in_use)
-        } else {
-            let volume = &self.volumes[index];
-            (
-                &volume.name,
-                volume.name.clone(),
-                volume.size,
-                volume.in_use,
-            )
-        };
-        let removing = matches!(&self.disk_job, Some(DiskJob::Remove(view, key)) if *view == self.view && key == id);
-        let tip = SharedString::from(label.clone());
-        row()
-            .id(SharedString::from(id.clone()))
-            .h(px(48.))
-            .w_full()
-            .pl_3()
-            .pr_2()
-            .gap_2()
-            .hover(|d| d.bg(rgb(0x202630)))
             .child(
                 div()
-                    .id("name")
                     .flex_1()
-                    .truncate()
-                    .child(label)
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+                    .min_h_0()
+                    .child(list.size_full().overflow_y_scrollbar()),
             )
-            .when(in_use, |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .rounded_md()
-                        .px_1()
-                        .py(px(2.))
-                        .bg(rgb(0x21262e))
-                        .text_color(rgb(MUTED))
-                        .text_size(px(11.))
-                        .child(strings::IN_USE),
-                )
-            })
-            .child(metric(66., size_label(size)).text_color(rgb(LIGHT_GRAY)))
-            .when(in_use, |d| d.child(div().w(px(30.)).flex_none()))
-            .when(!in_use, |d| {
-                if removing {
-                    d.child(
-                        row()
-                            .id("removing")
-                            .w(px(30.))
-                            .justify_center()
-                            .flex_none()
-                            .child(Spinner::new().small().color(rgb(RED).into()))
-                            .tooltip(|window, cx| {
-                                Tooltip::new(strings::REMOVING).build(window, cx)
-                            }),
-                    )
-                } else {
-                    d.child(self.delete_control(id, cx))
+    }
+
+    /// Lies over the line between the list and the detail, wider than the line
+    /// so it is easy to grab.
+    fn splitter(&self, list: f32, sidebar: f32, cx: &Context<Self>) -> Stateful<Div> {
+        let p = self.palette();
+        let dragging = cx.active_drag_cursor_style() == Some(CursorStyle::ResizeColumn);
+        div()
+            .id("list-splitter")
+            .group("splitter")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(list - SPLITTER / 2.))
+            .w(px(SPLITTER))
+            .flex()
+            .justify_center()
+            .cursor_col_resize()
+            .child(
+                div()
+                    .w(px(1.))
+                    .h_full()
+                    .group_hover("splitter", |d| d.bg(rgb(p.blue)))
+                    .when(dragging, |d| d.bg(rgb(p.blue))),
+            )
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                if event.click_count() == 2 {
+                    this.list_width = None;
+                    cx.notify();
                 }
+            }))
+            .on_drag(ListDrag, |_, _, _, cx| {
+                cx.stop_propagation();
+                cx.new(|_| EmptyView)
+            })
+            .on_drag_move(
+                cx.listener(move |this, e: &DragMoveEvent<ListDrag>, _, cx| {
+                    let width = Some(state::list_width(f32::from(e.event.position.x) - sidebar));
+                    if this.list_width != width {
+                        this.list_width = width;
+                        cx.notify();
+                    }
+                }),
+            )
+    }
+
+    // Containers: the detail
+
+    fn detail(&self, narrow: bool, cx: &Context<Self>) -> Div {
+        let p = self.palette();
+        let pane = column()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .border_l_1()
+            .border_color(rgb(p.line));
+        let chosen: Vec<_> = self.chosen().collect();
+        let [first, ..] = chosen[..] else {
+            return pane
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .text_color(rgb(p.muted))
+                .child(mark(p, 48., 0.))
+                .child(div().max_w(px(300.)).text_center().child(strings::LOG_HINT));
+        };
+        let single = self.single();
+        let failures = chosen.iter().filter_map(|c| {
+            let (action, message) = self.failures.get(&c.id)?;
+            Some(self.failure(c, *action, message))
+        });
+        let failures: Vec<_> = failures.collect();
+        let bar = row()
+            .flex_none()
+            .min_h(px(40.))
+            .px_4()
+            .border_b_1()
+            .border_color(rgb(p.line));
+        let bar = if single.is_some() {
+            bar.gap_5()
+                .child(self.tab(strings::LOGS, false, cx))
+                .child(self.tab(strings::DETAILS, true, cx))
+        } else {
+            bar.gap(px(6.))
+                .pb_2()
+                .flex_wrap()
+                .children(chosen.iter().map(|c| self.chip(c, cx)))
+        };
+        pane.child(self.detail_header(first, &chosen, single, cx))
+            .children(failures)
+            .child(bar)
+            .map(|d| match single {
+                Some(item) if self.details => d.child(self.container_details(item, cx)),
+                _ => d.child(self.log_bar(narrow, cx)).child(self.log_list(cx)),
             })
     }
 
-    fn disk_list(&self, cx: &Context<Self>) -> AnyElement {
+    fn detail_header(
+        &self,
+        first: &Container,
+        chosen: &[&Container],
+        single: Option<&Container>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let p = self.palette();
+        let running = state::running(chosen.iter().copied());
+        let stopped = chosen.len() - running;
+        let busy = self.engine_busy
+            || chosen
+                .iter()
+                .any(|c| self.pending_actions.contains_key(&c.id));
+        let (heading, status) = match (single, self.project.as_deref()) {
+            (Some(item), _) => (
+                item.label().to_owned(),
+                match self.pending_actions.get(&item.id) {
+                    Some(action) => strings::doing(*action).to_owned(),
+                    None => strings::status(&item.status, &item.image),
+                },
+            ),
+            (None, project) => (
+                match project {
+                    Some(STANDALONE) => strings::NO_PROJECT.into(),
+                    Some(project) => project.into(),
+                    None => strings::containers(chosen.len()),
+                },
+                strings::running_of(running, chosen.len()),
+            ),
+        };
+        let kind = match single {
+            Some(item) => self.slot_of(item),
+            None if busy => Slot::Busy,
+            None if running > 0 => Slot::Running,
+            None => Slot::Empty,
+        };
+        let act = |action: GroupAction, label: String| {
+            button(strings::act(action), label)
+                .icon(action_icon(action).size(px(14.)))
+                .disabled(busy)
+                .on_click(cx.listener(move |this, _, _, cx| this.run_chosen(action, cx)))
+        };
+        let start = match (running, stopped) {
+            (0, _) if self.failures.contains_key(&first.id) && single.is_some() => {
+                strings::TRY_AGAIN.into()
+            }
+            (0, _) => strings::act(GroupAction::Start).into(),
+            (_, 1) => {
+                let item = chosen.iter().find(|c| !c.running).unwrap_or(&chosen[0]);
+                strings::act_on(GroupAction::Start, item.label())
+            }
+            _ => strings::start_stopped(stopped),
+        };
+        row()
+            .flex_none()
+            .h(px(72.))
+            .px_4()
+            .gap_3()
+            .child(
+                grow().child(title(heading).truncate()).child(
+                    row()
+                        .gap_2()
+                        .text_color(rgb(p.muted))
+                        .child(slot(p, kind, 10.))
+                        .child(grow().truncate().child(status)),
+                ),
+            )
+            .child(
+                row()
+                    .flex_none()
+                    .gap(px(6.))
+                    .when(stopped > 0, |d| {
+                        d.child(act(GroupAction::Start, start).when(running == 0, |b| b.primary()))
+                    })
+                    .when_some(single.filter(|c| c.running), |d, item| {
+                        let id = item.id.clone();
+                        d.child(
+                            button("shell", strings::SHELL)
+                                .icon(Icon::new(IconName::SquareTerminal).size(px(14.)))
+                                .tooltip(strings::OPEN_SHELL)
+                                .disabled(busy)
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.open_shell(&id, cx)),
+                                ),
+                        )
+                    })
+                    .when(running > 0, |d| {
+                        d.children(
+                            [GroupAction::Restart, GroupAction::Stop]
+                                .map(|action| act(action, strings::act(action).into())),
+                        )
+                    })
+                    .children(single.map(|item| self.more_menu(item, busy, cx))),
+            )
+    }
+
+    fn more_menu(
+        &self,
+        item: &Container,
+        busy: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let state = cx.weak_entity();
+        let (id, running) = (item.id.clone(), item.running);
+        Button::new("more")
+            .secondary()
+            .size(px(32.))
+            .px_0()
+            .icon(Icon::new(IconName::Ellipsis).size(px(16.)))
+            .accessibility_label(strings::MORE)
+            .tooltip(strings::MORE)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let (copy, delete, state) = (id.clone(), id.clone(), state.clone());
+                menu.min_w(px(220.))
+                    .item(
+                        PopupMenuItem::new(strings::COPY_ID)
+                            .icon(IconName::Copy)
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(if running {
+                            strings::STOP_TO_DELETE
+                        } else {
+                            strings::DELETE_CONTAINER
+                        })
+                        .icon(glyph(IconName::Trash))
+                        .danger()
+                        .disabled(running || busy)
+                        .on_click(move |_, _, cx| {
+                            let _ = state.update(cx, |this, cx| {
+                                this.ask(Dialog::Delete(delete.clone()), cx);
+                            });
+                        }),
+                    )
+            })
+    }
+
+    fn failure(&self, item: &Container, action: PendingAction, message: &str) -> Div {
+        let p = self.palette();
+        let (heading, hint) = if strings::is_port_conflict(message) {
+            (strings::PORT_TAKEN, Some(strings::PORT_TAKEN_HINT))
+        } else {
+            (strings::did_not(action), None)
+        };
+        div()
+            .flex()
+            .flex_none()
+            .gap_3()
+            .mx_4()
+            .mb_3()
+            .px(px(14.))
+            .py_3()
+            .rounded_lg()
+            .bg(rgb(p.red_bg))
+            .child(
+                Icon::new(IconName::TriangleAlert)
+                    .size(px(16.))
+                    .mt(px(1.))
+                    .text_color(rgb(p.red)),
+            )
+            .child(
+                grow()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(strings::detail(item.label(), heading)),
+                    )
+                    .children(hint)
+                    .child(
+                        div()
+                            .font_family(MONO)
+                            .text_size(px(12.))
+                            .text_color(rgb(p.muted))
+                            .child(message.chars().take(400).collect::<String>()),
+                    ),
+            )
+    }
+
+    fn tab(&self, label: &'static str, details: bool, cx: &Context<Self>) -> Stateful<Div> {
+        let p = self.palette();
+        let active = self.details == details;
+        pressable(row().id(label), p)
+            .role(Role::Tab)
+            .aria_selected(active)
+            .h(px(40.))
+            .px(px(2.))
+            .text_color(rgb(if active { p.text } else { p.muted }))
+            .hover(|d| d.text_color(rgb(p.text)))
+            .border_b_2()
+            .when(active, |d| {
+                d.font_weight(FontWeight::MEDIUM)
+                    .border_color(rgb(p.blue))
+                    .border_t_0()
+                    .border_l_0()
+                    .border_r_0()
+            })
+            .child(label)
+            .on_click(cx.listener(move |this, _, _, cx| this.show_details(details, cx)))
+    }
+
+    fn chip(&self, item: &Container, cx: &Context<Self>) -> Stateful<Div> {
+        let p = self.palette();
+        let color = self.selected.get(&item.id).map(|&i| p.series[i]);
+        let id = item.id.clone();
+        pressable(row().id(SharedString::from(format!("chip-{id}"))), p)
+            .aria_label(item.label().to_owned())
+            .aria_toggled(if color.is_some() {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+            .flex_none()
+            .h(px(26.))
+            .px_2()
+            .gap(px(7.))
+            .rounded(px(5.))
+            .map(|d| match color {
+                Some(_) => d.bg(rgb(p.raise)),
+                None => d.text_color(rgb(p.muted)).line_through(),
+            })
+            .hover(|d| d.bg(rgb(p.line)))
+            .tooltip(tip(strings::toggle_logs(item.label(), color.is_some())))
+            .child(
+                div()
+                    .size(px(8.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(rgb(color.unwrap_or(p.edge))),
+            )
+            .child(item.label().to_owned())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_logs(&id);
+                cx.notify();
+            }))
+    }
+
+    fn log_bar(&self, narrow: bool, cx: &Context<Self>) -> Div {
+        let p = self.palette();
+        let paused = self.logs.paused;
+        let (label, icon) = if paused {
+            (strings::RESUME, IconName::Play)
+        } else {
+            (strings::PAUSE, IconName::Pause)
+        };
+        let tool = |id: &'static str, label: &'static str, icon: Icon| {
+            let icon = icon.size(px(14.));
+            if narrow {
+                Button::new(id)
+                    .secondary()
+                    .size(px(32.))
+                    .px_0()
+                    .accessibility_label(label)
+                    .tooltip(label)
+                    .icon(icon)
+            } else {
+                button(id, label).icon(icon)
+            }
+        };
+        let level = |label: String, level: Option<Level>| {
+            self.segment(
+                label,
+                self.logs.filter == level,
+                move |this, _| {
+                    this.logs.filter = level;
+                    this.logs.refilter();
+                    this.scroll.scroll_to_bottom();
+                },
+                cx,
+            )
+        };
+        column()
+            .flex_none()
+            .child(
+                row()
+                    .h(px(52.))
+                    .px_4()
+                    .gap_2()
+                    .child(grow().child(self.find(&self.log_input)))
+                    .child(
+                        segments(p)
+                            .child(level(strings::ALL.into(), None))
+                            .child(level(
+                                strings::warnings(self.logs.count(Level::Warn)),
+                                Some(Level::Warn),
+                            ))
+                            .child(level(
+                                strings::errors(self.logs.count(Level::Error)),
+                                Some(Level::Error),
+                            )),
+                    )
+                    .child(tool("pause", label, Icon::new(icon)).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.logs.toggle_pause();
+                            if !this.logs.paused {
+                                this.scroll.scroll_to_bottom();
+                            }
+                            cx.notify();
+                        },
+                    )))
+                    .child(
+                        tool("clear", strings::CLEAR, glyph(IconName::Eraser)).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.logs.clear();
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .when(paused, |d| {
+                d.child(
+                    div()
+                        .px_4()
+                        .py(px(6.))
+                        .bg(rgb(p.amber_bg))
+                        .text_color(rgb(p.amber))
+                        .child(strings::paused(self.logs.waiting(), PAUSE_LIMIT)),
+                )
+            })
+    }
+
+    fn log_list(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette();
+        let area = div().relative().flex_1().min_h_0().w_full();
+        if self.logs.len() == 0 {
+            return area.child(self.empty(if self.logs.has_lines() {
+                strings::NO_MATCHES
+            } else {
+                strings::NO_LOGS
+            }));
+        }
+        let single = self.single().is_some();
+        area.child(
+            uniform_list(
+                "logs",
+                self.logs.len(),
+                cx.processor(move |this, range: std::ops::Range<usize>, _, _| {
+                    range
+                        .filter_map(|i| this.logs.at(i).map(|line| (i, line)))
+                        .map(|(i, line)| {
+                            let message = SharedString::from(line.message.clone());
+                            let color = this
+                                .selected
+                                .get(line.id.as_ref())
+                                .map_or(p.muted, |&i| p.series[i]);
+                            let level = match line.level {
+                                Level::Info => None,
+                                Level::Warn => Some((strings::LOG_WARN, p.amber, p.amber_bg)),
+                                Level::Error => Some((strings::LOG_ERROR, p.red, p.red_bg)),
+                            };
+                            row()
+                                .id(i)
+                                .w_full()
+                                .h(px(22.))
+                                .px_4()
+                                .gap_3()
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .whitespace_nowrap()
+                                .hover(|d| d.bg(rgb(p.raise)))
+                                .when_some(level, |d, (_, _, bg)| d.bg(rgb(bg)))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(px(88.))
+                                        .text_color(rgb(p.muted))
+                                        .child(line.time.clone()),
+                                )
+                                .when(!single, |d| {
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .w(px(80.))
+                                            .truncate()
+                                            .text_color(rgb(color))
+                                            .child(line.name.to_string()),
+                                    )
+                                })
+                                .when_some(level, |d, (label, fg, _)| {
+                                    d.child(div().flex_none().text_color(rgb(fg)).child(label))
+                                })
+                                .child(
+                                    grow()
+                                        .id("message")
+                                        .truncate()
+                                        .tooltip(tip(message.clone()))
+                                        .child(message),
+                                )
+                        })
+                        .collect()
+                }),
+            )
+            .track_scroll(&self.scroll)
+            .size_full(),
+        )
+        .vertical_scrollbar(&self.scroll)
+    }
+
+    fn container_details(&self, item: &Container, cx: &Context<Self>) -> Div {
+        let p = self.palette();
+        let section = |heading: &'static str, none: &'static str, rows: Vec<Div>| {
+            column()
+                .flex_none()
+                .child(
+                    div()
+                        .mb_1()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(heading),
+                )
+                .when(rows.is_empty(), |d| {
+                    d.child(div().text_color(rgb(p.muted)).child(none))
+                })
+                .children(rows)
+        };
+        let entry = |key: &str, value: &str| {
+            div()
+                .flex()
+                .flex_none()
+                .gap_3()
+                .py(px(7.))
+                .border_b_1()
+                .border_color(rgb(p.line))
+                .child(
+                    div()
+                        .w(relative(0.38))
+                        .flex_none()
+                        .font_family(MONO)
+                        .text_size(px(12.))
+                        .text_color(rgb(p.muted))
+                        .child(key.to_owned()),
+                )
+                .child(
+                    grow()
+                        .font_family(MONO)
+                        .text_size(px(12.))
+                        .child(value.to_owned()),
+                )
+        };
+        let mut content = column()
+            .gap(px(26.))
+            .px_4()
+            .pt(px(18.))
+            .pb_6()
+            .child(section(
+                strings::CONTAINER,
+                strings::UNKNOWN,
+                vec![
+                    entry(strings::NAME, &item.name),
+                    entry(strings::IMAGE, &item.image),
+                ],
+            ));
+        if let Some(data) = &self.inspection {
+            let link = |id: SharedString, label: &'static str| {
+                pressable(div().id(id), p)
+                    .flex_none()
+                    .px_1()
+                    .rounded_sm()
+                    .text_color(rgb(p.blue))
+                    .hover(|d| d.underline())
+                    .child(label)
+            };
+            let ports = data.ports.iter().map(|(host, private)| {
+                let port = host.rsplit(':').next().and_then(|n| n.parse::<u16>().ok());
+                entry(host, private).when_some(
+                    port.filter(|_| private.ends_with("/tcp")),
+                    |d, port| {
+                        let url = strings::localhost(port);
+                        d.child(
+                            link(format!("open-{port}").into(), strings::OPEN)
+                                .tooltip(tip(strings::open_url(&url)))
+                                .on_click(move |_, _, cx| cx.open_url(&url)),
+                        )
+                    },
+                )
+            });
+            let env = data.env.iter().enumerate().map(|(i, line)| {
+                let (key, value) = line.split_once('=').unwrap_or((line, ""));
+                if !state::is_secret(key, value) {
+                    return entry(key, value);
+                }
+                let shown = self.revealed.contains(&i);
+                let (value, label) = if shown {
+                    (value, strings::HIDE)
+                } else {
+                    (strings::MASKED_VALUE, strings::SHOW)
+                };
+                entry(key, value).child(
+                    link(format!("secret-{i}").into(), label)
+                        .aria_label(strings::reveal(label, key))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.revealed.remove(&i) {
+                                this.revealed.insert(i);
+                            }
+                            cx.notify();
+                        })),
+                )
+            });
+            let mounts = data.mounts.iter().map(|(from, to)| entry(from, to));
+            content = content
+                .child(section(strings::PORTS, strings::NO_PORTS, ports.collect()))
+                .child(section(
+                    strings::ENVIRONMENT,
+                    strings::NO_ENVIRONMENT,
+                    env.collect(),
+                ))
+                .child(section(
+                    strings::MOUNTS,
+                    strings::NO_MOUNTS,
+                    mounts.collect(),
+                ));
+        } else {
+            content = content.child(div().text_color(rgb(p.muted)).child(
+                if self.inspecting.is_some() {
+                    strings::LOADING
+                } else {
+                    strings::INSPECT_FAILED
+                },
+            ));
+        }
+        div()
+            .flex_1()
+            .min_h_0()
+            .child(content.size_full().overflow_y_scrollbar())
+    }
+
+    // Images and volumes
+
+    fn disk_row_data(&self, index: usize) -> Option<DiskRow<'_>> {
+        Some(if self.view == View::Images {
+            let image = self.images.get(index)?;
+            DiskRow {
+                id: &image.id,
+                label: image
+                    .tags
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| strings::untagged(image.short_id())),
+                size: Some(image.size),
+                in_use: image.in_use,
+                used_by: &image.used_by,
+            }
+        } else {
+            let volume = self.volumes.get(index)?;
+            DiskRow {
+                id: &volume.name,
+                label: volume.name.clone(),
+                size: volume.size,
+                in_use: volume.in_use,
+                used_by: &volume.used_by,
+            }
+        })
+    }
+
+    /// What "Delete unused" would take: any unused volume, or any image that is
+    /// neither used nor tagged.
+    fn prunable(&self) -> Vec<DiskRow<'_>> {
+        let count = if self.view == View::Images {
+            self.images.len()
+        } else {
+            self.volumes.len()
+        };
+        (0..count)
+            .filter(|&i| self.view != View::Images || self.images[i].tags.is_empty())
+            .filter_map(|i| self.disk_row_data(i))
+            .filter(|row| !row.in_use)
+            .collect()
+    }
+
+    fn disk_columns() -> [Div; 4] {
+        [
+            div().w(relative(0.42)).min_w_0().pl_5().pr_2(),
+            grow().pr_2(),
+            cell(100.).text_right(),
+            cell(60.).flex().justify_center(),
+        ]
+    }
+
+    fn disk_row(&self, index: usize, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let p = self.palette();
+        let item = self.disk_row_data(index)?;
+        let id = item.id.to_owned();
+        let removing = matches!(&self.disk_job, Some(DiskJob::Remove(view, key)) if *view == self.view && *key == id);
+        let kind = match (removing, item.in_use) {
+            (true, _) => Slot::Busy,
+            (_, true) => Slot::Running,
+            _ => Slot::Empty,
+        };
+        let used_by = match (item.in_use, item.used_by) {
+            (false, _) => strings::NOTHING,
+            (true, "") => strings::IN_USE,
+            (true, names) => names,
+        }
+        .to_owned();
+        let label = SharedString::from(item.label);
+        let [name, user, size, action] = Self::disk_columns();
+        Some(
+            row()
+                .id(SharedString::from(id.clone()))
+                .h(px(48.))
+                .w_full()
+                .border_b_1()
+                .border_color(rgb(p.line))
+                .hover(|d| d.bg(rgb(p.raise)))
+                .child(
+                    name.child(
+                        row().gap(px(11.)).child(slot(p, kind, 10.)).child(
+                            grow()
+                                .id("name")
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .tooltip(tip(label.clone()))
+                                .child(label.clone()),
+                        ),
+                    ),
+                )
+                .child(
+                    user.child(
+                        div()
+                            .id("used-by")
+                            .truncate()
+                            .text_color(rgb(if item.in_use { p.text } else { p.muted }))
+                            .tooltip(tip(used_by.clone()))
+                            .child(used_by),
+                    ),
+                )
+                .child(size.child(size_label(item.size)))
+                .child(action.when(!item.in_use, |d| {
+                    d.child(if removing {
+                        Spinner::new()
+                            .small()
+                            .color(rgb(p.red).into())
+                            .into_any_element()
+                    } else {
+                        icon_button("delete", strings::delete(&label), glyph(IconName::Trash))
+                            .disabled(self.engine_busy || self.disk_job.is_some())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.ask(Dialog::Delete(id.clone()), cx);
+                            }))
+                            .into_any_element()
+                    })
+                })),
+        )
+    }
+
+    fn disk(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette();
         let images = self.view == View::Images;
-        if self.disk_indices.is_empty() {
-            let message = if self.disk_job.is_some() {
+        let (heading, count, prune) = if images {
+            (strings::IMAGES, self.images.len(), strings::PRUNE_IMAGES)
+        } else {
+            (strings::VOLUMES, self.volumes.len(), strings::PRUNE_VOLUMES)
+        };
+        let loading = count == 0 && self.disk_job == Some(DiskJob::Load);
+        let pruning = self.disk_job == Some(DiskJob::Prune(self.view));
+        let total = size_label(self.disk_usage.map(|(used, free)| used + free));
+        let header = row()
+            .flex_none()
+            .h(px(56.))
+            .gap(px(10.))
+            .pl_5()
+            .pr_4()
+            .child(title(heading))
+            .when(!loading, |d| {
+                d.child(
+                    div()
+                        .text_color(rgb(p.muted))
+                        .child(strings::disk_total(total, count, images)),
+                )
+            })
+            .child(div().flex_1())
+            .child(self.refresh_button(cx))
+            .child(
+                button("prune", prune)
+                    .icon(glyph(IconName::Trash).size(px(14.)))
+                    .loading(pruning)
+                    .disabled(
+                        self.engine_busy || self.disk_job.is_some() || self.prunable().is_empty(),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.ask(Dialog::Prune, cx))),
+            );
+        let tools = row()
+            .flex_none()
+            .gap_6()
+            .px_5()
+            .pb(px(14.))
+            .child(div().w(px(340.)).min_w(px(180.)).child(self.find_items()))
+            .child(div().flex_1())
+            .children(self.disk_usage.filter(|_| count > 0).map(|(used, free)| {
+                let share = used as f32 / (used + free).max(1) as f32;
+                column()
+                    .w(px(300.))
+                    .gap(px(6.))
+                    .child(
+                        row()
+                            .h(px(6.))
+                            .rounded(px(2.))
+                            .overflow_hidden()
+                            .bg(rgb(p.edge))
+                            .child(div().h_full().w(relative(share)).bg(rgb(p.blue))),
+                    )
+                    .child(
+                        row()
+                            .justify_between()
+                            .text_size(px(12.))
+                            .child(strings::used(size_text(used)))
+                            .child(
+                                div()
+                                    .text_color(rgb(p.muted))
+                                    .child(strings::unused(size_text(free))),
+                            ),
+                    )
+            }));
+        let [name, user, size, action] = Self::disk_columns();
+        let columns = row()
+            .flex_none()
+            .h(px(32.))
+            .text_size(px(12.))
+            .text_color(rgb(p.muted))
+            .border_b_1()
+            .border_color(rgb(p.line))
+            .child(name.child(strings::NAME))
+            .child(user.child(strings::USED_BY))
+            .child(size.child(strings::SIZE))
+            .child(action);
+        let list = if self.disk_indices.is_empty() {
+            self.empty(if self.disk_job.is_some() {
                 strings::LOADING
             } else if !self.query.is_empty() {
                 strings::NO_MATCHES
@@ -1243,144 +1722,370 @@ impl State {
                 strings::NO_IMAGES
             } else {
                 strings::NO_VOLUMES
-            };
-            return div()
-                .mt_8()
-                .text_center()
-                .text_color(rgb(MUTED))
-                .child(message)
-                .into_any_element();
-        }
-        uniform_list(
-            if images { "images" } else { "volumes" },
-            self.disk_indices.len(),
-            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                range
-                    .map(|i| this.disk_row(this.disk_indices[i], cx))
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .w_full()
-        .flex_1()
-        .min_h_0()
-        .into_any_element()
+            })
+            .into_any_element()
+        } else {
+            uniform_list(
+                heading,
+                self.disk_indices.len(),
+                cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .filter_map(|i| this.disk_row(this.disk_indices[i], cx))
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .size_full()
+            .into_any_element()
+        };
+        column()
+            .flex_1()
+            .min_h_0()
+            .child(header)
+            .child(tools)
+            .child(columns)
+            .child(div().flex_1().min_h_0().child(list))
     }
 
-    fn sidebar(&self, cx: &Context<Self>) -> Div {
-        let message = self
-            .error
+    // Settings
+
+    fn settings_view(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette();
+        let group = |heading: &'static str| {
+            column().flex_none().gap(px(14.)).child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(heading),
+            )
+        };
+        let line = |label: &str, note: Option<String>| {
+            row().gap_4().child(
+                grow()
+                    .child(label.to_owned())
+                    .children(note.map(|note| div().text_color(rgb(p.muted)).child(note))),
+            )
+        };
+        let theme = |label: &'static str, light: bool| {
+            self.segment(
+                label,
+                self.settings.light == light,
+                move |this, cx| this.set_light(light, cx),
+                cx,
+            )
+        };
+        let own_engine = self
+            .distro
             .as_ref()
-            .map(|s| (RED, s))
-            .or_else(|| self.notice.as_ref().map(|(s, _)| (GREEN, s)));
-        column()
-            .w(px(self.sidebar_width))
-            .overflow_hidden()
-            .h_full()
-            .flex_none()
-            .bg(rgb(PANEL))
+            .is_some_and(|distro| distro.eq_ignore_ascii_case(ENGINE));
+        let idle = matches!(self.updater, UpdateState::Idle | UpdateState::Message(_));
+        let updates = group(strings::UPDATES)
+            .child(line(strings::VERSION, Some(self.update_note())).child(self.update_button(cx)))
             .child(
-                column()
-                    .justify_center()
-                    .gap_1()
-                    .flex_none()
-                    .h(px(76.))
-                    .pl_4()
-                    .pr_3()
-                    .text_color(rgb(MUTED))
-                    .child(self.tabs(cx))
-                    .child(self.summary(cx)),
+                line(strings::AUTO_UPDATE, Some(strings::AUTO_UPDATE_HINT.into())).child(
+                    Switch::new("auto-update")
+                        .checked(self.settings.auto_update)
+                        .accessibility_label(strings::AUTO_UPDATE)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_updates(cx))),
+                ),
             )
-            .when_some(message, |d, (color, text)| {
+            .when(self.has_previous, |d| {
                 d.child(
-                    div()
-                        .px_4()
-                        .py_2()
-                        .text_size(px(12.))
-                        .text_color(rgb(color))
-                        .child(text.chars().take(180).collect::<String>()),
+                    line(
+                        strings::PREVIOUS_VERSION,
+                        Some(strings::RESTART_WARNING.into()),
+                    )
+                    .child(
+                        button("restore", strings::RESTORE_ASK)
+                            .disabled(!idle)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.updater = UpdateState::Confirm(None);
+                                cx.notify();
+                            })),
+                    ),
                 )
-            })
-            .child(
-                if self.view == View::Containers || self.connection.is_err() {
-                    self.container_list(cx).into_any_element()
-                } else {
-                    self.disk_list(cx)
-                },
+            });
+        let engine = own_engine.then(|| {
+            group(strings::ENGINE).child(
+                line(ENGINE, Some(strings::OWN_ENGINE.into())).child(
+                    button("open-folder", strings::OPEN_FOLDER)
+                        .icon(Icon::new(IconName::Folder).size(px(14.)))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx))),
+                ),
             )
+        });
+        let content = column()
+            .max_w(px(660.))
+            .gap(px(32.))
+            .px_5()
+            .pt_2()
+            .pb_8()
+            .child(
+                group(strings::APPEARANCE).child(
+                    line(strings::THEME, None).child(
+                        segments(p)
+                            .child(theme(strings::DARK, false))
+                            .child(theme(strings::LIGHT, true)),
+                    ),
+                ),
+            )
+            .child(updates)
+            .children(engine);
+        column()
+            .flex_1()
+            .min_h_0()
+            .child(
+                row()
+                    .flex_none()
+                    .h(px(56.))
+                    .px_5()
+                    .child(title(strings::SETTINGS)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(content.size_full().overflow_y_scrollbar()),
+            )
+    }
+
+    fn update_note(&self) -> String {
+        match &self.updater {
+            UpdateState::Idle => strings::UPDATE_SOURCE.into(),
+            UpdateState::Checking => strings::CHECKING.into(),
+            UpdateState::Minor(release) => strings::minor_update(release.tag()),
+            UpdateState::Downloading => strings::DOWNLOADING.into(),
+            UpdateState::Ready(_) | UpdateState::Confirm(Some(_)) => strings::READY.into(),
+            UpdateState::Confirm(None) | UpdateState::Installing => strings::INSTALLING.into(),
+            UpdateState::Message(text) => text.clone(),
+        }
+    }
+
+    fn update_button(&self, cx: &Context<Self>) -> Button {
+        let (label, primary) = match &self.updater {
+            UpdateState::Minor(_) => (strings::DOWNLOAD, true),
+            UpdateState::Ready(_) => (strings::INSTALL_UPDATE, true),
+            _ => (strings::CHECK_UPDATES, false),
+        };
+        let busy = matches!(
+            self.updater,
+            UpdateState::Checking | UpdateState::Downloading | UpdateState::Installing
+        );
+        button("update", label)
+            .when(primary, |b| b.primary())
+            .loading(busy)
+            .disabled(busy)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if primary {
+                    this.confirm_update(cx);
+                } else {
+                    this.check_updates(false, cx);
+                }
+            }))
+    }
+
+    // Dialogs
+
+    fn dialog(&self, cx: &Context<Self>) -> Option<Div> {
+        if !self.is_asking() {
+            return None;
+        }
+        let p = self.palette();
+        let images = self.view == View::Images;
+        let mut items = Vec::new();
+        let (heading, text, confirm) = match &self.dialog {
+            None => (
+                strings::RESTART_ASK.to_owned(),
+                strings::RESTART_WARNING,
+                strings::RESTART.to_owned(),
+            ),
+            Some(Dialog::StopEngine) => (
+                strings::STOP_ENGINE_ASK.into(),
+                strings::STOP_ENGINE_HINT,
+                strings::POWER_OFF.into(),
+            ),
+            Some(Dialog::Delete(id)) if self.view == View::Containers => {
+                let item = self.containers.iter().find(|c| c.id == *id)?;
+                (
+                    strings::delete_ask(item.label()),
+                    strings::DELETE_CONTAINER_HINT,
+                    strings::DELETE.into(),
+                )
+            }
+            Some(Dialog::Delete(id)) => {
+                items = (0..self.images.len().max(self.volumes.len()))
+                    .filter_map(|i| self.disk_row_data(i))
+                    .filter(|row| row.id == id)
+                    .collect();
+                if images {
+                    (
+                        strings::DELETE_IMAGE_ASK.into(),
+                        strings::DELETE_IMAGE_HINT,
+                        strings::DELETE.into(),
+                    )
+                } else {
+                    (
+                        strings::DELETE_VOLUME_ASK.into(),
+                        strings::DELETE_VOLUME_HINT,
+                        strings::DELETE.into(),
+                    )
+                }
+            }
+            Some(Dialog::Prune) => {
+                items = self.prunable();
+                (
+                    strings::prune_ask(items.len(), images),
+                    if images {
+                        strings::PRUNE_IMAGES_HINT
+                    } else {
+                        strings::PRUNE_VOLUMES_HINT
+                    },
+                    strings::delete_count(items.len()),
+                )
+            }
+        };
+        let list = column()
+            .px_3()
+            .py(px(6.))
+            .children(items.iter().map(|row_| {
+                row()
+                    .flex_none()
+                    .gap_4()
+                    .py(px(5.))
+                    .child(grow().truncate().child(row_.label.clone()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(p.muted))
+                            .child(size_label(row_.size)),
+                    )
+            }));
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_5()
+                .bg(rgba(p.shade))
+                .occlude()
+                .child(
+                    column()
+                        .id("dialog")
+                        .role(Role::AlertDialog)
+                        .aria_label(heading.clone())
+                        .w(px(440.))
+                        .gap(px(14.))
+                        .p(px(22.))
+                        .rounded(px(10.))
+                        .bg(rgb(p.panel))
+                        .border_1()
+                        .border_color(rgb(p.edge))
+                        .child(title(heading))
+                        .child(div().text_color(rgb(p.muted)).child(text))
+                        .when(!items.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .id("dialog-items")
+                                    .max_h(px(220.))
+                                    .overflow_y_scroll()
+                                    .rounded_md()
+                                    .bg(rgb(p.raise))
+                                    .child(list),
+                            )
+                        })
+                        .child(
+                            row()
+                                .justify_end()
+                                .gap_2()
+                                .mt(px(6.))
+                                .child(
+                                    button("cancel", strings::CANCEL)
+                                        .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                                )
+                                .child(
+                                    button("confirm", confirm)
+                                        .danger()
+                                        .on_click(cx.listener(|this, _, _, cx| this.confirm(cx))),
+                                ),
+                        )
+                        .focus_trap("dialog-trap", &self.dialog_focus),
+                ),
+        )
     }
 }
 
-impl gpui_kit::Render for crate::state::State {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        column()
-            .size_full()
-            .bg(rgb(0x0e1015))
-            .text_color(rgb(0xe2e7f0))
-            .text_size(px(13.))
-            .track_focus(&self.focus)
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && this.confirm_delete.take().is_some() {
-                    cx.notify();
-                    cx.stop_propagation();
-                    window.prevent_default();
-                } else if event.keystroke.modifiers.control && event.keystroke.key == "k" {
-                    this.search.update(cx, |input, cx| input.focus(window, cx));
-                    cx.stop_propagation();
-                    window.prevent_default();
-                }
-            }))
-            .child(self.toolbar(cx))
-            .when_some(self.update_prompt(cx), |d, prompt| d.child(prompt))
-            .child(
+impl gpui_kit::Render for State {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(px(REM));
+        // Keep the keyboard inside an open dialog, and give it back on close.
+        let asking = self.is_asking();
+        if asking != self.dialog_focus.contains_focused(window, cx) {
+            let target = if asking {
+                &self.dialog_focus
+            } else {
+                &self.focus
+            };
+            target.focus(window, cx);
+        }
+        let p = self.palette();
+        let narrow = window.viewport_size().width <= px(NARROW);
+        let sidebar = if narrow { RAIL } else { SIDEBAR };
+        let content = match self.view {
+            View::Settings => self.settings_view(cx),
+            _ if self.connection.is_err() => self.gate(cx),
+            View::Containers => {
+                let width = self.list_width.unwrap_or(if narrow { 356. } else { 432. });
                 row()
                     .flex_1()
                     .min_h_0()
-                    .child(self.sidebar(cx))
-                    .child(
-                        div()
-                            .id("sidebar-splitter")
-                            .group("splitter")
-                            .w(px(SPLITTER))
-                            .flex_none()
-                            .h_full()
-                            .flex()
-                            .justify_center()
-                            .cursor_col_resize()
-                            .child(
-                                div()
-                                    .w(px(1.))
-                                    .h_full()
-                                    .group_hover("splitter", |d| d.bg(rgb(0x849dc0)))
-                                    .when(
-                                        cx.active_drag_cursor_style()
-                                            == Some(CursorStyle::ResizeColumn),
-                                        |d| d.bg(rgb(0x849dc0)),
-                                    ),
-                            )
-                            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                                if event.click_count() == 2 {
-                                    this.sidebar_width = state::DEFAULT_SIDEBAR_WIDTH;
-                                    cx.notify();
-                                }
-                            }))
-                            .on_drag(SidebarDrag, |_, _, _, cx| {
-                                cx.stop_propagation();
-                                cx.new(|_| EmptyView)
-                            })
-                            .on_drag_move(cx.listener(
-                                |this, e: &DragMoveEvent<SidebarDrag>, _, cx| {
-                                    let width = state::sidebar_width(
-                                        f32::from(e.event.position.x) - SPLITTER / 2.,
-                                    );
-                                    if this.sidebar_width != width {
-                                        this.sidebar_width = width;
-                                        cx.notify();
-                                    }
-                                },
-                            )),
-                    )
-                    .child(self.log_panel(cx)),
+                    .relative()
+                    .child(self.container_list(width, cx))
+                    .child(self.detail(narrow, cx))
+                    .child(self.splitter(width, sidebar, cx))
+            }
+            View::Images | View::Volumes => self.disk(cx),
+        };
+        row()
+            .size_full()
+            .relative()
+            .bg(rgb(p.shell))
+            .text_color(rgb(p.text))
+            .font_family(SANS)
+            .text_size(px(13.))
+            .line_height(relative(1.4))
+            .track_focus(&self.focus)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                if key.key == "escape" && this.is_asking() {
+                    this.cancel(cx);
+                } else if key.modifiers.control
+                    && key.key == "k"
+                    && this.connection.is_ok()
+                    && this.view != View::Settings
+                    && !this.is_asking()
+                {
+                    this.search.update(cx, |input, cx| input.focus(window, cx));
+                } else {
+                    return;
+                }
+                cx.stop_propagation();
+                window.prevent_default();
+            }))
+            .child(self.sidebar(narrow, cx))
+            .child(
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(rgb(p.panel))
+                    .border_l_1()
+                    .border_color(rgb(p.line))
+                    .child(content)
+                    // Below the content, so a notice never moves what is under the pointer.
+                    .children(self.banner(cx)),
             )
+            .children(self.dialog(cx))
     }
 }
 

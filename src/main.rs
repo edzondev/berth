@@ -5,14 +5,12 @@ mod consts;
 mod docker;
 mod state;
 mod strings;
+mod theme;
 mod timestamp;
 mod ui;
 mod update;
 
-use gpui_kit::{
-    component::{Theme, ThemeMode},
-    *,
-};
+use gpui_kit::*;
 use std::{fs, io::Write, panic};
 
 fn log_failure(message: impl std::fmt::Display) {
@@ -68,7 +66,9 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
+            if let Err(error) = theme::load_fonts(cx) {
+                log_failure(format_args!("fonts: {error}"));
+            }
             let shutdown = receive.clone();
             cx.on_app_quit(move |_| {
                 shutdown.close();

@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     io,
     pin::Pin,
     sync::Arc,
@@ -133,6 +133,7 @@ pub struct ImageRow {
     pub size: u64,
     pub created: i64,
     pub in_use: bool,
+    pub used_by: String,
 }
 
 impl ImageRow {
@@ -142,17 +143,19 @@ impl ImageRow {
     }
 }
 
+#[derive(Default)]
 pub struct VolumeRow {
     pub name: String,
     pub size: Option<u64>,
     pub in_use: bool,
+    pub used_by: String,
 }
 
 pub struct Inspection {
     pub id: String,
-    pub ports: Vec<String>,
+    pub ports: Vec<(String, String)>,
     pub env: Vec<String>,
-    pub mounts: Vec<String>,
+    pub mounts: Vec<(String, String)>,
 }
 
 fn inspection(id: String, data: ContainerInspectResponse) -> Inspection {
@@ -164,7 +167,7 @@ fn inspection(id: String, data: ContainerInspectResponse) -> Inspection {
     {
         let bindings = bindings.unwrap_or_default();
         if bindings.is_empty() {
-            ports.push(private);
+            ports.push((strings::NOT_PUBLISHED.into(), private));
             continue;
         }
         for binding in bindings {
@@ -174,7 +177,7 @@ fn inspection(id: String, data: ContainerInspectResponse) -> Inspection {
                 Some(ip) => ip.to_owned(),
             };
             let public = binding.host_port.as_deref().unwrap_or(strings::UNKNOWN);
-            ports.push(strings::port_binding(host, public, &private));
+            ports.push((format!("{host}:{public}"), private.clone()));
         }
     }
     ports.sort();
@@ -195,7 +198,7 @@ fn inspection(id: String, data: ContainerInspectResponse) -> Inspection {
             } else {
                 strings::READ_ONLY
             };
-            strings::mount(source, target, mode)
+            (source, strings::mount(target, mode))
         })
         .collect();
     Inspection {
@@ -208,8 +211,8 @@ fn inspection(id: String, data: ContainerInspectResponse) -> Inspection {
 
 #[derive(Default)]
 struct References {
-    images: HashSet<String>,
-    volumes: HashSet<String>,
+    images: HashMap<String, Vec<String>>,
+    volumes: HashMap<String, Vec<String>>,
 }
 
 impl References {
@@ -217,23 +220,34 @@ impl References {
         self.images.clear();
         self.volumes.clear();
         for item in items {
+            let user = container_name(item);
             if let Some(id) = &item.image_id {
-                self.images.insert(id.clone());
+                self.images
+                    .entry(id.clone())
+                    .or_default()
+                    .push(user.clone());
             }
-            for mount in item.mounts.iter().flatten() {
-                if let Some(name) = &mount.name {
-                    self.volumes.insert(name.clone());
-                }
+            for name in item.mounts.iter().flatten().filter_map(|m| m.name.as_ref()) {
+                self.volumes
+                    .entry(name.clone())
+                    .or_default()
+                    .push(user.clone());
             }
         }
     }
 
     fn mark(&self, images: &mut [ImageRow], volumes: &mut [VolumeRow]) {
         for image in images {
-            image.in_use |= self.images.contains(&image.id);
+            if let Some(users) = self.images.get(&image.id) {
+                image.in_use = true;
+                image.used_by = users.join(", ");
+            }
         }
         for volume in volumes {
-            volume.in_use |= self.volumes.contains(&volume.name);
+            if let Some(users) = self.volumes.get(&volume.name) {
+                volume.in_use = true;
+                volume.used_by = users.join(", ");
+            }
         }
     }
 }
@@ -284,6 +298,7 @@ async fn load_disk(client: &Docker) -> Result<Disk, Error> {
                         .get("Containers")
                         .and_then(|v| v.as_u64())
                         .is_some_and(|n| n > 0),
+                    ..Default::default()
                 })
             })
             .collect()
@@ -298,6 +313,7 @@ async fn load_disk(client: &Docker) -> Result<Disk, Error> {
                 size: item.size.max(0) as u64,
                 created: item.created,
                 in_use: item.containers > 0,
+                ..Default::default()
             })
             .collect()
     };
@@ -316,6 +332,7 @@ async fn load_disk(client: &Docker) -> Result<Disk, Error> {
                         .get("RefCount")
                         .and_then(|v| v.as_u64())
                         .is_some_and(|n| n > 0),
+                    ..Default::default()
                 })
             })
             .collect()
@@ -328,8 +345,7 @@ async fn load_disk(client: &Docker) -> Result<Disk, Error> {
             .into_iter()
             .map(|v| VolumeRow {
                 name: v.name,
-                size: None,
-                in_use: false,
+                ..Default::default()
             })
             .collect()
     };
@@ -453,16 +469,44 @@ pub struct Container {
     pub public_port: Option<u16>,
     pub project: String,
     pub running: bool,
+    pub status: String,
 }
 
-fn container(item: ContainerSummary) -> Option<Container> {
-    let id = item.id?;
-    let name = item
-        .names
+impl Container {
+    /// Compose names containers `project-service-1`. The interface groups them
+    /// by project already, so `service` is enough. Replicas keep their number.
+    pub fn label(&self) -> &str {
+        self.name
+            .strip_prefix(&self.project)
+            .and_then(|name| name.strip_prefix(['-', '_']))
+            .map(|name| name.strip_suffix("-1").unwrap_or(name))
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.name)
+    }
+}
+
+fn container_name(item: &ContainerSummary) -> String {
+    item.names
         .as_ref()
         .and_then(|names| names.first())
         .map(|s| s.trim_start_matches('/').to_owned())
-        .unwrap_or_else(|| id.chars().take(12).collect());
+        .unwrap_or_else(|| item.id.iter().flat_map(|id| id.chars()).take(12).collect())
+}
+
+// Docker appends an age ("Up 2 hours") that goes stale: Berth lists containers
+// on events, not on a timer. Keep only the part that stays true.
+fn status(state: Option<ContainerSummaryStateEnum>, text: &str) -> String {
+    match (state, text.split_once(')')) {
+        (Some(ContainerSummaryStateEnum::RUNNING), _) => strings::RUNNING.into(),
+        (Some(ContainerSummaryStateEnum::EXITED), Some((exit, _))) => format!("{exit})"),
+        (Some(state), _) => state.to_string(),
+        (None, _) => strings::UNKNOWN.into(),
+    }
+}
+
+fn container(item: ContainerSummary) -> Option<Container> {
+    let name = container_name(&item);
+    let id = item.id?;
     let ports = item.ports.unwrap_or_default();
     let public_port = ports.iter().find_map(|p| p.public_port);
     let port = public_port.or_else(|| ports.first().map(|p| p.private_port));
@@ -479,6 +523,7 @@ fn container(item: ContainerSummary) -> Option<Container> {
         public_port,
         image: item.image.unwrap_or_default(),
         running: item.state == Some(ContainerSummaryStateEnum::RUNNING),
+        status: status(item.state, item.status.as_deref().unwrap_or_default()),
     })
 }
 
@@ -1283,6 +1328,7 @@ mod tests {
     fn stopped_containers_protect_images_and_named_volumes() {
         let mut refs = References::default();
         refs.update(&[ContainerSummary {
+            names: Some(vec!["/api".into()]),
             state: Some(ContainerSummaryStateEnum::EXITED),
             image_id: Some("sha256:abc".into()),
             mounts: Some(vec![bollard::models::MountPoint {
@@ -1300,12 +1346,44 @@ mod tests {
         ];
         let mut volumes = [VolumeRow {
             name: "data".into(),
-            size: None,
-            in_use: false,
+            ..Default::default()
         }];
         refs.mark(&mut images, &mut volumes);
         assert!(images[0].in_use && volumes[0].in_use);
+        assert_eq!([&images[0].used_by, &volumes[0].used_by], ["api", "api"]);
         assert!(!images[1].in_use);
+    }
+
+    #[test]
+    fn label_drops_the_project_and_the_first_replica() {
+        for (project, name, expected) in [
+            ("shop", "shop-web-1", "web"),
+            ("shop", "shop-web-2", "web-2"),
+            ("shop", "shop-web-11", "web-11"),
+            ("shop", "shop-web-1-1", "web-1"),
+            ("shop", "postgres", "postgres"),
+            ("shop", "shopping", "shopping"),
+            (STANDALONE, "mailpit-1", "mailpit-1"),
+        ] {
+            let item = Container {
+                name: name.into(),
+                project: project.into(),
+                ..Default::default()
+            };
+            assert_eq!(item.label(), expected);
+        }
+    }
+
+    #[test]
+    fn status_keeps_the_exit_code_and_drops_the_age() {
+        use ContainerSummaryStateEnum::{EXITED, PAUSED, RUNNING};
+        for (state, text, expected) in [
+            (RUNNING, "Up 2 hours (healthy)", "Running"),
+            (EXITED, "Exited (137) 3 minutes ago", "Exited (137)"),
+            (PAUSED, "Up 2 hours (Paused)", "paused"),
+        ] {
+            assert_eq!(status(Some(state), text), expected);
+        }
     }
 
     #[test]
