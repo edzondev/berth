@@ -24,8 +24,9 @@ use bollard::{
     },
     query_parameters::{
         DataUsageOptions, EventsOptions, ListContainersOptions, ListImagesOptions,
-        ListVolumesOptions, LogsOptions, PruneImagesOptions, PruneVolumesOptions,
-        RemoveContainerOptions, RemoveImageOptions, RemoveVolumeOptions, StatsOptions,
+        ListVolumesOptions, LogsOptions, PruneBuildOptions, PruneImagesOptions,
+        PruneVolumesOptions, RemoveContainerOptions, RemoveImageOptions, RemoveVolumeOptions,
+        StatsOptions,
     },
 };
 use futures_util::{StreamExt, TryFutureExt, stream};
@@ -82,6 +83,7 @@ pub enum Command {
     InstallEngine,
     StartEngine,
     StopEngine,
+    ShrinkDisk,
     StatsVisible(bool),
     Refresh,
     LoadDisk,
@@ -89,6 +91,7 @@ pub enum Command {
     RemoveVolume(String),
     PruneImages,
     PruneVolumes,
+    ClearBuildCache,
     Inspect(String),
     Start(String),
     Stop(String),
@@ -118,6 +121,7 @@ pub enum Event {
     DiskUpdated {
         images: Vec<ImageRow>,
         volumes: Vec<VolumeRow>,
+        build_cache: u64,
     },
     DiskFreed {
         reclaimed: u64,
@@ -133,6 +137,18 @@ pub enum Event {
     LogsBatch(Vec<RawLogLine>),
     StatsUpdated(HashMap<String, Metrics>),
     ActionError(String, String),
+}
+
+impl Event {
+    fn offline(reason: &'static str, distro: Option<String>) -> Self {
+        Self::ConnectionChanged {
+            status: Err(reason),
+            distro,
+            can_install: false,
+            can_refresh: true,
+            wsl_required: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -265,6 +281,8 @@ impl References {
 struct Totals {
     images: u64,
     volumes: Option<u64>,
+    /// Bytes that clearing the build cache would free.
+    build_cache: u64,
 }
 
 struct Disk {
@@ -369,6 +387,10 @@ async fn load_disk(client: &Docker) -> Result<Disk, Error> {
             .total_size
             .and_then(|n| n.try_into().ok())
             .or_else(|| volumes.iter().map(|v| v.size).sum()),
+        build_cache: usage
+            .build_cache_usage
+            .and_then(|cache| cache.reclaimable?.try_into().ok())
+            .unwrap_or_default(),
     };
     Ok(Disk {
         images,
@@ -420,10 +442,18 @@ async fn disk_action(
             };
             client.prune_volumes(Some(options)).await?.space_reclaimed
         }
+        Command::ClearBuildCache => {
+            let options = PruneBuildOptions {
+                all: Some(true),
+                ..Default::default()
+            };
+            client.prune_build(Some(options)).await?;
+            None
+        }
         _ => unreachable!(),
     };
-    // DELETE has no SpaceReclaimed field. Compare daemon totals to avoid
-    // counting shared image layers as freed space.
+    // DELETE has no SpaceReclaimed field, and the build cache's includes layers that images
+    // keep. Compare daemon totals to avoid counting shared image layers as freed space.
     let disk = load_disk(client).await?;
     let reclaimed = match command {
         Command::RemoveImage(_) => Some(before.images.saturating_sub(disk.totals.images)),
@@ -431,6 +461,9 @@ async fn disk_action(
             .volumes
             .zip(disk.totals.volumes)
             .map(|(old, new)| old.saturating_sub(new)),
+        Command::ClearBuildCache => {
+            Some(before.build_cache.saturating_sub(disk.totals.build_cache))
+        }
         Command::PruneImages | Command::PruneVolumes => {
             Some(pruned.unwrap_or_default().max(0) as u64)
         }
@@ -440,7 +473,11 @@ async fn disk_action(
 }
 
 async fn resource_action(client: Docker, command: Command, before: Totals) -> Completed {
-    let limit = Duration::from_secs(60);
+    // The engine stops clearing the cache if the request ends.
+    let limit = Duration::from_secs(match command {
+        Command::ClearBuildCache => 600,
+        _ => 60,
+    });
     let client = client.with_timeout(limit);
     let expired = strings::DOCKER_TIMEOUT;
     if let Command::Inspect(id) = command {
@@ -744,13 +781,7 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
             command = session(client, commands, events).await;
             if command.is_none() {
                 let _ = events
-                    .send(Event::ConnectionChanged {
-                        status: Err(strings::ENGINE_TIMEOUT),
-                        distro,
-                        can_install: false,
-                        can_refresh: true,
-                        wsl_required: false,
-                    })
+                    .send(Event::offline(strings::ENGINE_TIMEOUT, distro))
                     .await;
             } else if distro.is_none() {
                 power_result = Some(Event::EngineFinished(Some(strings::EXTERNAL_ENGINE.into())));
@@ -767,7 +798,7 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
                     continue;
                 }
                 result = commands.recv() => match result {
-                    Ok(command @ (Command::StartEngine | Command::StopEngine | Command::InstallEngine)) => command,
+                    Ok(command @ (Command::StartEngine | Command::StopEngine | Command::ShrinkDisk | Command::InstallEngine)) => command,
                     Ok(Command::Refresh) => {
                         retry = INITIAL_RETRY;
                         if let Err(error) = bridge.discover().await {
@@ -800,19 +831,25 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
         {
             eprintln!("Berth: {error}");
         }
+        if matches!(command, Command::ShrinkDisk) {
+            let _ = events
+                .send(Event::offline(strings::SHRINKING, bridge.distro()))
+                .await;
+            let result = bridge.shrink_disk().await;
+            if let Ok(reclaimed) = result {
+                let _ = events.send(Event::DiskFreed { reclaimed }).await;
+            }
+            powered_off = false;
+            power_result = Some(Event::EngineFinished(result.err()));
+            continue;
+        }
         let start = matches!(command, Command::StartEngine);
         let result = bridge.power(start).await;
         powered_off = !start && result.is_ok();
         if !start && result.is_err() {
             // Reset subscriptions before the new session even if dockerd refused to stop.
             let _ = events
-                .send(Event::ConnectionChanged {
-                    status: Err(strings::RECONNECTING),
-                    distro: bridge.distro(),
-                    can_install: false,
-                    can_refresh: true,
-                    wsl_required: false,
-                })
+                .send(Event::offline(strings::RECONNECTING, bridge.distro()))
                 .await;
         }
         power_result = Some(Event::EngineFinished(result.err()));
@@ -1083,7 +1120,7 @@ async fn session(
             }
             command = commands.recv() => match command {
                 Err(_) => return None,
-                Ok(command @ (Command::StartEngine | Command::StopEngine)) => return Some(command),
+                Ok(command @ (Command::StartEngine | Command::StopEngine | Command::ShrinkDisk)) => return Some(command),
                 Ok(Command::InstallEngine) => {
                     let _ = events.send(Event::EngineFinished(Some(strings::CONNECTED.into()))).await;
                 }
@@ -1096,7 +1133,7 @@ async fn session(
                     }
                 }
                 Ok(Command::LoadDisk) => disk_requested = true,
-                Ok(cmd @ (Command::RemoveImage(_) | Command::RemoveVolume(_) | Command::PruneImages | Command::PruneVolumes | Command::Inspect(_))) => {
+                Ok(cmd @ (Command::RemoveImage(_) | Command::RemoveVolume(_) | Command::PruneImages | Command::PruneVolumes | Command::ClearBuildCache | Command::Inspect(_))) => {
                     actions.spawn(resource_action(client.clone(), cmd, totals));
                 }
                 Ok(Command::SubscribeLogs { id, name }) => streams.subscribe(&client, id, name, &tx, None),
@@ -1139,7 +1176,7 @@ async fn session(
                     Completed::Disk(mut disk, reclaimed) => {
                         totals = disk.totals;
                         references.mark(&mut disk.images, &mut disk.volumes);
-                        let _ = events.send(Event::DiskUpdated { images: disk.images, volumes: disk.volumes }).await;
+                        let _ = events.send(Event::DiskUpdated { images: disk.images, volumes: disk.volumes, build_cache: totals.build_cache }).await;
                         if let Some(reclaimed) = reclaimed {
                             let _ = events.send(Event::DiskFreed { reclaimed }).await;
                         }
@@ -1465,7 +1502,7 @@ mod tests {
                 let body = if request.contains("/system/df") {
                     requests.send("df").await.unwrap();
                     assert!(request.contains("verbose=true"));
-                    r#"{"ImageUsage":{"Items":[{"Id":"sha256:1","Size":23}]},"VolumeUsage":{"Items":[{"Name":"db","UsageData":{"Size":42,"RefCount":1}},{"Name":"temp","UsageData":{"Size":-1}}]}}"#
+                    r#"{"ImageUsage":{"Items":[{"Id":"sha256:1","Size":23}]},"VolumeUsage":{"Items":[{"Name":"db","UsageData":{"Size":42,"RefCount":1}},{"Name":"temp","UsageData":{"Size":-1}}]},"BuildCacheUsage":{"TotalSize":9,"Reclaimable":7}}"#
                 } else {
                     assert!(request.contains("/containers/json"));
                     requests.send("list").await.unwrap();
@@ -1541,13 +1578,19 @@ mod tests {
             assert!(calls.is_empty());
             tx.send(Command::LoadDisk).await.expect("load");
             while let Ok(event) = rx.recv().await {
-                if let Event::DiskUpdated { images, volumes } = event {
+                if let Event::DiskUpdated {
+                    images,
+                    volumes,
+                    build_cache,
+                } = event
+                {
                     assert_eq!(calls.recv().await.unwrap(), "df");
                     assert!(calls.is_empty());
                     assert_eq!(images[0].size, 23);
                     assert_eq!(volumes[0].size, Some(42));
                     assert!(volumes[0].in_use);
                     assert_eq!(volumes[1].size, None);
+                    assert_eq!(build_cache, 7);
                     return;
                 }
             }

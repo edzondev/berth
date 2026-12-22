@@ -43,8 +43,10 @@ impl View {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Dialog {
     StopEngine,
+    ShrinkDisk,
     Delete(String),
     Prune,
+    ClearBuildCache,
 }
 
 #[derive(PartialEq, Eq)]
@@ -52,6 +54,7 @@ pub enum DiskJob {
     Load,
     Remove(View, String),
     Prune(View),
+    ClearBuildCache,
 }
 
 pub fn is_secret(key: &str, value: &str) -> bool {
@@ -298,6 +301,8 @@ pub struct State {
     window_visible: bool,
     pub images: Vec<ImageRow>,
     pub volumes: Vec<VolumeRow>,
+    /// Bytes that clearing the build cache would free.
+    pub build_cache: u64,
     pub disk_indices: Vec<usize>,
     /// Bytes in use and bytes no container uses, unless the engine cannot tell.
     pub disk_usage: Option<(u64, u64)>,
@@ -407,6 +412,7 @@ impl State {
             window_visible: window.is_visible(),
             images: Vec::new(),
             volumes: Vec::new(),
+            build_cache: 0,
             disk_indices: Vec::new(),
             disk_usage: None,
             disk_job: None,
@@ -572,7 +578,7 @@ impl State {
     }
 
     pub fn set_engine_power(&mut self, start: bool, cx: &mut Context<Self>) {
-        if self.engine_busy || self.distro.is_none() || start == self.connection.is_ok() {
+        if start == self.connection.is_ok() {
             return;
         }
         let command = if start {
@@ -580,6 +586,13 @@ impl State {
         } else {
             Command::StopEngine
         };
+        self.run_engine(command, cx);
+    }
+
+    fn run_engine(&mut self, command: Command, cx: &mut Context<Self>) {
+        if self.engine_busy || self.distro.is_none() {
+            return;
+        }
         if self.commands.try_send(command).is_ok() {
             self.engine_busy = true;
             self.error = None;
@@ -720,20 +733,21 @@ impl State {
     pub fn confirm(&mut self, cx: &mut Context<Self>) {
         match self.dialog.take() {
             Some(Dialog::StopEngine) => self.set_engine_power(false, cx),
+            Some(Dialog::ShrinkDisk) => self.run_engine(Command::ShrinkDisk, cx),
             Some(Dialog::Delete(id)) if self.view == View::Containers => {
                 self.run_one(&id, PendingAction::Removing, cx);
             }
             Some(Dialog::Delete(id)) => self.clean_disk(Some(id), cx),
             Some(Dialog::Prune) => self.clean_disk(None, cx),
+            Some(Dialog::ClearBuildCache) => {
+                self.run_disk(Command::ClearBuildCache, DiskJob::ClearBuildCache, cx);
+            }
             None => self.confirm_update(cx),
         }
         cx.notify();
     }
 
     fn clean_disk(&mut self, id: Option<String>, cx: &mut Context<Self>) {
-        if self.engine_busy || self.disk_job.is_some() {
-            return;
-        }
         let (command, job) = match (self.view, id) {
             (View::Images, None) => (Command::PruneImages, DiskJob::Prune(self.view)),
             (View::Volumes, None) => (Command::PruneVolumes, DiskJob::Prune(self.view)),
@@ -749,6 +763,13 @@ impl State {
             }
             _ => return,
         };
+        self.run_disk(command, job, cx);
+    }
+
+    fn run_disk(&mut self, command: Command, job: DiskJob, cx: &mut Context<Self>) {
+        if self.engine_busy || self.disk_job.is_some() {
+            return;
+        }
         self.notice = None;
         self.error = None;
         if self.commands.try_send(command).is_ok() {
@@ -789,7 +810,7 @@ impl State {
 
     fn show_freed(&mut self, bytes: Option<u64>, cx: &mut Context<Self>) {
         let message = match bytes {
-            Some(bytes) => strings::freed(bytes as f64 / 1_000_000.),
+            Some(bytes) => strings::freed(strings::size_text(bytes)),
             None => strings::SPACE_UNKNOWN.into(),
         };
         let start = Instant::now();
@@ -981,10 +1002,10 @@ impl State {
             Event::EngineFinished(error) => {
                 self.install_progress = None;
                 self.engine_busy = false;
-                self.error = error;
                 if self.view.is_disk() && self.connection.is_ok() {
                     self.refresh(cx);
                 }
+                self.error = error;
             }
             Event::ConnectionChanged {
                 status,
@@ -1006,6 +1027,7 @@ impl State {
                     self.close_inspection();
                     self.images.clear();
                     self.volumes.clear();
+                    self.build_cache = 0;
                     self.filter_disk();
                     self.disk_job = None;
                     self.notice = None;
@@ -1084,7 +1106,11 @@ impl State {
                     let _ = self.commands.try_send(Command::Inspect(id.clone()));
                 }
             }
-            Event::DiskUpdated { images, volumes } => {
+            Event::DiskUpdated {
+                images,
+                volumes,
+                build_cache,
+            } => {
                 if let Some(DiskJob::Remove(View::Volumes, name)) = &self.disk_job
                     && self
                         .volumes
@@ -1103,6 +1129,7 @@ impl State {
                 self.disk_job = None;
                 self.images = images;
                 self.volumes = volumes;
+                self.build_cache = build_cache;
                 self.filter_disk();
                 if self.view.is_disk() {
                     self.dialog.take_if(|d| *d != Dialog::StopEngine);

@@ -1,16 +1,14 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    pin::Pin,
     process::Stdio,
     ptr::null_mut,
-    task::{Context, Poll, ready},
     time::Duration,
 };
 
 use tokio::{
-    io::{AsyncRead, ReadBuf, copy_bidirectional, join, split},
-    net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
+    io::{AsyncReadExt, AsyncWriteExt, copy, split},
+    net::windows::named_pipe::{ClientOptions, NamedPipeServer, PipeMode, ServerOptions},
     process::{Child, Command},
     sync::oneshot,
     task::{JoinHandle, JoinSet},
@@ -31,35 +29,48 @@ use windows_sys::Win32::{
 };
 
 use crate::consts::{
-    ALPINE_SHA, ALPINE_URL, COMPOSE_SHA, COMPOSE_URL, CREATE_NO_WINDOW, DOCKER_SHA, DOCKER_URL,
-    DOCKERD, WSL_LIST_TIMEOUT, WSL_RUNNING,
+    ALPINE_SHA, ALPINE_URL, BUILDX_SHA, BUILDX_URL, COMPOSE_SHA, COMPOSE_URL, CREATE_NO_WINDOW,
+    DOCKER_SHA, DOCKER_URL, DOCKERD, WSL_LIST_TIMEOUT, WSL_RUNNING,
 };
 
-use crate::strings::{self, WSL_REQUIRED};
+use crate::{
+    requests,
+    strings::{self, WSL_REQUIRED},
+};
 
 pub const PIPE: &str = r"\\.\pipe\docker_engine";
 pub const ENGINE: &str = "berth-engine";
+const BUILDX: &str = "docker-buildx.exe";
 const ALPINE_PATH: &str =
     "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin;";
 const PROBE: &str = "grep -qi wsl2 /proc/sys/kernel/osrelease && command -v dockerd && (command -v socat || command -v python3)";
 const START: &str = "systemctl start docker 2>/dev/null || service docker start";
 const STOP: &str = "systemctl stop docker 2>/dev/null || service docker stop";
 
+// A client can end its input and still wait for the answer, and wsl.exe only exits with
+// its Linux process. One socat waits half a second after either end closes: it cuts the
+// answer and delays every "docker run". With one process per direction, only dd decides.
+// Alpine's cat would lock the output while it waits for more, so WSL could not read it.
 // -u and read1 keep short requests and long-lived log frames flowing immediately.
 const RELAY: &str = r#"if command -v socat >/dev/null; then
-    exec socat STDIO UNIX-CONNECT:/var/run/docker.sock
+    exec 3<&0 4>&1
+    exec socat UNIX-CONNECT:/var/run/docker.sock 'EXEC:sh -c \"socat -u 3 1\,shut-down 4>&- 2>/dev/null & exec dd bs=64k >&4 3<&-\",nofork'
 fi
 exec python3 -u -c '
 import select, socket, sys
 src, dst = sys.stdin.buffer, sys.stdout.buffer
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
     sock.connect("/var/run/docker.sock")
+    inputs = [src, sock]
     while True:
-        ready, _, _ = select.select([src, sock], [], [])
+        ready, _, _ = select.select(inputs, [], [])
         if src in ready:
             data = src.read1(65536)
-            if not data: break
-            sock.sendall(data)
+            if data:
+                sock.sendall(data)
+            else:
+                sock.shutdown(socket.SHUT_WR)
+                inputs.remove(src)
         if sock in ready:
             data = sock.recv(65536)
             if not data: break
@@ -182,9 +193,16 @@ fn folder(key: &str) -> io::Result<PathBuf> {
 
 async fn checked(cmd: &mut Command) -> io::Result<String> {
     let program = cmd.as_std().get_program().to_string_lossy().into_owned();
-    let out = timeout(Duration::from_secs(600), cmd.output())
+    timeout(Duration::from_secs(600), run(cmd))
         .await
-        .map_err(|_| io::Error::other(strings::timed_out(&program)))?
+        .map_err(|_| io::Error::other(strings::timed_out(program)))?
+}
+
+async fn run(cmd: &mut Command) -> io::Result<String> {
+    let program = cmd.as_std().get_program().to_string_lossy().into_owned();
+    let out = cmd
+        .output()
+        .await
         .map_err(|e| io::Error::other(strings::detail(program, e)))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
@@ -294,10 +312,14 @@ async fn add_to_path(bin: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn plugins() -> io::Result<PathBuf> {
+    Ok(folder("USERPROFILE")?.join(r".docker\cli-plugins"))
+}
+
 async fn install_cli(root: &Path) -> io::Result<()> {
     let bin = root.join("bin");
     let cache = root.join("cache");
-    let plugins = folder("USERPROFILE")?.join(r".docker\cli-plugins");
+    let plugins = plugins()?;
     fs::create_dir_all(&bin)?;
     fs::create_dir_all(&plugins)?;
     if !bin.join("docker.exe").is_file() {
@@ -314,11 +336,25 @@ async fn install_cli(root: &Path) -> io::Result<()> {
         .await?;
         fs::rename(cache.join("docker.exe"), bin.join("docker.exe"))?;
     }
-    let compose = plugins.join("docker-compose.exe");
-    if !compose.is_file() {
-        download(COMPOSE_URL, COMPOSE_SHA, &compose).await?;
+    for (name, url, sha) in [
+        ("docker-compose.exe", COMPOSE_URL, COMPOSE_SHA),
+        (BUILDX, BUILDX_URL, BUILDX_SHA),
+    ] {
+        let plugin = plugins.join(name);
+        if !plugin.is_file() {
+            download(url, sha, &plugin).await?;
+        }
     }
     add_to_path(&bin).await
+}
+
+/// Berth 0.1.2 and earlier installed docker.exe without buildx.
+async fn add_buildx() -> io::Result<()> {
+    let root = home()?;
+    if !root.join("bin/docker.exe").is_file() || plugins()?.join(BUILDX).is_file() {
+        return Ok(());
+    }
+    install_cli(&root).await
 }
 
 async fn install_packages() -> io::Result<()> {
@@ -395,44 +431,34 @@ async fn install_engine(progress: impl Fn(&'static str)) -> Result<(), String> {
     result.map_err(|err| install_error(step, err))
 }
 
-
-// Neither a Windows pipe nor Tokio's ChildStdin supports half-close. End the
-// whole copy on the first EOF, including when a client abandons a log stream.
-struct EndOnEof<R>(R);
-
-impl<R: AsyncRead + Unpin> AsyncRead for EndOnEof<R> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let before = buf.remaining();
-        ready!(Pin::new(&mut self.0).poll_read(cx, buf))?;
-        if before != 0 && before == buf.remaining() {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        Poll::Ready(Ok(()))
-    }
-}
-
-async fn relay(pipe: NamedPipeServer, distro: String) -> io::Result<()> {
-    let mut child = shell(&distro, RELAY)
+async fn relay(pipe: NamedPipeServer, mut command: Command, own_engine: bool) -> io::Result<()> {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
-    let stdin = child
+    let mut stdin = child
         .stdin
         .take()
         .ok_or_else(|| io::Error::other("stdin"))?;
-    let stdout = child
+    let mut stdout = child
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("stdout"))?;
-    let (read, write) = split(pipe);
-    let mut client = join(EndOnEof(read), write);
-    let mut socket = join(EndOnEof(stdout), stdin);
-    let _ = copy_bidirectional(&mut client, &mut socket).await;
-    drop(socket);
+    let (mut client, mut answer) = split(pipe);
+    let input = async {
+        // The engine may close before it reads everything. Its answer still has to arrive.
+        let _ = requests::forward(&mut client, &mut stdin, own_engine).await;
+        let _ = stdin.shutdown().await;
+        // "docker exec -i" ends its input with an empty message, which may still be unread,
+        // and waits for the answer. The pipe of a client that left reads as empty every time.
+        for _ in 0..2 {
+            while matches!(client.read(&mut [0; 1024]).await, Ok(1..)) {}
+        }
+    };
+    tokio::select! {
+        _ = input => {},
+        _ = copy(&mut stdout, &mut answer) => {},
+    }
     child.kill().await
 }
 
@@ -555,6 +581,8 @@ fn instance(name: &str, first: bool) -> io::Result<NamedPipeServer> {
         let pipe = ServerOptions::new()
             .first_pipe_instance(first)
             .reject_remote_clients(true)
+            // Docker clients can only end their input in this mode.
+            .pipe_mode(PipeMode::Message)
             .create_with_security_attributes_raw(name, (&raw mut attrs).cast());
         if !LocalFree(descriptor).is_null() {
             return Err(io::Error::last_os_error());
@@ -564,6 +592,7 @@ fn instance(name: &str, first: bool) -> io::Result<NamedPipeServer> {
 }
 
 async fn listen(mut pipe: NamedPipeServer, distro: String, mut stop: oneshot::Receiver<()>) {
+    let own_engine = distro.eq_ignore_ascii_case(ENGINE);
     let mut clients = JoinSet::new();
     loop {
         tokio::select! {
@@ -572,7 +601,7 @@ async fn listen(mut pipe: NamedPipeServer, distro: String, mut stop: oneshot::Re
             result = pipe.connect() => {
                 if result.is_err() { break; }
                 let Ok(next) = instance(PIPE, false) else { break };
-                clients.spawn(relay(pipe, distro.clone()));
+                clients.spawn(relay(pipe, shell(&distro, RELAY), own_engine));
                 pipe = next;
             }
         }
@@ -789,6 +818,9 @@ impl Bridge {
                             Ok(Err(e)) => eprintln!("Berth: docker context: {e}"),
                             Err(_) => eprintln!("Berth: docker context timed out"),
                         }
+                        if let Err(error) = add_buildx().await {
+                            eprintln!("Berth: buildx: {error}");
+                        }
                     });
                 }
             }
@@ -876,6 +908,27 @@ impl Bridge {
         }
     }
 
+    /// Gives Windows the space that the engine no longer uses, and returns how much.
+    pub async fn shrink_disk(&mut self) -> Result<u64, String> {
+        let size = || -> io::Result<u64> {
+            Ok(fs::metadata(home()?.join("wsl").join(ENGINE).join("ext4.vhdx"))?.len())
+        };
+        // Without a distribution this does nothing. Versions that cannot do it name the
+        // option they do not know, in any language.
+        if let Err(error) = checked(wsl().args(["--manage", "--compact"])).await
+            && error.to_string().contains("--")
+        {
+            return Err(strings::WSL_OUTDATED.into());
+        }
+        let before = size().unwrap_or_default();
+        self.power(false).await?;
+        // WSL cannot cancel this and keeps the engine locked until it ends, so do not limit it.
+        let result = run(wsl().args(["--manage", ENGINE, "--compact"])).await;
+        self.power(true).await?;
+        result.map_err(strings::shrink_failed)?;
+        Ok(before.saturating_sub(size().unwrap_or(before)))
+    }
+
     pub async fn power(&mut self, start: bool) -> Result<(), String> {
         let name = self.distro().ok_or(strings::WSL_ENGINE_MISSING)?;
         if !start {
@@ -911,6 +964,58 @@ mod tests {
         let _pipe = instance(&name, true)?;
         let client = ClientOptions::new().open(&name)?;
         assert!(handle_owner_trusted(&client)?);
+        Ok(())
+    }
+
+    /// Runs `command` behind a pipe and returns what its client gets.
+    async fn relayed(
+        name: &str,
+        command: Command,
+        client: impl FnOnce(fs::File) -> io::Result<String> + Send + 'static,
+    ) -> io::Result<String> {
+        let name = format!(r"\\.\pipe\berth-{name}-{}", std::process::id());
+        let pipe = instance(&name, true)?;
+        let client = tokio::task::spawn_blocking(move || {
+            client(fs::OpenOptions::new().read(true).write(true).open(name)?)
+        });
+        pipe.connect().await?;
+        timeout(Duration::from_secs(20), relay(pipe, command, true)).await??;
+        client.await?
+    }
+
+    #[tokio::test]
+    async fn answers_after_the_client_ends_its_input() -> io::Result<()> {
+        use std::io::{Read, Write};
+
+        // sort.exe only answers once its input ends.
+        let sort = silent(system32().join("sort.exe"));
+        let answer = relayed("input-test", sort, |mut pipe| {
+            pipe.write_all(b"POST /containers/a/attach HTTP/1.1\r\n\r\n")?;
+            pipe.write_all(b"b\r\na\r\n")?;
+            // Docker clients end their input with an empty message, right after the data.
+            assert_eq!(pipe.write(&[])?, 0);
+            let mut answer = String::new();
+            pipe.read_to_string(&mut answer)?;
+            Ok(answer)
+        })
+        .await?;
+        assert_eq!(
+            answer,
+            "\r\na\r\nb\r\nPOST /containers/a/attach HTTP/1.1\r\n"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stops_when_the_client_leaves() -> io::Result<()> {
+        // waitfor.exe ignores its input and says nothing for a minute.
+        let mut command = silent(system32().join("waitfor.exe"));
+        command.args(["/t", "60", "BerthRelayTest"]);
+        relayed("client-test", command, |pipe| {
+            drop(pipe);
+            Ok(String::new())
+        })
+        .await?;
         Ok(())
     }
 
@@ -985,6 +1090,7 @@ mod tests {
             (ALPINE_URL, ALPINE_SHA),
             (DOCKER_URL, DOCKER_SHA),
             (COMPOSE_URL, COMPOSE_SHA),
+            (BUILDX_URL, BUILDX_SHA),
         ] {
             assert!(!url.contains("latest"));
             assert_eq!(sha.len(), 64);
@@ -1102,6 +1208,7 @@ mod tests {
         let result = async {
             let root = home()?;
             checked(docker_cli(&root).args(["run", "--rm", "hello-world"])).await?;
+            checked(docker_cli(&root).args(["buildx", "version"])).await?;
             checked(docker_cli(&root).args(["compose", "version"])).await
         }
         .await;

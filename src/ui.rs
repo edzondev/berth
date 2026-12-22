@@ -162,16 +162,8 @@ fn cell(width: f32) -> Div {
     div().w(px(width)).flex_none()
 }
 
-fn size_text(bytes: u64) -> String {
-    if bytes >= 1_000_000_000 {
-        strings::decimal_size(bytes as f64 / 1_000_000_000., strings::GB)
-    } else {
-        strings::decimal_size(bytes as f64 / 1_000_000., strings::MB)
-    }
-}
-
 fn size_label(bytes: Option<u64>) -> String {
-    bytes.map_or_else(|| strings::UNKNOWN.into(), size_text)
+    bytes.map_or_else(|| strings::UNKNOWN.into(), strings::size_text)
 }
 
 fn title(text: impl Into<SharedString>) -> Div {
@@ -335,6 +327,9 @@ impl State {
         let (kind, status) = match (self.engine_busy, online) {
             (true, _) if self.install_progress.is_some() => (Slot::Busy, strings::INSTALLING),
             (true, true) => (Slot::Busy, strings::STOPPING),
+            (true, false) if self.connection == Err(strings::SHRINKING) => {
+                (Slot::Busy, strings::ENGINE_IS_OFF)
+            }
             (true, false) => (Slot::Busy, strings::STARTING),
             (false, true) => (Slot::Running, strings::ENGINE_ON),
             (false, false) => (Slot::Empty, strings::ENGINE_IS_OFF),
@@ -519,6 +514,7 @@ impl State {
             (strings::INSTALL_ENGINE, strings::INSTALL_HINT)
         } else if self.distro.is_some() {
             let heading = match self.connection {
+                Err(strings::SHRINKING) => strings::SHRINKING,
                 _ if self.engine_busy => strings::STARTING_ENGINE,
                 Ok(text) | Err(text) => text,
             };
@@ -1681,6 +1677,17 @@ impl State {
             })
             .child(div().flex_1())
             .child(self.refresh_button(cx))
+            .when(images && self.build_cache > 0, |d| {
+                let label = strings::clear_cache(strings::size_text(self.build_cache));
+                d.child(
+                    button("clear-build-cache", label)
+                        .loading(self.disk_job == Some(DiskJob::ClearBuildCache))
+                        .disabled(self.engine_busy || self.disk_job.is_some())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.ask(Dialog::ClearBuildCache, cx);
+                        })),
+                )
+            })
             .child(
                 button("prune", prune)
                     .icon(glyph(IconName::Trash).size(px(14.)))
@@ -1714,11 +1721,11 @@ impl State {
                         row()
                             .justify_between()
                             .text_size(px(12.))
-                            .child(strings::used(size_text(used)))
+                            .child(strings::used(strings::size_text(used)))
                             .child(
                                 div()
                                     .text_color(rgb(p.muted))
-                                    .child(strings::unused(size_text(free))),
+                                    .child(strings::unused(strings::size_text(free))),
                             ),
                     )
             }));
@@ -1826,13 +1833,27 @@ impl State {
                 )
             });
         let engine = own_engine.then(|| {
-            group(strings::ENGINE).child(
-                line(ENGINE, Some(strings::OWN_ENGINE.into())).child(
-                    button("open-folder", strings::OPEN_FOLDER)
-                        .icon(Icon::new(IconName::Folder).size(px(14.)))
-                        .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx))),
-                ),
-            )
+            group(strings::ENGINE)
+                .child(
+                    line(ENGINE, Some(strings::OWN_ENGINE.into())).child(
+                        button("open-folder", strings::OPEN_FOLDER)
+                            .icon(Icon::new(IconName::Folder).size(px(14.)))
+                            .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx))),
+                    ),
+                )
+                .child(
+                    line(strings::DISK, Some(strings::DISK_HINT.into())).child(
+                        button("shrink-disk", strings::SHRINK_DISK)
+                            .disabled(
+                                self.engine_busy
+                                    || self.disk_job.is_some()
+                                    || self.connection.is_err(),
+                            )
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.ask(Dialog::ShrinkDisk, cx)),
+                            ),
+                    ),
+                )
         });
         let content = column()
             .max_w(px(660.))
@@ -1923,6 +1944,16 @@ impl State {
                 strings::STOP_ENGINE_ASK.into(),
                 strings::STOP_ENGINE_HINT,
                 strings::POWER_OFF.into(),
+            ),
+            Some(Dialog::ShrinkDisk) => (
+                strings::SHRINK_ASK.into(),
+                strings::SHRINK_WARNING,
+                strings::SHRINK.into(),
+            ),
+            Some(Dialog::ClearBuildCache) => (
+                strings::CLEAR_CACHE_ASK.into(),
+                strings::CLEAR_CACHE_HINT,
+                strings::CLEAR.into(),
             ),
             Some(Dialog::Delete(id)) if self.view == View::Containers => {
                 let item = self.containers.iter().find(|c| c.id == *id)?;
@@ -2112,7 +2143,8 @@ impl gpui_kit::Render for State {
 
 #[cfg(test)]
 mod tests {
-    use super::{size_label, size_text};
+    use super::size_label;
+    use crate::strings::size_text;
 
     #[test]
     fn decimal_sizes_and_unknown_usage() {

@@ -19,11 +19,15 @@
 
 - Install your own Docker Engine in `berth-engine`, a minimal Alpine Linux distribution for WSL2.
 - Use `docker` and `docker compose` from Windows through `\\.\pipe\docker_engine` without opening TCP ports.
+- Mount your Windows folders as you always have, with `-v C:\code:/app` or `./src:/app` in Compose.
+- Build images with BuildKit, including cache mounts and secrets.
+- Reach the servers that run on Windows from any container at `host.docker.internal`.
 - Group containers by Compose project and start, stop, or restart the entire group.
 - Start, stop, restart, or remove containers. Open exposed ports in your browser or launch an external shell.
 - Follow the logs of a whole project, or combine containers with Ctrl+click. Pause the view and filter by text or log level.
 - Check each container’s CPU and RAM usage, ports, environment variables, and mounts.
 - See how much disk space images and volumes use and remove the ones you no longer need.
+- Clear the build cache and give the freed space back to Windows.
 - Choose a dark or a light theme.
 - If Docker Desktop already provides the Docker named pipe, Berth uses its engine without starting another one.
 
@@ -39,6 +43,7 @@ Windows 11, i9-14900KF, 64 GB. Median of three 60-second runs after a clean rebo
 
 - RAM includes the process’s private memory and the WSL2 VM.
 - A clean Berth installation (app + engine) takes up 410 MB.
+- Both sizes are from version 0.1.2. BuildKit’s client, included since 0.1.3, adds 70 MB.
 - ¹ Includes the time it takes to click “Start engine” manually.
 
 ## Installation
@@ -64,6 +69,14 @@ git clone https://github.com/edzondev/berth.git
 cd berth
 cargo build --release --locked
 ```
+
+## Good to know
+
+- Windows folders are slower than Docker volumes, and containers get no notice when a file changes in them. To reload your code, use `docker compose watch` with a `develop.watch` section instead of mounting the folder.
+- Containers can use the fixed drives that are connected when the engine starts. For USB sticks and network drives, copy the files first.
+- `host.docker.internal` reaches servers that listen on every interface (`0.0.0.0`), not only on `127.0.0.1`, and Windows Firewall has to allow them. It needs WSL’s default networking mode (NAT).
+- The engine keeps up to 20 GB of build cache and the last 30 MB of logs of each new container. To change it, edit `/etc/docker/daemon.json` in `berth-engine`. Berth never replaces that file.
+- Shrinking the disk needs WSL 3.0 or later. To get it, run `wsl --update`.
 
 ## Uninstall
 

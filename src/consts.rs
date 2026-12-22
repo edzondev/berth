@@ -27,7 +27,25 @@ pub const ENGINE_POOL_SIZE: usize = 2;
 pub const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 pub const ENGINE_TIMEOUT_SECS: u64 = 120;
 
-pub const DOCKERD: &str = "/usr/bin/dockerd --ip 127.0.0.1";
+// By default the build cache can take 80 % of the disk, and logs have no limit. Without a
+// maximum, the space reserved for the cache is its limit.
+// WSL only mounts the fixed drives that it finds when it starts, and leaves the folders of
+// earlier ones. For any other drive, the engine would create the folder inside its own disk, so
+// /mnt itself is read-only. The drives are not.
+// With WSL's default network, the way out of the virtual machine is Windows itself.
+pub const DOCKERD: &str = r#"[ -s /etc/docker/daemon.json ] || {
+    mkdir -p /etc/docker
+    echo '{
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "10m", "max-file": "3" },
+  "builder": { "gc": { "defaultReservedSpace": "20GB" } }
+}' > /etc/docker/daemon.json
+}
+rmdir /mnt/?
+mount -o rbind /mnt /mnt && mount -o remount,ro,bind /mnt
+[ "$(wslinfo --networking-mode)" = nat ] &&
+    host=$(ip route show default | awk '{ print $3; exit }')
+exec /usr/bin/dockerd --ip 127.0.0.1 ${host:+--host-gateway-ip "$host"}"#;
 
 // FILETIME counts 100 ns intervals since 1601-01-01 UTC.
 pub const UNIX_EPOCH_TICKS: i128 = 116_444_736_000_000_000;
@@ -48,3 +66,8 @@ pub const DOCKER_SHA: &str = "2900a025f479acbfed0ccfe5ef219ada8a8ee166d204e773ba
 
 pub const COMPOSE_URL: &str = "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-windows-x86_64.exe";
 pub const COMPOSE_SHA: &str = "7a0e8c884521adfb5dbf7c6250f89172cd7f5cb68ce284c401cc3fe1a116f988";
+
+// Docker's checksums.txt leaves out the Windows build. Without its signature, this file
+// matches the SHA-256 in its provenance.json.
+pub const BUILDX_URL: &str = "https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.windows-amd64.exe";
+pub const BUILDX_SHA: &str = "4a665d2c71f6f87a42313cb8847b8e834e2dfb1626a1b57fcdbaacf41a6c8387";
