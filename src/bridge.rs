@@ -1,16 +1,14 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    pin::Pin,
     process::Stdio,
     ptr::null_mut,
-    task::{Context, Poll, ready},
     time::Duration,
 };
 
 use tokio::{
-    io::{AsyncRead, ReadBuf, copy_bidirectional, join, split},
-    net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
+    io::{AsyncReadExt, AsyncWriteExt, copy, split},
+    net::windows::named_pipe::{ClientOptions, NamedPipeServer, PipeMode, ServerOptions},
     process::{Child, Command},
     sync::oneshot,
     task::{JoinHandle, JoinSet},
@@ -45,21 +43,29 @@ const PROBE: &str = "grep -qi wsl2 /proc/sys/kernel/osrelease && command -v dock
 const START: &str = "systemctl start docker 2>/dev/null || service docker start";
 const STOP: &str = "systemctl stop docker 2>/dev/null || service docker stop";
 
+// A client can end its input and still wait for the answer, and wsl.exe only exits with
+// its Linux process. One socat waits half a second after either end closes: it cuts the
+// answer and delays every "docker run". With one process per direction, only cat decides.
 // -u and read1 keep short requests and long-lived log frames flowing immediately.
 const RELAY: &str = r#"if command -v socat >/dev/null; then
-    exec socat STDIO UNIX-CONNECT:/var/run/docker.sock
+    exec 3<&0 4>&1
+    exec socat UNIX-CONNECT:/var/run/docker.sock 'EXEC:sh -c \"socat -u 3 1\,shut-down 4>&- 2>/dev/null & exec cat >&4 3<&-\",nofork'
 fi
 exec python3 -u -c '
 import select, socket, sys
 src, dst = sys.stdin.buffer, sys.stdout.buffer
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
     sock.connect("/var/run/docker.sock")
+    inputs = [src, sock]
     while True:
-        ready, _, _ = select.select([src, sock], [], [])
+        ready, _, _ = select.select(inputs, [], [])
         if src in ready:
             data = src.read1(65536)
-            if not data: break
-            sock.sendall(data)
+            if data:
+                sock.sendall(data)
+            else:
+                sock.shutdown(socket.SHUT_WR)
+                inputs.remove(src)
         if sock in ready:
             data = sock.recv(65536)
             if not data: break
@@ -395,44 +401,32 @@ async fn install_engine(progress: impl Fn(&'static str)) -> Result<(), String> {
     result.map_err(|err| install_error(step, err))
 }
 
-
-// Neither a Windows pipe nor Tokio's ChildStdin supports half-close. End the
-// whole copy on the first EOF, including when a client abandons a log stream.
-struct EndOnEof<R>(R);
-
-impl<R: AsyncRead + Unpin> AsyncRead for EndOnEof<R> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let before = buf.remaining();
-        ready!(Pin::new(&mut self.0).poll_read(cx, buf))?;
-        if before != 0 && before == buf.remaining() {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        Poll::Ready(Ok(()))
-    }
-}
-
-async fn relay(pipe: NamedPipeServer, distro: String) -> io::Result<()> {
-    let mut child = shell(&distro, RELAY)
+async fn relay(pipe: NamedPipeServer, mut command: Command) -> io::Result<()> {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
-    let stdin = child
+    let mut stdin = child
         .stdin
         .take()
         .ok_or_else(|| io::Error::other("stdin"))?;
-    let stdout = child
+    let mut stdout = child
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("stdout"))?;
-    let (read, write) = split(pipe);
-    let mut client = join(EndOnEof(read), write);
-    let mut socket = join(EndOnEof(stdout), stdin);
-    let _ = copy_bidirectional(&mut client, &mut socket).await;
-    drop(socket);
+    let (mut client, mut answer) = split(pipe);
+    let input = async {
+        // The engine may close before it reads everything. Its answer still has to arrive.
+        let _ = copy(&mut client, &mut stdin).await;
+        let _ = stdin.shutdown().await;
+        // "docker exec -i" ends its input with an empty message and waits for the answer.
+        // The pipe of a client that left also reads as empty, but it does so every time.
+        while matches!(client.read(&mut [0; 1024]).await, Ok(1..)) {}
+    };
+    tokio::select! {
+        _ = input => {},
+        _ = copy(&mut stdout, &mut answer) => {},
+    }
     child.kill().await
 }
 
@@ -555,6 +549,8 @@ fn instance(name: &str, first: bool) -> io::Result<NamedPipeServer> {
         let pipe = ServerOptions::new()
             .first_pipe_instance(first)
             .reject_remote_clients(true)
+            // Docker clients can only end their input in this mode.
+            .pipe_mode(PipeMode::Message)
             .create_with_security_attributes_raw(name, (&raw mut attrs).cast());
         if !LocalFree(descriptor).is_null() {
             return Err(io::Error::last_os_error());
@@ -572,7 +568,7 @@ async fn listen(mut pipe: NamedPipeServer, distro: String, mut stop: oneshot::Re
             result = pipe.connect() => {
                 if result.is_err() { break; }
                 let Ok(next) = instance(PIPE, false) else { break };
-                clients.spawn(relay(pipe, distro.clone()));
+                clients.spawn(relay(pipe, shell(&distro, RELAY)));
                 pipe = next;
             }
         }
@@ -911,6 +907,53 @@ mod tests {
         let _pipe = instance(&name, true)?;
         let client = ClientOptions::new().open(&name)?;
         assert!(handle_owner_trusted(&client)?);
+        Ok(())
+    }
+
+    /// Runs `command` behind a pipe and returns what its client gets.
+    async fn relayed(
+        name: &str,
+        command: Command,
+        client: impl FnOnce(fs::File) -> io::Result<String> + Send + 'static,
+    ) -> io::Result<String> {
+        let name = format!(r"\\.\pipe\berth-{name}-{}", std::process::id());
+        let pipe = instance(&name, true)?;
+        let client = tokio::task::spawn_blocking(move || {
+            client(fs::OpenOptions::new().read(true).write(true).open(name)?)
+        });
+        pipe.connect().await?;
+        timeout(Duration::from_secs(20), relay(pipe, command)).await??;
+        client.await?
+    }
+
+    #[tokio::test]
+    async fn answers_after_the_client_ends_its_input() -> io::Result<()> {
+        use std::io::{Read, Write};
+
+        // sort.exe only answers once its input ends.
+        let answer = relayed("input-test", silent(system32().join("sort.exe")), |mut pipe| {
+            pipe.write_all(b"b\r\na\r\n")?;
+            // Docker clients end their input with an empty message.
+            assert_eq!(pipe.write(&[])?, 0);
+            let mut answer = String::new();
+            pipe.read_to_string(&mut answer)?;
+            Ok(answer)
+        })
+        .await?;
+        assert_eq!(answer, "a\r\nb\r\n");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stops_when_the_client_leaves() -> io::Result<()> {
+        // waitfor.exe ignores its input and says nothing for a minute.
+        let mut command = silent(system32().join("waitfor.exe"));
+        command.args(["/t", "60", "BerthRelayTest"]);
+        relayed("client-test", command, |pipe| {
+            drop(pipe);
+            Ok(String::new())
+        })
+        .await?;
         Ok(())
     }
 
