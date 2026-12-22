@@ -4,6 +4,7 @@ mod bridge;
 mod consts;
 mod docker;
 mod instance;
+mod requests;
 mod state;
 mod strings;
 mod theme;

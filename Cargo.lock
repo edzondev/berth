@@ -661,6 +661,7 @@ dependencies = [
  "futures-util",
  "gpui-kit",
  "hex",
+ "httparse",
  "hyper-named-pipe",
  "hyper-util",
  "serde_json",

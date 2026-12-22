@@ -33,7 +33,10 @@ use crate::consts::{
     DOCKERD, WSL_LIST_TIMEOUT, WSL_RUNNING,
 };
 
-use crate::strings::{self, WSL_REQUIRED};
+use crate::{
+    requests,
+    strings::{self, WSL_REQUIRED},
+};
 
 pub const PIPE: &str = r"\\.\pipe\docker_engine";
 pub const ENGINE: &str = "berth-engine";
@@ -417,7 +420,7 @@ async fn relay(pipe: NamedPipeServer, mut command: Command) -> io::Result<()> {
     let (mut client, mut answer) = split(pipe);
     let input = async {
         // The engine may close before it reads everything. Its answer still has to arrive.
-        let _ = copy(&mut client, &mut stdin).await;
+        let _ = requests::forward(&mut client, &mut stdin).await;
         let _ = stdin.shutdown().await;
         // "docker exec -i" ends its input with an empty message and waits for the answer.
         // The pipe of a client that left also reads as empty, but it does so every time.
