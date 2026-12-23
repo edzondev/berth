@@ -5,6 +5,7 @@ mod consts;
 mod docker;
 mod instance;
 mod requests;
+mod sandbox;
 mod state;
 mod strings;
 mod theme;

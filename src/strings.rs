@@ -9,6 +9,7 @@ pub const UNKNOWN: &str = "—";
 pub const WORKLOADS: &str = "Workloads";
 pub const STORAGE: &str = "Storage";
 pub const CONTAINERS: &str = "Containers";
+pub const SANDBOXES: &str = "Sandboxes";
 pub const IMAGES: &str = "Images";
 pub const VOLUMES: &str = "Volumes";
 pub const SETTINGS: &str = "Settings";
@@ -73,6 +74,36 @@ pub const SHOW: &str = "Show";
 pub const HIDE: &str = "Hide";
 pub const OPEN: &str = "Open";
 pub const INSPECT_FAILED: &str = "Could not read the container details";
+
+// Sandboxes
+pub const SET_UP_SANDBOXES: &str = "Set up Docker Sandboxes";
+pub const SANDBOXES_HINT: &str = "Run Claude Code or Codex in a virtual machine of its own, apart from your PC. You need Windows 11 and a Docker account.";
+/// What to do in PowerShell before the first sandbox, in order.
+pub const SANDBOX_STEPS: [(&str, &str); 3] = [
+    (
+        "Once, as administrator. Restart Windows if it asks you to",
+        "Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All",
+    ),
+    ("Install or update sbx", "winget install -h Docker.sbx"),
+    ("Sign in from a new window", "sbx login"),
+];
+pub const COPY: &str = "Copy";
+pub const COPIED: &str = "Copied";
+pub const CHECK_AGAIN: &str = "Check again";
+pub const OPEN_AGENT: &str = "Open an agent";
+pub const AGENT_WARNING: &str = "Each folder has its own sandbox. The agent does not ask before it acts, and it can change or delete anything in the folder that you choose.";
+pub const CHOOSE_FOLDER: &str = "Choose folder…";
+pub const MANAGE: &str = "Manage";
+pub const DASHBOARD: &str = "Your sandboxes";
+pub const DASHBOARD_HINT: &str = "See them, stop them or delete them in a terminal";
+pub const SERVICE: &str = "Background service";
+pub const SERVICE_HINT: &str = "It keeps using memory after you close a sandbox";
+pub const STOP_SERVICE: &str = "Stop…";
+pub const STOP_SANDBOXES: &str = "Stop service";
+pub const STOP_SANDBOXES_ASK: &str = "Stop the sandboxes service?";
+pub const STOP_SANDBOXES_HINT: &str =
+    "Running sandboxes and their agents will stop. Their files stay on disk.";
+pub const SANDBOXES_STOPPED: &str = "Sandboxes service stopped";
 
 // Logs
 pub const LOG_HINT: &str =
@@ -367,6 +398,10 @@ pub fn open_folder_error(error: impl Display) -> String {
 
 pub fn terminal_error(error: impl Display) -> String {
     format!("Could not open the terminal · {error}")
+}
+
+pub fn stop_sandboxes_error(error: impl Display) -> String {
+    format!("Could not stop the sandboxes service · {error}")
 }
 
 pub fn disk_error(name: impl Display, message: impl Display) -> String {

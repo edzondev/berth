@@ -20,7 +20,10 @@ use crate::{
     bridge::ENGINE,
     consts::STANDALONE,
     docker::{Container, GroupAction, Level},
-    state::{self, Dialog, DiskJob, LOG_ROW, PAUSE_LIMIT, PendingAction, State, UpdateState, View},
+    sandbox,
+    state::{
+        self, Dialog, DiskJob, LOG_ROW, PAUSE_LIMIT, PendingAction, Sbx, State, UpdateState, View,
+    },
     strings,
     theme::{MONO, Palette, REM, SANS, palette},
 };
@@ -41,7 +44,7 @@ struct ListDrag;
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
-        CircleStop, Container, Eraser, Layers, Power, TextWrap, Trash, X
+        Bot, CircleStop, Container, Eraser, Layers, Power, TextWrap, Trash, X
     ]
 );
 
@@ -173,6 +176,39 @@ fn title(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
+/// A page of settings or actions, under its name.
+fn page(heading: &'static str, content: Div) -> Div {
+    let content = content.max_w(px(660.)).gap(px(32.)).px_5().pt_2().pb_8();
+    column()
+        .flex_1()
+        .min_h_0()
+        .child(row().flex_none().h(px(56.)).px_5().child(title(heading)))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .child(content.size_full().overflow_y_scrollbar()),
+        )
+}
+
+fn section(heading: &'static str) -> Div {
+    column().flex_none().gap(px(14.)).child(
+        div()
+            .text_size(px(14.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(heading),
+    )
+}
+
+/// What a line of a page is about. Its control goes next to it.
+fn line(p: &Palette, label: &str, note: Option<String>) -> Div {
+    row().gap_4().child(
+        grow()
+            .child(label.to_owned())
+            .children(note.map(|note| div().text_color(rgb(p.muted)).child(note))),
+    )
+}
+
 fn segments(p: &Palette) -> Div {
     row()
         .flex_none()
@@ -292,13 +328,23 @@ impl State {
                     .child(mark(p, 20., 1.))
                     .when(!narrow, |d| d.child(title(strings::APP))),
             )
-            .child(group(strings::WORKLOADS).child(self.nav(
-                View::Containers,
-                strings::CONTAINERS,
-                IconName::Container,
-                narrow,
-                cx,
-            )))
+            .child(
+                group(strings::WORKLOADS)
+                    .child(self.nav(
+                        View::Containers,
+                        strings::CONTAINERS,
+                        IconName::Container,
+                        narrow,
+                        cx,
+                    ))
+                    .child(self.nav(
+                        View::Sandboxes,
+                        strings::SANDBOXES,
+                        IconName::Bot,
+                        narrow,
+                        cx,
+                    )),
+            )
             .child(
                 group(strings::STORAGE)
                     .child(self.nav(View::Images, strings::IMAGES, IconName::Layers, narrow, cx))
@@ -1774,25 +1820,102 @@ impl State {
             .child(div().flex_1().min_h_0().child(list))
     }
 
+    // Sandboxes
+
+    fn sandboxes_view(&self, cx: &Context<Self>) -> Div {
+        let content = match self.sbx {
+            Sbx::Checking => div()
+                .text_color(rgb(self.palette().muted))
+                .child(strings::CHECKING),
+            Sbx::Missing => column().child(self.sandbox_setup(cx)),
+            Sbx::Ready(_) => column()
+                .child(self.sandbox_agents(cx))
+                .child(self.sandbox_service(cx)),
+        };
+        page(strings::SANDBOXES, content)
+    }
+
+    fn sandbox_setup(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette();
+        section(strings::SET_UP_SANDBOXES)
+            .child(
+                div()
+                    .text_color(rgb(p.muted))
+                    .child(strings::SANDBOXES_HINT),
+            )
+            .children(strings::SANDBOX_STEPS.map(|(label, command)| {
+                row()
+                    .gap_4()
+                    .child(
+                        grow().child(label).child(
+                            div()
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .text_color(rgb(p.muted))
+                                .child(command),
+                        ),
+                    )
+                    .child(
+                        icon_button(command, strings::COPY, IconName::Copy).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(command.into()));
+                                this.show_notice(strings::COPIED.into(), cx);
+                                cx.notify();
+                            },
+                        )),
+                    )
+            }))
+            .child(
+                row().child(
+                    button("find-sandboxes", strings::CHECK_AGAIN)
+                        .on_click(cx.listener(|this, _, _, cx| this.find_sandboxes(cx))),
+                ),
+            )
+    }
+
+    fn sandbox_agents(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette();
+        section(strings::OPEN_AGENT)
+            .child(div().text_color(rgb(p.muted)).child(strings::AGENT_WARNING))
+            .children(sandbox::AGENTS.map(|(agent, name)| {
+                line(p, name, None).child(
+                    button(agent, strings::CHOOSE_FOLDER)
+                        .disabled(self.stopping_sandboxes)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.open_agent(agent, name, cx)),
+                        ),
+                )
+            }))
+    }
+
+    fn sandbox_service(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette();
+        section(strings::MANAGE)
+            .child(
+                line(p, strings::DASHBOARD, Some(strings::DASHBOARD_HINT.into())).child(
+                    button("sandboxes-dashboard", strings::OPEN)
+                        .disabled(self.stopping_sandboxes)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_sbx(strings::SANDBOXES, Vec::new(), cx);
+                        })),
+                ),
+            )
+            .child(
+                line(p, strings::SERVICE, Some(strings::SERVICE_HINT.into())).child(
+                    button("stop-sandboxes", strings::STOP_SERVICE)
+                        .loading(self.stopping_sandboxes)
+                        .disabled(self.stopping_sandboxes)
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.ask(Dialog::StopSandboxes, cx)),
+                        ),
+                ),
+            )
+    }
+
     // Settings
 
     fn settings_view(&self, cx: &Context<Self>) -> Div {
         let p = self.palette();
-        let group = |heading: &'static str| {
-            column().flex_none().gap(px(14.)).child(
-                div()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(heading),
-            )
-        };
-        let line = |label: &str, note: Option<String>| {
-            row().gap_4().child(
-                grow()
-                    .child(label.to_owned())
-                    .children(note.map(|note| div().text_color(rgb(p.muted)).child(note))),
-            )
-        };
         let theme = |label: &'static str, light: bool| {
             self.segment(
                 label,
@@ -1806,10 +1929,17 @@ impl State {
             .as_ref()
             .is_some_and(|distro| distro.eq_ignore_ascii_case(ENGINE));
         let idle = matches!(self.updater, UpdateState::Idle | UpdateState::Message(_));
-        let updates = group(strings::UPDATES)
-            .child(line(strings::VERSION, Some(self.update_note())).child(self.update_button(cx)))
+        let updates = section(strings::UPDATES)
             .child(
-                line(strings::AUTO_UPDATE, Some(strings::AUTO_UPDATE_HINT.into())).child(
+                line(p, strings::VERSION, Some(self.update_note())).child(self.update_button(cx)),
+            )
+            .child(
+                line(
+                    p,
+                    strings::AUTO_UPDATE,
+                    Some(strings::AUTO_UPDATE_HINT.into()),
+                )
+                .child(
                     Switch::new("auto-update")
                         .checked(self.settings.auto_update)
                         .accessibility_label(strings::AUTO_UPDATE)
@@ -1819,6 +1949,7 @@ impl State {
             .when(self.has_previous, |d| {
                 d.child(
                     line(
+                        p,
                         strings::PREVIOUS_VERSION,
                         Some(strings::RESTART_WARNING.into()),
                     )
@@ -1833,16 +1964,16 @@ impl State {
                 )
             });
         let engine = own_engine.then(|| {
-            group(strings::ENGINE)
+            section(strings::ENGINE)
                 .child(
-                    line(ENGINE, Some(strings::OWN_ENGINE.into())).child(
+                    line(p, ENGINE, Some(strings::OWN_ENGINE.into())).child(
                         button("open-folder", strings::OPEN_FOLDER)
                             .icon(Icon::new(IconName::Folder).size(px(14.)))
                             .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx))),
                     ),
                 )
                 .child(
-                    line(strings::DISK, Some(strings::DISK_HINT.into())).child(
+                    line(p, strings::DISK, Some(strings::DISK_HINT.into())).child(
                         button("shrink-disk", strings::SHRINK_DISK)
                             .disabled(
                                 self.engine_busy
@@ -1856,14 +1987,9 @@ impl State {
                 )
         });
         let content = column()
-            .max_w(px(660.))
-            .gap(px(32.))
-            .px_5()
-            .pt_2()
-            .pb_8()
             .child(
-                group(strings::APPEARANCE).child(
-                    line(strings::THEME, None).child(
+                section(strings::APPEARANCE).child(
+                    line(p, strings::THEME, None).child(
                         segments(p)
                             .child(theme(strings::DARK, false))
                             .child(theme(strings::LIGHT, true)),
@@ -1872,22 +1998,7 @@ impl State {
             )
             .child(updates)
             .children(engine);
-        column()
-            .flex_1()
-            .min_h_0()
-            .child(
-                row()
-                    .flex_none()
-                    .h(px(56.))
-                    .px_5()
-                    .child(title(strings::SETTINGS)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(content.size_full().overflow_y_scrollbar()),
-            )
+        page(strings::SETTINGS, content)
     }
 
     fn update_note(&self) -> String {
@@ -1954,6 +2065,11 @@ impl State {
                 strings::CLEAR_CACHE_ASK.into(),
                 strings::CLEAR_CACHE_HINT,
                 strings::CLEAR.into(),
+            ),
+            Some(Dialog::StopSandboxes) => (
+                strings::STOP_SANDBOXES_ASK.into(),
+                strings::STOP_SANDBOXES_HINT,
+                strings::STOP_SANDBOXES.into(),
             ),
             Some(Dialog::Delete(id)) if self.view == View::Containers => {
                 let item = self.containers.iter().find(|c| c.id == *id)?;
@@ -2085,6 +2201,7 @@ impl gpui_kit::Render for State {
         let sidebar = if narrow { RAIL } else { SIDEBAR };
         let content = match self.view {
             View::Settings => self.settings_view(cx),
+            View::Sandboxes => self.sandboxes_view(cx),
             _ if self.connection.is_err() => self.gate(cx),
             View::Containers => {
                 let width = self.list_width.unwrap_or(if narrow { 356. } else { 432. });
@@ -2114,7 +2231,7 @@ impl gpui_kit::Render for State {
                 } else if key.modifiers.control
                     && key.key == "k"
                     && this.connection.is_ok()
-                    && this.view != View::Settings
+                    && this.view.needs_engine()
                     && !this.is_asking()
                 {
                     this.search.update(cx, |input, cx| input.focus(window, cx));
