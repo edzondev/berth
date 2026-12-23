@@ -64,7 +64,7 @@ impl Settings {
     }
 }
 
-fn version(s: &str) -> Option<[u64; 3]> {
+pub fn version(s: &str) -> Option<[u64; 3]> {
     let mut parts = s.split('.');
     let mut result = [0; 3];
     for number in &mut result {

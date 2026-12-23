@@ -21,6 +21,7 @@ English version: [README.md](README.md)
 - Consulta CPU, RAM, puertos, variables de entorno y montajes de cada contenedor.
 - Revisa cuánto espacio ocupan las imágenes y los volúmenes y elimina los que ya no usas.
 - Borra la caché de build y devuelve a Windows el espacio liberado.
+- Abre Claude Code, Codex, Copilot, Cursor, Devin, Droid, Kiro u OpenCode en una carpeta dentro de un [Docker Sandbox](https://docs.docker.com/ai/sandboxes/), una máquina virtual propia.
 - Elige tema oscuro o claro.
 - Si Docker Desktop ya ofrece el canal de Docker, Berth usa su motor sin arrancar otro.
 
@@ -68,6 +69,9 @@ cargo build --release --locked
 - `host.docker.internal` llega a los servidores que escuchan en todas las interfaces (`0.0.0.0`), no solo en `127.0.0.1`, y el firewall de Windows tiene que permitirlo. Necesita el modo de red predeterminado de WSL (NAT).
 - El motor guarda hasta 20 GB de caché de build y los últimos 30 MB de logs de cada contenedor nuevo. Para cambiarlo, edita `/etc/docker/daemon.json` en `berth-engine`. Berth nunca reemplaza ese archivo.
 - Encoger el disco necesita WSL 3.0 o posterior. Para tenerlo, ejecuta `wsl --update`.
+- Los sandboxes necesitan Windows 11, una cuenta de Docker y `sbx` 0.55.2 o posterior, el programa de Docker, que Berth no instala. La página **Sandboxes** muestra los comandos. No usan el motor de Berth.
+- La mayoría de los agentes te piden iniciar sesión la primera vez. Copilot necesita un token de GitHub antes de abrirlo: `sbx secret set github --command 'gh auth token'`. OpenCode necesita una clave de tu proveedor de modelos, por ejemplo con `sbx secret set openrouter`.
+- Un agente en un sandbox puede cambiar o borrar cualquier cosa de la carpeta que elijas. El servicio de `sbx` sigue en marcha al cerrar un sandbox. Para liberar su memoria, detenlo desde la misma página.
 
 ## Desinstalar
 

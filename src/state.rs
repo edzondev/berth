@@ -1,5 +1,8 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    ffi::{OsStr, OsString},
+    io,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -15,6 +18,7 @@ use crate::docker::{
     Command, Container, Event, GroupAction, ImageRow, Inspection, Level, Metrics,
     RawLogLine as LogEntry, VolumeRow,
 };
+use crate::sandbox::{self, Agent};
 use crate::theme::{self, SERIES};
 use crate::{strings, timestamp, update};
 
@@ -28,6 +32,7 @@ pub const REFRESH_PERIOD: Duration = Duration::from_millis(480);
 pub enum View {
     #[default]
     Containers,
+    Sandboxes,
     Images,
     Volumes,
     Settings,
@@ -37,6 +42,20 @@ impl View {
     pub fn is_disk(self) -> bool {
         matches!(self, Self::Images | Self::Volumes)
     }
+
+    /// Whether it shows what the engine has, with its search box.
+    pub fn needs_engine(self) -> bool {
+        self == Self::Containers || self.is_disk()
+    }
+}
+
+/// Docker's `sbx`, which Berth does not install.
+#[derive(Default)]
+pub enum Sbx {
+    #[default]
+    Checking,
+    Missing,
+    Ready(PathBuf),
 }
 
 /// A question that blocks the window until it is answered.
@@ -47,6 +66,7 @@ pub enum Dialog {
     Delete(String),
     Prune,
     ClearBuildCache,
+    StopSandboxes,
 }
 
 #[derive(PartialEq, Eq)]
@@ -327,6 +347,8 @@ pub struct State {
     pub pending_actions: HashMap<String, PendingAction>,
     pub failures: HashMap<String, (PendingAction, String)>,
     pub dialog: Option<Dialog>,
+    pub sbx: Sbx,
+    pub stopping_sandboxes: bool,
     /// Set while a whole project is selected, so containers added to it join in.
     pub project: Option<String>,
     /// Containers whose logs are open, with their color in the theme's series.
@@ -439,6 +461,8 @@ impl State {
             pending_actions: HashMap::new(),
             failures: HashMap::new(),
             dialog: None,
+            sbx: Sbx::default(),
+            stopping_sandboxes: false,
             project: None,
             selected: HashMap::new(),
             details: false,
@@ -617,7 +641,7 @@ impl State {
                 })
         };
         self.disk_usage = match self.view {
-            View::Containers | View::Settings => None,
+            View::Containers | View::Sandboxes | View::Settings => None,
             View::Images => {
                 for (i, image) in self.images.iter().enumerate() {
                     if query.is_empty()
@@ -670,7 +694,7 @@ impl State {
         let hint = match view {
             View::Images => strings::SEARCH_IMAGES,
             View::Volumes => strings::SEARCH_VOLUMES,
-            View::Containers | View::Settings => strings::SEARCH_CONTAINERS,
+            View::Containers | View::Sandboxes | View::Settings => strings::SEARCH_CONTAINERS,
         };
         self.search.update(cx, |input, cx| {
             input.set_placeholder(hint, window, cx);
@@ -679,11 +703,14 @@ impl State {
         if view.is_disk() {
             self.refresh(cx);
         }
+        if view == View::Sandboxes && !matches!(self.sbx, Sbx::Ready(_)) {
+            self.find_sandboxes(cx);
+        }
         cx.notify();
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        if !self.can_refresh || self.engine_busy || self.view == View::Settings {
+        if !self.can_refresh || self.engine_busy || !self.view.needs_engine() {
             return;
         }
         let disk = self.view.is_disk();
@@ -742,6 +769,7 @@ impl State {
             Some(Dialog::ClearBuildCache) => {
                 self.run_disk(Command::ClearBuildCache, DiskJob::ClearBuildCache, cx);
             }
+            Some(Dialog::StopSandboxes) => self.stop_sandboxes(cx),
             None => self.confirm_update(cx),
         }
         cx.notify();
@@ -813,6 +841,10 @@ impl State {
             Some(bytes) => strings::freed(strings::size_text(bytes)),
             None => strings::SPACE_UNKNOWN.into(),
         };
+        self.show_notice(message, cx);
+    }
+
+    pub fn show_notice(&mut self, message: String, cx: &mut Context<Self>) {
         let start = Instant::now();
         self.notice = Some((message, start));
         cx.spawn(async move |this, cx| {
@@ -912,11 +944,17 @@ impl State {
             return;
         };
         let (id, name, distro) = (item.id.clone(), item.name.clone(), self.distro.clone());
+        self.launch(move || launch_shell(&id, &name, distro.as_deref()), cx);
+    }
+
+    fn launch(
+        &mut self,
+        terminal: impl FnOnce() -> io::Result<()> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
         self.error = None;
         cx.notify();
-        let launch = cx
-            .background_executor()
-            .spawn(async move { launch_shell(&id, &name, distro.as_deref()) });
+        let launch = cx.background_executor().spawn(async move { terminal() });
         cx.spawn(async move |this, cx| {
             if let Err(error) = launch.await {
                 let _ = this.update(cx, |this, cx| {
@@ -924,6 +962,80 @@ impl State {
                     cx.notify();
                 });
             }
+        })
+        .detach();
+    }
+
+    pub fn find_sandboxes(&mut self, cx: &mut Context<Self>) {
+        self.sbx = Sbx::Checking;
+        cx.notify();
+        let task = cx.background_executor().spawn(async { sandbox::find() });
+        cx.spawn(async move |this, cx| {
+            let found = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.sbx = found.map_or(Sbx::Missing, Sbx::Ready);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Asks for a folder and opens the agent in its sandbox, which `sbx` creates or resumes.
+    pub fn open_agent(&mut self, agent: &'static Agent, cx: &mut Context<Self>) {
+        if self.stopping_sandboxes {
+            return;
+        }
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(strings::open_here(agent.name).into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(picked) = picked.await else { return };
+            let _ = this.update(cx, |this, cx| match picked {
+                Ok(folders) => {
+                    if let Some(folder) = folders.and_then(|mut folders| folders.pop()) {
+                        let args = vec!["run".into(), agent.id.into(), folder.into()];
+                        this.open_sbx(agent.name, args, cx);
+                    }
+                }
+                Err(error) => {
+                    this.error = Some(error.to_string());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Without arguments, `sbx` shows its own dashboard.
+    pub fn open_sbx(&mut self, name: &str, args: Vec<OsString>, cx: &mut Context<Self>) {
+        let Sbx::Ready(sbx) = &self.sbx else { return };
+        let mut command = vec![sbx.clone().into_os_string()];
+        command.extend(args);
+        let title = strings::terminal_title(name);
+        self.launch(move || open_terminal(&title, &command), cx);
+    }
+
+    fn stop_sandboxes(&mut self, cx: &mut Context<Self>) {
+        let Sbx::Ready(sbx) = &self.sbx else { return };
+        let sbx = sbx.clone();
+        self.stopping_sandboxes = true;
+        self.error = None;
+        let task = cx
+            .background_executor()
+            .spawn(async move { sandbox::stop(&sbx) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.stopping_sandboxes = false;
+                match result {
+                    Ok(()) => this.show_notice(strings::SANDBOXES_STOPPED.into(), cx),
+                    Err(error) => this.error = Some(strings::stop_sandboxes_error(error)),
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -1191,11 +1303,11 @@ impl State {
 
 const SHELL: &str = "command -v bash >/dev/null && exec bash || exec sh";
 
-fn shell_args(id: &str, distro: Option<&str>) -> std::io::Result<Vec<std::ffi::OsString>> {
+fn shell_args(id: &str, distro: Option<&str>) -> io::Result<Vec<OsString>> {
     let mut args = Vec::new();
     if let Some(distro) = distro {
         args.push(system32().join("wsl.exe").into_os_string());
-        args.extend(["-d", distro, "--", "docker"].map(std::ffi::OsString::from));
+        args.extend(["-d", distro, "--", "docker"].map(OsString::from));
     } else {
         let cli = crate::bridge::home()
             .ok()
@@ -1203,22 +1315,38 @@ fn shell_args(id: &str, distro: Option<&str>) -> std::io::Result<Vec<std::ffi::O
             .filter(|path| path.is_file())
             .or_else(|| {
                 std::env::var_os("ProgramFiles")
-                    .map(std::path::PathBuf::from)
+                    .map(PathBuf::from)
                     .filter(|dir| dir.is_absolute())
                     .map(|dir| dir.join(r"Docker\Docker\resources\bin\docker.exe"))
                     .filter(|path| path.is_file())
             })
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, strings::CLI_MISSING)
-            })?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, strings::CLI_MISSING))?;
         args.push(cli.into_os_string());
     }
-    args.extend(["exec", "-it", id, "sh", "-c", SHELL].map(std::ffi::OsString::from));
+    args.extend(["exec", "-it", id, "sh", "-c", SHELL].map(OsString::from));
     Ok(args)
 }
 
-fn launch_shell(id: &str, name: &str, distro: Option<&str>) -> std::io::Result<()> {
-    use std::{io, os::windows::process::CommandExt, process::Command};
+/// Windows Terminal splits its command line at semicolons, even inside an argument.
+fn terminal_arg(arg: &OsStr) -> String {
+    arg.to_string_lossy().replace(';', r"\;")
+}
+
+fn open_terminal(title: &str, command: &[OsString]) -> io::Result<()> {
+    let terminal = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .ok_or(io::Error::from(io::ErrorKind::NotFound))?
+        .join(r"Microsoft\WindowsApps\wt.exe");
+    std::process::Command::new(terminal)
+        .args(["new-tab", "--title", title])
+        .args(command.iter().map(|arg| terminal_arg(arg)))
+        .spawn()
+        .map(|_| ())
+}
+
+fn launch_shell(id: &str, name: &str, distro: Option<&str>) -> io::Result<()> {
+    use std::{os::windows::process::CommandExt, process::Command};
 
     // The fallback passes through cmd.exe. Keep engine-supplied values free of
     // shell metacharacters and Windows Terminal's command separator.
@@ -1236,17 +1364,7 @@ fn launch_shell(id: &str, name: &str, distro: Option<&str>) -> std::io::Result<(
     }
     let title = strings::terminal_title(name);
     let args = shell_args(id, distro)?;
-    let terminal = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .filter(|dir| dir.is_absolute())
-        .ok_or(io::Error::from(io::ErrorKind::NotFound))
-        .and_then(|dir| {
-            Command::new(dir.join(r"Microsoft\WindowsApps\wt.exe"))
-                .args(["new-tab", "--title", &title])
-                .args(&args)
-                .spawn()
-        });
-    match terminal {
+    match open_terminal(&title, &args) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             Command::new(system32().join("cmd.exe"))
                 .current_dir(system32())
@@ -1256,7 +1374,7 @@ fn launch_shell(id: &str, name: &str, distro: Option<&str>) -> std::io::Result<(
                 .spawn()
                 .map(|_| ())
         }
-        result => result.map(|_| ()),
+        result => result,
     }
 }
 
@@ -1293,6 +1411,7 @@ mod tests {
     use super::{
         Container, Dialog, GroupAction, HashMap, Level, LogEntry, Logs, PendingAction, SHELL,
         color_for, matches, retain_dialog, running, shell_args, sort, still_failed, targets,
+        terminal_arg,
     };
 
     #[test]
@@ -1385,6 +1504,12 @@ mod tests {
         }
         pending.insert("web".into(), PendingAction::Stopping);
         assert!(targets(&items, GroupAction::Stop, &pending).is_empty());
+    }
+
+    #[test]
+    fn folders_with_semicolons_stay_in_one_terminal_argument() {
+        assert_eq!(terminal_arg(r"C:\R&D (1)\a b".as_ref()), r"C:\R&D (1)\a b");
+        assert_eq!(terminal_arg(r"D:\a;calc.exe".as_ref()), r"D:\a\;calc.exe");
     }
 
     #[test]
