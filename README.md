@@ -28,7 +28,7 @@
 - Check each container’s CPU and RAM usage, ports, environment variables, and mounts.
 - See how much disk space images and volumes use and remove the ones you no longer need.
 - Clear the build cache and give the freed space back to Windows.
-- Open Claude Code, Codex, Copilot, Cursor, Devin, Droid, Kiro, or OpenCode on a folder inside a [Docker Sandbox](https://docs.docker.com/ai/sandboxes/), a virtual machine of its own.
+- Open Claude Code, Codex, Copilot, Cursor, Devin, Grok, Kiro, or OpenCode on a folder inside a [Docker Sandbox](https://docs.docker.com/ai/sandboxes/), a virtual machine of its own.
 - Choose a dark or a light theme.
 - If Docker Desktop already provides the Docker named pipe, Berth uses its engine without starting another one.
 
@@ -79,7 +79,7 @@ cargo build --release --locked
 - The engine keeps up to 20 GB of build cache and the last 30 MB of logs of each new container. To change it, edit `/etc/docker/daemon.json` in `berth-engine`. Berth never replaces that file.
 - Shrinking the disk needs WSL 3.0 or later. To get it, run `wsl --update`.
 - Sandboxes need Windows 11, a Docker account, and Docker’s `sbx` 0.55.2 or later, which Berth does not install. The **Sandboxes** page lists the commands. They do not use Berth’s engine.
-- Most agents ask you to sign in the first time. Copilot needs a GitHub token before you open it: `sbx secret set github --command 'gh auth token'`. OpenCode needs a key from your model provider, such as `sbx secret set openrouter`.
+- Most agents ask you to sign in the first time. Copilot needs a GitHub token before you open it: `sbx secret set github --command 'gh auth token'`. OpenCode needs a key from your model provider, such as `sbx secret set openrouter`. Grok does not ship with `sbx`, which downloads it from Docker Hub the first time and may ask you to approve its access.
 - An agent in a sandbox can change or delete anything in the folder you choose. The `sbx` service keeps running after you close a sandbox. To free its memory, stop it from the same page.
 
 ## Uninstall
