@@ -1890,9 +1890,7 @@ impl State {
 
     fn agent_card(&self, agent: &'static Agent, cx: &Context<Self>) -> Stateful<Div> {
         let p = self.palette();
-        let logo = agent
-            .logo
-            .map_or_else(|| glyph(IconName::Bot), |svg| Icon::default().data(svg));
+        let logo = Icon::default().data(agent.logo);
         pressable(column().id(agent.id), p)
             .aria_label(agent.name)
             .items_center()

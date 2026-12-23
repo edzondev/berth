@@ -10,15 +10,15 @@ use std::{
 use crate::{consts::CREATE_NO_WINDOW, strings, update::version};
 
 pub struct Agent {
-    /// What `sbx` calls it.
+    /// What `sbx run` takes: the name of a built-in agent or the address of a kit.
     pub id: &'static str,
     pub name: &'static str,
-    pub logo: Option<&'static [u8]>,
+    pub logo: &'static [u8],
 }
 
 macro_rules! logo {
     ($file:literal) => {
-        Some(include_bytes!(concat!("../assets/agents/", $file, ".svg")))
+        include_bytes!(concat!("../assets/agents/", $file, ".svg"))
     };
 }
 
@@ -49,9 +49,9 @@ pub static AGENTS: [Agent; 8] = [
         logo: logo!("devin"),
     },
     Agent {
-        id: "droid",
-        name: "Droid",
-        logo: None,
+        id: "docker.io/sbx/grok:latest",
+        name: "Grok",
+        logo: logo!("grok"),
     },
     Agent {
         id: "kiro",
