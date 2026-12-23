@@ -1921,6 +1921,16 @@ impl State {
                 ),
             )
             .child(
+                line(p, strings::API_KEYS, Some(strings::API_KEYS_HINT.into())).child(
+                    button("add-key", strings::ADD_KEY)
+                        .disabled(self.stopping_sandboxes)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let args = vec!["secret".into(), "set".into()];
+                            this.open_sbx(strings::API_KEYS, args, cx);
+                        })),
+                ),
+            )
+            .child(
                 line(p, strings::SERVICE, Some(strings::SERVICE_HINT.into())).child(
                     button("stop-sandboxes", strings::STOP_SERVICE)
                         .loading(self.stopping_sandboxes)

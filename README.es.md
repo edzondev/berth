@@ -70,7 +70,7 @@ cargo build --release --locked
 - El motor guarda hasta 20 GB de caché de build y los últimos 30 MB de logs de cada contenedor nuevo. Para cambiarlo, edita `/etc/docker/daemon.json` en `berth-engine`. Berth nunca reemplaza ese archivo.
 - Encoger el disco necesita WSL 3.0 o posterior. Para tenerlo, ejecuta `wsl --update`.
 - Los sandboxes necesitan Windows 11, una cuenta de Docker y `sbx` 0.55.2 o posterior, el programa de Docker, que Berth no instala. La página **Sandboxes** muestra los comandos. No usan el motor de Berth.
-- La mayoría de los agentes te piden iniciar sesión la primera vez. Copilot necesita un token de GitHub antes de abrirlo: `sbx secret set github --command 'gh auth token'`. OpenCode necesita una clave de tu proveedor de modelos, por ejemplo con `sbx secret set openrouter`. Grok no viene con `sbx`, que lo descarga de Docker Hub la primera vez y puede pedirte que apruebes sus permisos.
+- La mayoría de los agentes te piden iniciar sesión la primera vez. Copilot necesita un token de GitHub antes de abrirlo: `sbx secret set github --command 'gh auth token'`. OpenCode necesita una clave de tu proveedor de modelos: pulsa **Add key…** en la misma página. `sbx` la pide en una terminal y la guarda en Windows. Grok no viene con `sbx`, que lo descarga de Docker Hub la primera vez y puede pedirte que apruebes sus permisos.
 - Un agente en un sandbox puede cambiar o borrar cualquier cosa de la carpeta que elijas. El servicio de `sbx` sigue en marcha al cerrar un sandbox. Para liberar su memoria, detenlo desde la misma página.
 
 ## Desinstalar
