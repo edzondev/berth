@@ -9,6 +9,7 @@ pub const RELEASE_ROOT: &str = "https://github.com/edzondev/berth/releases/downl
 pub const UPDATE_KEY: &str = include_str!("../assets/update-public-key.hex");
 pub const UPDATE_FILES: [&str; 3] = ["checksums.txt", "checksums.txt.sig", "berth.exe"];
 pub const SETTINGS_FILE: &str = "settings.txt";
+pub const AGENTS_FILE: &str = "agents.txt";
 pub const PREVIOUS: &str = "previous";
 pub const UPDATE_INTERVAL: u64 = 24 * 60 * 60;
 pub const CURL_ARGS: &[&str] = &[

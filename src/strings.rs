@@ -94,6 +94,31 @@ pub const CHOOSE_AGENT: &str = "Choose an agent";
 pub const CHOOSE_AGENT_HINT: &str =
     "Then pick the folder to work on. It opens in a terminal, in a virtual machine of its own.";
 pub const AGENT_WARNING: &str = "Agents do not ask before they act. They can change or delete anything in the folder, and two agents on the same folder share its files.";
+pub const ADD_AGENT: &str = "Add your own agent or model";
+pub const EDIT_AGENTS: &str = "Edit your agents";
+/// What `agents.txt` says until the user adds an agent.
+pub const AGENTS_TEMPLATE: &str = r##"# Your own agents, one per line:
+#
+#   name = what goes after "sbx run"
+#
+# Berth adds the folder. Save this file and go back to Berth to see them.
+# Put quotes around a path with spaces. If you change the agent of a line,
+# change its name too, so it gets a new sandbox.
+#
+# Other models are experimental in sbx. Turn them on once in PowerShell:
+#
+#   sbx settings set platform.allowExperimentalFeatures true
+#   sbx settings set feature.model true
+#
+# A provider needs its key: use "Add key" in Berth.
+# A kit from someone else runs its code with access to your folder.
+#
+# Examples. Remove the # to use one:
+#
+# Claude + Kimi = --provider openrouter --model moonshotai/kimi-k3 claude
+# Gemma local = --provider ollama --model gemma4 opencode
+# My agent = C:\kits\my-agent
+"##;
 pub const MANAGE: &str = "Manage";
 pub const DASHBOARD: &str = "Your sandboxes";
 pub const DASHBOARD_HINT: &str = "See them, stop them or delete them in a terminal";
@@ -398,6 +423,14 @@ pub fn ram(n: impl Display) -> String {
 
 pub fn open_folder_error(error: impl Display) -> String {
     format!("Could not open the Berth folder · {error}")
+}
+
+pub fn agents_error(error: impl Display) -> String {
+    format!("Could not open agents.txt · {error}")
+}
+
+pub fn agent_line_error(line: usize) -> String {
+    format!("agents.txt, line {line}: write it as name = agent")
 }
 
 pub fn terminal_error(error: impl Display) -> String {

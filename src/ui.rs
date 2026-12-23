@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use gpui_kit::{
     assets::IconName,
@@ -20,7 +20,7 @@ use crate::{
     bridge::ENGINE,
     consts::STANDALONE,
     docker::{Container, GroupAction, Level},
-    sandbox::{AGENTS, Agent},
+    sandbox::AGENTS,
     state::{
         self, Dialog, DiskJob, LOG_ROW, PAUSE_LIMIT, PendingAction, Sbx, State, UpdateState, View,
     },
@@ -44,7 +44,7 @@ struct ListDrag;
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
-        Bot, CircleStop, Container, Eraser, Layers, Power, TextWrap, Trash, X
+        Bot, CircleStop, Container, Eraser, Layers, Pencil, Plus, Power, TextWrap, Trash, X
     ]
 );
 
@@ -1876,6 +1876,32 @@ impl State {
     fn sandbox_agents(&self, cx: &Context<Self>) -> Div {
         let p = self.palette();
         let note = |text: &'static str| div().text_color(rgb(p.muted)).child(text);
+        let own = self.own_agents.as_deref().unwrap_or_default();
+        let (icon, label) = if self.own_agents.as_ref().is_ok_and(Vec::is_empty) {
+            (IconName::Plus, strings::ADD_AGENT)
+        } else {
+            (IconName::Pencil, strings::EDIT_AGENTS)
+        };
+        let cards = AGENTS.iter().map(|agent| {
+            let logo = Icon::default().data(agent.logo);
+            self.agent_card(agent.id, agent.name, logo)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let args =
+                        move |folder: PathBuf| vec!["run".into(), agent.id.into(), folder.into()];
+                    this.open_agent(agent.name.into(), args, cx);
+                }))
+        });
+        let own_cards = own.iter().enumerate().map(|(ix, agent)| {
+            let logo = agent
+                .logo()
+                .map_or_else(|| glyph(IconName::Bot), |svg| Icon::default().data(svg));
+            let (name, agent) = (SharedString::from(agent.name.clone()), agent.clone());
+            self.agent_card(("own-agent", ix), name.clone(), logo)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let agent = agent.clone();
+                    this.open_agent(name.clone(), move |folder| agent.run(folder), cx);
+                }))
+        });
         section(strings::CHOOSE_AGENT)
             .child(note(strings::CHOOSE_AGENT_HINT))
             .child(
@@ -1883,16 +1909,43 @@ impl State {
                     .grid()
                     .grid_cols(4)
                     .gap_2()
-                    .children(AGENTS.iter().map(|agent| self.agent_card(agent, cx))),
+                    .children(cards)
+                    .children(own_cards),
+            )
+            .child(
+                pressable(row().id("edit-agents"), p)
+                    .aria_label(label)
+                    .justify_center()
+                    .gap_2()
+                    .h(px(44.))
+                    .rounded_lg()
+                    .border_dashed()
+                    .border_color(rgb(p.line))
+                    .font_weight(FontWeight::MEDIUM)
+                    .hover(|d| d.border_color(rgb(p.blue)))
+                    .child(glyph(icon).size(px(16.)))
+                    .child(label)
+                    .on_click(cx.listener(|this, _, _, cx| this.edit_agents(cx))),
+            )
+            .children(
+                self.own_agents
+                    .as_ref()
+                    .err()
+                    .map(|error| div().text_color(rgb(p.red)).child(error.clone())),
             )
             .child(note(strings::AGENT_WARNING))
     }
 
-    fn agent_card(&self, agent: &'static Agent, cx: &Context<Self>) -> Stateful<Div> {
+    fn agent_card(
+        &self,
+        id: impl Into<ElementId>,
+        name: impl Into<SharedString>,
+        logo: Icon,
+    ) -> Stateful<Div> {
         let p = self.palette();
-        let logo = Icon::default().data(agent.logo);
-        pressable(column().id(agent.id), p)
-            .aria_label(agent.name)
+        let name = name.into();
+        pressable(column().id(id), p)
+            .aria_label(name.clone())
             .items_center()
             .justify_center()
             .gap(px(10.))
@@ -1904,8 +1957,7 @@ impl State {
             .when(self.stopping_sandboxes, |d| d.opacity(0.5))
             .hover(|d| d.border_color(rgb(p.blue)))
             .child(logo.size(px(26.)).text_color(rgb(p.text)))
-            .child(agent.name)
-            .on_click(cx.listener(move |this, _, _, cx| this.open_agent(agent, cx)))
+            .child(div().max_w_full().px_2().truncate().child(name))
     }
 
     fn sandbox_service(&self, cx: &Context<Self>) -> Div {

@@ -18,7 +18,7 @@ use crate::docker::{
     Command, Container, Event, GroupAction, ImageRow, Inspection, Level, Metrics,
     RawLogLine as LogEntry, VolumeRow,
 };
-use crate::sandbox::{self, Agent};
+use crate::sandbox::{self, OwnAgent};
 use crate::theme::{self, SERIES};
 use crate::{strings, timestamp, update};
 
@@ -348,6 +348,8 @@ pub struct State {
     pub failures: HashMap<String, (PendingAction, String)>,
     pub dialog: Option<Dialog>,
     pub sbx: Sbx,
+    /// The agents in `agents.txt`, or why they cannot be shown.
+    pub own_agents: Result<Vec<OwnAgent>, String>,
     pub stopping_sandboxes: bool,
     /// Set while a whole project is selected, so containers added to it join in.
     pub project: Option<String>,
@@ -376,6 +378,12 @@ impl State {
         cx.observe_window_visibility(window, |this, visibility, _, _| {
             this.window_visible = visibility.is_visible();
             this.update_stats_visibility();
+        })
+        .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.load_agents(cx);
+            }
         })
         .detach();
         focus.focus(window, cx);
@@ -462,6 +470,7 @@ impl State {
             failures: HashMap::new(),
             dialog: None,
             sbx: Sbx::default(),
+            own_agents: Ok(Vec::new()),
             stopping_sandboxes: false,
             project: None,
             selected: HashMap::new(),
@@ -581,24 +590,11 @@ impl State {
     }
 
     pub fn open_folder(&mut self, cx: &mut Context<Self>) {
-        let task = cx.background_executor().spawn(async {
-            let windows = system32()
-                .parent()
-                .ok_or_else(|| std::io::Error::other(strings::WINDOWS_MISSING))?;
-            std::process::Command::new(windows.join("explorer.exe"))
-                .arg(crate::bridge::home()?)
-                .spawn()
-                .map(|_| ())
-        });
-        cx.spawn(async move |this, cx| {
-            if let Err(error) = task.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.error = Some(strings::open_folder_error(error));
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        self.launch(
+            || explore(crate::bridge::home()?),
+            strings::open_folder_error,
+            cx,
+        );
     }
 
     pub fn set_engine_power(&mut self, start: bool, cx: &mut Context<Self>) {
@@ -703,6 +699,7 @@ impl State {
         if view.is_disk() {
             self.refresh(cx);
         }
+        self.load_agents(cx);
         if view == View::Sandboxes && !matches!(self.sbx, Sbx::Ready(_)) {
             self.find_sandboxes(cx);
         }
@@ -944,21 +941,26 @@ impl State {
             return;
         };
         let (id, name, distro) = (item.id.clone(), item.name.clone(), self.distro.clone());
-        self.launch(move || launch_shell(&id, &name, distro.as_deref()), cx);
+        self.launch(
+            move || launch_shell(&id, &name, distro.as_deref()),
+            strings::terminal_error,
+            cx,
+        );
     }
 
     fn launch(
         &mut self,
-        terminal: impl FnOnce() -> io::Result<()> + Send + 'static,
+        program: impl FnOnce() -> io::Result<()> + Send + 'static,
+        failed: fn(io::Error) -> String,
         cx: &mut Context<Self>,
     ) {
         self.error = None;
         cx.notify();
-        let launch = cx.background_executor().spawn(async move { terminal() });
+        let launch = cx.background_executor().spawn(async move { program() });
         cx.spawn(async move |this, cx| {
             if let Err(error) = launch.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.error = Some(strings::terminal_error(error));
+                    this.error = Some(failed(error));
                     cx.notify();
                 });
             }
@@ -980,8 +982,34 @@ impl State {
         .detach();
     }
 
-    /// Asks for a folder and opens the agent in its sandbox, which `sbx` creates or resumes.
-    pub fn open_agent(&mut self, agent: &'static Agent, cx: &mut Context<Self>) {
+    /// Reads `agents.txt` again, which the user edits in another window.
+    fn load_agents(&mut self, cx: &mut Context<Self>) {
+        if self.view != View::Sandboxes {
+            return;
+        }
+        let agents = sandbox::own_agents();
+        if agents != self.own_agents {
+            self.own_agents = agents;
+            cx.notify();
+        }
+    }
+
+    pub fn edit_agents(&mut self, cx: &mut Context<Self>) {
+        self.launch(
+            || explore(sandbox::agents_file()?),
+            strings::agents_error,
+            cx,
+        );
+    }
+
+    /// Asks for a folder and opens an agent in its sandbox, which `sbx` creates or resumes.
+    /// `args` gives what `sbx` needs to open it on that folder.
+    pub fn open_agent(
+        &mut self,
+        name: SharedString,
+        args: impl FnOnce(PathBuf) -> Vec<OsString> + 'static,
+        cx: &mut Context<Self>,
+    ) {
         if self.stopping_sandboxes {
             return;
         }
@@ -989,15 +1017,14 @@ impl State {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(strings::open_here(agent.name).into()),
+            prompt: Some(strings::open_here(&name).into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(picked) = picked.await else { return };
             let _ = this.update(cx, |this, cx| match picked {
                 Ok(folders) => {
                     if let Some(folder) = folders.and_then(|mut folders| folders.pop()) {
-                        let args = vec!["run".into(), agent.id.into(), folder.into()];
-                        this.open_sbx(agent.name, args, cx);
+                        this.open_sbx(&name, args(folder), cx);
                     }
                 }
                 Err(error) => {
@@ -1015,7 +1042,11 @@ impl State {
         let mut command = vec![sbx.clone().into_os_string()];
         command.extend(args);
         let title = strings::terminal_title(name);
-        self.launch(move || open_terminal(&title, &command), cx);
+        self.launch(
+            move || open_terminal(&title, &command),
+            strings::terminal_error,
+            cx,
+        );
     }
 
     fn stop_sandboxes(&mut self, cx: &mut Context<Self>) {
@@ -1325,6 +1356,17 @@ fn shell_args(id: &str, distro: Option<&str>) -> io::Result<Vec<OsString>> {
     }
     args.extend(["exec", "-it", id, "sh", "-c", SHELL].map(OsString::from));
     Ok(args)
+}
+
+/// Opens a folder, or a file in the program that Windows uses for it.
+fn explore(path: PathBuf) -> io::Result<()> {
+    let windows = system32()
+        .parent()
+        .ok_or_else(|| io::Error::other(strings::WINDOWS_MISSING))?;
+    std::process::Command::new(windows.join("explorer.exe"))
+        .arg(path)
+        .spawn()
+        .map(|_| ())
 }
 
 /// Windows Terminal splits its command line at semicolons, even inside an argument.
