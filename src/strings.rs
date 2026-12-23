@@ -77,7 +77,7 @@ pub const INSPECT_FAILED: &str = "Could not read the container details";
 
 // Sandboxes
 pub const SET_UP_SANDBOXES: &str = "Set up Docker Sandboxes";
-pub const SANDBOXES_HINT: &str = "Run Claude Code or Codex in a virtual machine of its own, apart from your PC. You need Windows 11 and a Docker account.";
+pub const SANDBOXES_HINT: &str = "Run Claude Code, Codex and other agents in virtual machines, apart from your PC. You need Windows 11 and a Docker account.";
 /// What to do in PowerShell before the first sandbox, in order.
 pub const SANDBOX_STEPS: [(&str, &str); 3] = [
     (
@@ -90,9 +90,10 @@ pub const SANDBOX_STEPS: [(&str, &str); 3] = [
 pub const COPY: &str = "Copy";
 pub const COPIED: &str = "Copied";
 pub const CHECK_AGAIN: &str = "Check again";
-pub const OPEN_AGENT: &str = "Open an agent";
-pub const AGENT_WARNING: &str = "Each folder has its own sandbox. The agent does not ask before it acts, and it can change or delete anything in the folder that you choose.";
-pub const CHOOSE_FOLDER: &str = "Choose folder…";
+pub const CHOOSE_AGENT: &str = "Choose an agent";
+pub const CHOOSE_AGENT_HINT: &str =
+    "Then pick the folder to work on. It opens in a terminal, in a virtual machine of its own.";
+pub const AGENT_WARNING: &str = "Agents do not ask before they act. They can change or delete anything in the folder, and two agents on the same folder share its files.";
 pub const MANAGE: &str = "Manage";
 pub const DASHBOARD: &str = "Your sandboxes";
 pub const DASHBOARD_HINT: &str = "See them, stop them or delete them in a terminal";
@@ -398,6 +399,10 @@ pub fn open_folder_error(error: impl Display) -> String {
 
 pub fn terminal_error(error: impl Display) -> String {
     format!("Could not open the terminal · {error}")
+}
+
+pub fn open_here(agent: &str) -> String {
+    format!("Open {agent} here")
 }
 
 pub fn stop_sandboxes_error(error: impl Display) -> String {

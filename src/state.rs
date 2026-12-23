@@ -18,8 +18,9 @@ use crate::docker::{
     Command, Container, Event, GroupAction, ImageRow, Inspection, Level, Metrics,
     RawLogLine as LogEntry, VolumeRow,
 };
+use crate::sandbox::{self, Agent};
 use crate::theme::{self, SERIES};
-use crate::{sandbox, strings, timestamp, update};
+use crate::{strings, timestamp, update};
 
 const LIMIT: usize = 5000;
 /// Height of a log line that takes a single row.
@@ -980,19 +981,23 @@ impl State {
     }
 
     /// Asks for a folder and opens the agent in its sandbox, which `sbx` creates or resumes.
-    pub fn open_agent(&mut self, agent: &'static str, name: &'static str, cx: &mut Context<Self>) {
+    pub fn open_agent(&mut self, agent: &'static Agent, cx: &mut Context<Self>) {
+        if self.stopping_sandboxes {
+            return;
+        }
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(strings::OPEN.into()),
+            prompt: Some(strings::open_here(agent.name).into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(picked) = picked.await else { return };
             let _ = this.update(cx, |this, cx| match picked {
                 Ok(folders) => {
                     if let Some(folder) = folders.and_then(|mut folders| folders.pop()) {
-                        this.open_sbx(name, vec!["run".into(), agent.into(), folder.into()], cx);
+                        let args = vec!["run".into(), agent.id.into(), folder.into()];
+                        this.open_sbx(agent.name, args, cx);
                     }
                 }
                 Err(error) => {

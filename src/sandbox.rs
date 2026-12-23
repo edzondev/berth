@@ -9,8 +9,61 @@ use std::{
 
 use crate::{consts::CREATE_NO_WINDOW, strings, update::version};
 
-/// The name that `sbx` gives to each agent, and its own.
-pub const AGENTS: [(&str, &str); 2] = [("claude", "Claude Code"), ("codex", "Codex")];
+pub struct Agent {
+    /// What `sbx` calls it.
+    pub id: &'static str,
+    pub name: &'static str,
+    pub logo: Option<&'static [u8]>,
+}
+
+macro_rules! logo {
+    ($file:literal) => {
+        Some(include_bytes!(concat!("../assets/agents/", $file, ".svg")))
+    };
+}
+
+pub static AGENTS: [Agent; 8] = [
+    Agent {
+        id: "claude",
+        name: "Claude Code",
+        logo: logo!("claude"),
+    },
+    Agent {
+        id: "codex",
+        name: "Codex",
+        logo: logo!("codex"),
+    },
+    Agent {
+        id: "copilot",
+        name: "Copilot",
+        logo: logo!("copilot"),
+    },
+    Agent {
+        id: "cursor",
+        name: "Cursor",
+        logo: logo!("cursor"),
+    },
+    Agent {
+        id: "devin",
+        name: "Devin",
+        logo: logo!("devin"),
+    },
+    Agent {
+        id: "droid",
+        name: "Droid",
+        logo: None,
+    },
+    Agent {
+        id: "kiro",
+        name: "Kiro",
+        logo: logo!("kiro"),
+    },
+    Agent {
+        id: "opencode",
+        name: "OpenCode",
+        logo: logo!("opencode"),
+    },
+];
 
 /// Stopping the service of 0.55.0 could delete the sandboxes the next time it started.
 const MIN_VERSION: [u64; 3] = [0, 55, 2];

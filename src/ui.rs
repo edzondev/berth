@@ -20,7 +20,7 @@ use crate::{
     bridge::ENGINE,
     consts::STANDALONE,
     docker::{Container, GroupAction, Level},
-    sandbox,
+    sandbox::{AGENTS, Agent},
     state::{
         self, Dialog, DiskJob, LOG_ROW, PAUSE_LIMIT, PendingAction, Sbx, State, UpdateState, View,
     },
@@ -1875,17 +1875,39 @@ impl State {
 
     fn sandbox_agents(&self, cx: &Context<Self>) -> Div {
         let p = self.palette();
-        section(strings::OPEN_AGENT)
-            .child(div().text_color(rgb(p.muted)).child(strings::AGENT_WARNING))
-            .children(sandbox::AGENTS.map(|(agent, name)| {
-                line(p, name, None).child(
-                    button(agent, strings::CHOOSE_FOLDER)
-                        .disabled(self.stopping_sandboxes)
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.open_agent(agent, name, cx)),
-                        ),
-                )
-            }))
+        let note = |text: &'static str| div().text_color(rgb(p.muted)).child(text);
+        section(strings::CHOOSE_AGENT)
+            .child(note(strings::CHOOSE_AGENT_HINT))
+            .child(
+                div()
+                    .grid()
+                    .grid_cols(4)
+                    .gap_2()
+                    .children(AGENTS.iter().map(|agent| self.agent_card(agent, cx))),
+            )
+            .child(note(strings::AGENT_WARNING))
+    }
+
+    fn agent_card(&self, agent: &'static Agent, cx: &Context<Self>) -> Stateful<Div> {
+        let p = self.palette();
+        let logo = agent
+            .logo
+            .map_or_else(|| glyph(IconName::Bot), |svg| Icon::default().data(svg));
+        pressable(column().id(agent.id), p)
+            .aria_label(agent.name)
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .h(px(92.))
+            .rounded_lg()
+            .bg(rgb(p.raise))
+            .border_color(rgb(p.line))
+            .font_weight(FontWeight::MEDIUM)
+            .when(self.stopping_sandboxes, |d| d.opacity(0.5))
+            .hover(|d| d.border_color(rgb(p.blue)))
+            .child(logo.size(px(26.)).text_color(rgb(p.text)))
+            .child(agent.name)
+            .on_click(cx.listener(move |this, _, _, cx| this.open_agent(agent, cx)))
     }
 
     fn sandbox_service(&self, cx: &Context<Self>) -> Div {
