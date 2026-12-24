@@ -46,8 +46,8 @@ struct ListDrag;
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
-        Bot, CircleStop, Container, Eraser, KeyRound, Layers, Pencil, Plus, Power, TextWrap, Trash,
-        X
+        Bot, CircleStop, Container, Download, Eraser, KeyRound, Layers, Pencil, Plus, Power,
+        Terminal, TextWrap, Trash, X
     ]
 );
 
@@ -2345,7 +2345,7 @@ impl State {
             .py_2()
             .when(index > 0, |d| d.border_t_1().border_color(rgb(p.line)))
             .child(
-                tile(p, on, Icon::new(IconName::Terminal).size(px(20.)))
+                tile(p, on, glyph(IconName::Terminal).size(px(20.)))
                     .children(kind.map(|kind| badge(p, kind))),
             )
             .child(about(p, name.to_owned(), note))
@@ -2526,7 +2526,7 @@ impl State {
             UpdateState::Checking | UpdateState::Downloading | UpdateState::Installing
         );
         button("update", label)
-            .icon(Icon::new(icon).size(px(14.)))
+            .icon(glyph(icon).size(px(14.)))
             .when(primary, |b| b.primary())
             .loading(busy)
             .disabled(busy)
