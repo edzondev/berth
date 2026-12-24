@@ -265,6 +265,10 @@ mod tests {
             ["run", "--name", &name, "--model", "gemma4", "claude", "app"]
         );
         assert_eq!(
+            agent("Mine = --clone claude").run(folder.clone()),
+            ["run", "--name", &name, "--clone", "claude", "app"]
+        );
+        assert_eq!(
             agent("Mine = claude -- --resume").run(folder),
             ["run", "--name", &name, "claude", "app", "--", "--resume"]
         );

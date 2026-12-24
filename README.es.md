@@ -72,7 +72,8 @@ cargo build --release --locked
 - Los sandboxes necesitan Windows 11, una cuenta de Docker y `sbx` 0.55.2 o posterior, el programa de Docker, que Berth no instala. La página **Sandboxes** muestra los comandos. No usan el motor de Berth.
 - La mayoría de los agentes te piden iniciar sesión la primera vez. Copilot necesita un token de GitHub antes de abrirlo: `sbx secret set github --command 'gh auth token'`. OpenCode necesita una clave de tu proveedor de modelos: pulsa **Add key…** en la misma página. `sbx` la pide en una terminal y la guarda en Windows. Grok no viene con `sbx`, que lo descarga de Docker Hub la primera vez y puede pedirte que apruebes sus permisos.
 - Tus propios agentes van en `%LOCALAPPDATA%\Berth\agents.txt`, uno por línea: un nombre, `=` y lo que va después de `sbx run`. **Add your own agent or model** abre el archivo, que explica el resto. Cada línea tiene su propio sandbox en cada carpeta. Elegir un modelo es experimental en `sbx`, y Berth no lo activa por ti.
-- Un agente en un sandbox puede cambiar o borrar cualquier cosa de la carpeta que elijas. El servicio de `sbx` sigue en marcha al cerrar un sandbox. Para liberar su memoria, detenlo desde la misma página.
+- Un agente en un sandbox puede cambiar o borrar cualquier cosa de la carpeta que elijas, y dejar archivos que luego se ejecutan en tu PC, como hooks de Git o tareas del editor. Revisa lo que hizo. Para darle una copia de un proyecto Git, usa el ejemplo con `--clone` de `agents.txt`.
+- El servicio de `sbx` sigue en marcha al cerrar un sandbox. Para liberar su memoria, detenlo desde la misma página.
 
 ## Desinstalar
 

@@ -93,7 +93,7 @@ pub const CHECK_AGAIN: &str = "Check again";
 pub const CHOOSE_AGENT: &str = "Choose an agent";
 pub const CHOOSE_AGENT_HINT: &str =
     "Then pick the folder to work on. It opens in a terminal, in a virtual machine of its own.";
-pub const AGENT_WARNING: &str = "Agents do not ask before they act. They can change or delete anything in the folder, and two agents on the same folder share its files.";
+pub const AGENT_WARNING: &str = "Agents do not ask before they act. They can change or delete anything in the folder, and two agents on the same folder share its files. They can also leave files that run on your PC later, such as Git hooks or editor tasks, so review what they did.";
 pub const ADD_AGENT: &str = "Add your own agent or model";
 pub const EDIT_AGENTS: &str = "Edit your agents";
 /// What `agents.txt` says until the user adds an agent.
@@ -113,10 +113,15 @@ pub const AGENTS_TEMPLATE: &str = r##"# Your own agents, one per line:
 # A provider needs its key: use "Add key" in Berth.
 # A kit from someone else runs its code with access to your folder.
 #
+# With --clone, the agent works on a copy of a Git project and your folder
+# stays as it is. Get its commits with "git fetch" while the sandbox runs.
+# Deleting the sandbox deletes the copy.
+#
 # Examples. Remove the # to use one:
 #
 # Claude + Kimi = --provider openrouter --model moonshotai/kimi-k3 claude
 # Gemma local = --provider ollama --model gemma4 opencode
+# Claude on a copy = --clone claude
 # My agent = C:\kits\my-agent
 "##;
 pub const MANAGE: &str = "Manage";
