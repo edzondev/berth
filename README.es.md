@@ -65,6 +65,7 @@ cargo build --release --locked
 ## Conviene saber
 
 - Las carpetas de Windows son más lentas que los volúmenes de Docker, y los contenedores no reciben aviso cuando cambia un archivo en ellas. Para recargar tu código, usa `docker compose watch` con una sección `develop.watch` en lugar de montar la carpeta.
+- Para usar `docker` desde Ubuntu u otra distribución de WSL, actívalo en **Settings**, en **Docker in Linux**. Berth pone ahí la línea de comandos de Docker y la quita al desactivarlo. Funciona con una distribución a la vez, y los contenedores solo ven sus carpetas de `/home`, a la velocidad de Linux. La distribución necesita systemd y no tener su propio Docker. Al arrancar el motor, también arranca un momento la distribución.
 - Los contenedores pueden usar los discos fijos conectados al arrancar el motor. Para memorias USB y unidades de red, copia antes los archivos.
 - `host.docker.internal` llega a los servidores que escuchan en todas las interfaces (`0.0.0.0`), no solo en `127.0.0.1`, y el firewall de Windows tiene que permitirlo. Necesita el modo de red predeterminado de WSL (NAT).
 - El motor guarda hasta 20 GB de caché de build y los últimos 30 MB de logs de cada contenedor nuevo. Para cambiarlo, edita `/etc/docker/daemon.json` en `berth-engine`. Berth nunca reemplaza ese archivo.
@@ -77,6 +78,7 @@ cargo build --release --locked
 
 ## Desinstalar
 
+- Si usas `docker` desde otra distribución de WSL, desactívalo en **Settings**.
 - Ejecuta `wsl --unregister berth-engine`. **Esto borra las imágenes, los contenedores y los volúmenes del motor de Berth.**
 - Quita `%LOCALAPPDATA%\Berth\bin` del `PATH` de usuario.
 - Borra la carpeta `%LOCALAPPDATA%\Berth` y el archivo `berth.exe`.

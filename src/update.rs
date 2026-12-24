@@ -11,11 +11,13 @@ use serde_json::Value;
 
 use crate::{bridge, consts::*, strings::*, timestamp};
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub struct Settings {
     pub auto_update: bool,
     pub last_check: u64,
     pub light: bool,
+    /// The Linux distribution that uses the engine of Berth.
+    pub linux: Option<String>,
 }
 
 impl Settings {
@@ -36,6 +38,7 @@ impl Settings {
                     settings.last_check = value.parse().unwrap_or_default()
                 }
                 Some(("theme", value)) => settings.light = value == "light",
+                Some(("linux", name)) if !name.is_empty() => settings.linux = Some(name.to_owned()),
                 _ => {}
             }
         }
@@ -60,10 +63,11 @@ impl Settings {
         fs::write(
             &temp,
             format!(
-                "auto_update={}\nlast_check={}\ntheme={}\n",
+                "auto_update={}\nlast_check={}\ntheme={}\nlinux={}\n",
                 u8::from(self.auto_update),
                 self.last_check,
-                if self.light { "light" } else { "dark" }
+                if self.light { "light" } else { "dark" },
+                self.linux.as_deref().unwrap_or_default()
             ),
         )?;
         fs::rename(temp, path)
@@ -383,6 +387,11 @@ mod tests {
         assert!(!Settings::parse("auto_update=1\n").light);
         assert!(!Settings::parse("theme=dark\n").light);
         assert!(Settings::parse("theme=light\n").light);
+        assert_eq!(Settings::parse("linux=\n").linux, None);
+        assert_eq!(
+            Settings::parse("linux=Ubuntu\n").linux.as_deref(),
+            Some("Ubuntu")
+        );
     }
 
     #[test]

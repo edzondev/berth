@@ -39,6 +39,8 @@ pub const ENGINE_TIMEOUT_SECS: u64 = 120;
 // WSL only mounts the fixed drives that it finds when it starts, and leaves the folders of
 // earlier ones. For any other drive, the engine would create the folder inside its own disk, so
 // /mnt itself is read-only. The drives are not.
+// The second socket is for another distribution. Only root can reach it until the user turns
+// that on. Docker does not start if daemon.json also has sockets.
 // With WSL's default network, the way out of the virtual machine is Windows itself.
 pub const DOCKERD: &str = r#"[ -s /etc/docker/daemon.json ] || {
     mkdir -p /etc/docker
@@ -50,9 +52,12 @@ pub const DOCKERD: &str = r#"[ -s /etc/docker/daemon.json ] || {
 }
 rmdir /mnt/?
 mount -o rbind /mnt /mnt && mount -o remount,ro,bind /mnt
+mkdir -p /mnt/wsl/berth && chmod 700 /mnt/wsl/berth &&
+    ! grep -q '"hosts"' /etc/docker/daemon.json &&
+    set -- -H unix:///var/run/docker.sock -H unix:///mnt/wsl/berth/docker.sock
 [ "$(wslinfo --networking-mode)" = nat ] &&
     host=$(ip route show default | awk '{ print $3; exit }')
-exec /usr/bin/dockerd --ip 127.0.0.1 ${host:+--host-gateway-ip "$host"}"#;
+exec /usr/bin/dockerd --ip 127.0.0.1 ${host:+--host-gateway-ip "$host"} "$@""#;
 
 // FILETIME counts 100 ns intervals since 1601-01-01 UTC.
 pub const UNIX_EPOCH_TICKS: i128 = 116_444_736_000_000_000;
@@ -78,3 +83,11 @@ pub const COMPOSE_SHA: &str = "7a0e8c884521adfb5dbf7c6250f89172cd7f5cb68ce284c40
 // matches the SHA-256 in its provenance.json.
 pub const BUILDX_URL: &str = "https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.windows-amd64.exe";
 pub const BUILDX_SHA: &str = "4a665d2c71f6f87a42313cb8847b8e834e2dfb1626a1b57fcdbaacf41a6c8387";
+
+// The same versions, for the Linux distribution that uses the engine.
+pub const LINUX_DOCKER_URL: &str = "https://download.docker.com/linux/static/stable/x86_64/docker-cli_29.10.2.tgz";
+pub const LINUX_DOCKER_SHA: &str = "dad5400a24569ff4c5e2c37365016d1e77923fbcd28889af17016c5789c529f4";
+pub const LINUX_COMPOSE_URL: &str = "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-x86_64";
+pub const LINUX_COMPOSE_SHA: &str = "cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359";
+pub const LINUX_BUILDX_URL: &str = "https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-amd64";
+pub const LINUX_BUILDX_SHA: &str = "903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4";

@@ -20,7 +20,7 @@ use crate::docker::{
 };
 use crate::sandbox::{self, OwnAgent, Sandboxes};
 use crate::theme::{self, SERIES};
-use crate::{strings, timestamp, update};
+use crate::{linux, strings, timestamp, update};
 
 const LIMIT: usize = 5000;
 /// Height of a log line that takes a single row.
@@ -341,6 +341,12 @@ pub struct State {
     /// What the disk of Berth's engine takes, for Settings.
     pub disk_space: Option<DiskSpace>,
     measuring_disk: Option<Task<()>>,
+    /// The Linux distributions that can use the engine, for Settings.
+    pub distributions: Vec<String>,
+    /// The ones that turned out not to be able to, and why.
+    pub refused: HashMap<String, &'static str>,
+    /// The one that Berth is changing, and whether it will use the engine.
+    pub changing_linux: Option<(String, bool)>,
     pub notice: Option<(String, Instant)>,
     pub inspecting: Option<String>,
     pub inspection: Option<Inspection>,
@@ -469,6 +475,9 @@ impl State {
             disk_job: None,
             disk_space: None,
             measuring_disk: None,
+            distributions: Vec::new(),
+            refused: HashMap::new(),
+            changing_linux: None,
             notice: None,
             inspecting: None,
             inspection: None,
@@ -525,9 +534,7 @@ impl State {
 
     pub fn set_light(&mut self, light: bool, cx: &mut Context<Self>) {
         self.settings.light = light;
-        if let Err(error) = self.settings.save() {
-            self.error = Some(error.to_string());
-        }
+        self.save_settings();
         theme::apply(light, cx);
         cx.notify();
     }
@@ -545,9 +552,7 @@ impl State {
             return;
         }
         self.settings.last_check = timestamp::now().as_secs();
-        if let Err(error) = self.settings.save() {
-            self.error = Some(error.to_string());
-        }
+        self.save_settings();
         self.updater = UpdateState::Checking;
         let task = cx.background_executor().spawn(async { update::check() });
         cx.spawn(async move |this, cx| {
@@ -735,6 +740,8 @@ impl State {
         }
         self.read_sandboxes(cx);
         self.measure_disk(cx);
+        self.refused.clear();
+        self.list_distributions(cx);
         cx.notify();
     }
 
@@ -760,6 +767,105 @@ impl State {
                 cx.notify();
             });
         }));
+    }
+
+    fn list_distributions(&mut self, cx: &mut Context<Self>) {
+        if self.view != View::Settings || !self.own_engine() {
+            return;
+        }
+        let task = cx
+            .background_executor()
+            .spawn(async { linux::wait(linux::list()) });
+        cx.spawn(async move |this, cx| {
+            let Ok(names) = task.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                // The user can delete a distribution at any time.
+                if this.changing_linux.is_none()
+                    && this
+                        .settings
+                        .linux
+                        .take_if(|name| !names.contains(name))
+                        .is_some()
+                {
+                    this.save_settings();
+                }
+                this.distributions = names;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Lets a Linux distribution use the engine, or stops it if it already does.
+    pub fn toggle_linux(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.changing_linux.is_some() {
+            return;
+        }
+        let old = self.settings.linux.clone();
+        let new = (old.as_ref() != Some(&name)).then(|| name.clone());
+        self.changing_linux = Some((name.clone(), new.is_some()));
+        self.error = None;
+        let on = self.connection.is_ok();
+        let task = cx.background_executor().spawn({
+            let new = new.clone();
+            async move { linux::wait(linux::change(old.as_deref(), new.as_deref(), on)) }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(None) => {
+                        this.settings.linux = new;
+                        this.save_settings();
+                        this.share_linux(cx);
+                    }
+                    Ok(Some(reason)) => {
+                        this.refused.insert(name, reason);
+                        this.changing_linux = None;
+                    }
+                    Err(error) => {
+                        this.error = Some(strings::linux_error(&name, error));
+                        this.changing_linux = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Connects the distribution that uses the engine to it, which is needed after each start.
+    fn share_linux(&mut self, cx: &mut Context<Self>) {
+        self.changing_linux = None;
+        let on = self.own_engine() && self.connection.is_ok();
+        let Some(name) = self.settings.linux.clone().filter(|_| on) else {
+            return;
+        };
+        self.changing_linux = Some((name.clone(), true));
+        let task = cx.background_executor().spawn({
+            let name = name.clone();
+            async move { linux::wait(linux::share(&name)) }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.changing_linux = None;
+                if let Err(error) = result
+                    && this.connection.is_ok()
+                {
+                    this.error = Some(strings::linux_error(&name, error));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_settings(&mut self) {
+        if let Err(error) = self.settings.save() {
+            self.error = Some(error.to_string());
+        }
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -1313,7 +1419,11 @@ impl State {
                 if self.connection.is_ok() && status.is_err() {
                     self.error = None;
                 }
+                let started = self.connection.is_err() && status.is_ok();
                 self.connection = status;
+                if started && self.changing_linux.is_none() {
+                    self.share_linux(cx);
+                }
                 self.update_stats_visibility();
                 if status.is_err() {
                     self.close_inspection();
@@ -1333,6 +1443,9 @@ impl State {
                     self.refresh(cx);
                 }
                 self.measure_disk(cx);
+                if self.distributions.is_empty() {
+                    self.list_distributions(cx);
+                }
             }
             Event::ContainersUpdated {
                 mut items,
