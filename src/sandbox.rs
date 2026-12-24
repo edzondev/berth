@@ -277,11 +277,10 @@ fn parse_sandboxes(text: &str) -> io::Result<Vec<Sandbox>> {
     let items: Option<Vec<Value>> = serde_json::from_str(text)?;
     let sandbox = |item: &Value| {
         let text = |key: &str| item[key].as_str().unwrap_or_default();
-        let folder = item["workspaces"][0].as_str();
         Sandbox {
             name: text("name").into(),
             running: text("status").starts_with("running"),
-            folder: folder.unwrap_or_else(|| text("workspace")).into(),
+            folder: item["workspaces"][0].as_str().unwrap_or_default().into(),
             agent: text("agent").into(),
         }
     };
@@ -505,9 +504,9 @@ mod tests {
         let name = sandbox_name("Claude + Kimi", Path::new("work/shop"));
         let text = format!(
             r#"[
-                {{"name": "claude-shop", "agent": "claude", "status": "running", "workspace": "work/shop"}},
-                {{"name": "grok-api", "agent": "grok", "status": "stopped", "workspaces": ["work/api"]}},
-                {{"name": "{name}", "agent": "claude", "status": "running (detached)", "workspace": "work/shop"}},
+                {{"name": "claude-shop", "agent": "claude", "status": "running", "workspaces": ["work/shop"]}},
+                {{"name": "grok-api", "agent": "grok", "status": "stopped", "workspaces": ["work/api", "work/docs"]}},
+                {{"name": "{name}", "agent": "claude", "status": "running", "detached": true, "workspaces": ["work/shop"]}},
                 {{"name": "shell-1", "agent": "shell"}}
             ]"#
         );
