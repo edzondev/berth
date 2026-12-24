@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     ffi::{OsStr, OsString},
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -12,13 +12,13 @@ use gpui_kit::{
     *,
 };
 
-use crate::bridge::system32;
-use crate::consts::STANDALONE;
+use crate::bridge::{self, DiskSpace, ENGINE, system32};
+use crate::consts::{SANDBOXES_PERIOD, STANDALONE};
 use crate::docker::{
     Command, Container, Event, GroupAction, ImageRow, Inspection, Level, Metrics,
     RawLogLine as LogEntry, VolumeRow,
 };
-use crate::sandbox::{self, Agent};
+use crate::sandbox::{self, OwnAgent, Sandboxes};
 use crate::theme::{self, SERIES};
 use crate::{strings, timestamp, update};
 
@@ -56,6 +56,15 @@ pub enum Sbx {
     Checking,
     Missing,
     Ready(PathBuf),
+}
+
+impl Sbx {
+    fn path(&self) -> Option<PathBuf> {
+        match self {
+            Self::Ready(path) => Some(path.clone()),
+            Self::Checking | Self::Missing => None,
+        }
+    }
 }
 
 /// A question that blocks the window until it is answered.
@@ -303,7 +312,9 @@ fn targets<'a>(
 }
 
 pub enum UpdateState {
+    /// Berth has not looked for updates since it started.
     Idle,
+    UpToDate,
     Checking,
     Minor(update::Release),
     Downloading,
@@ -327,6 +338,9 @@ pub struct State {
     /// Bytes in use and bytes no container uses, unless the engine cannot tell.
     pub disk_usage: Option<(u64, u64)>,
     pub disk_job: Option<DiskJob>,
+    /// What the disk of Berth's engine takes, for Settings.
+    pub disk_space: Option<DiskSpace>,
+    measuring_disk: Option<Task<()>>,
     pub notice: Option<(String, Instant)>,
     pub inspecting: Option<String>,
     pub inspection: Option<Inspection>,
@@ -348,7 +362,14 @@ pub struct State {
     pub failures: HashMap<String, (PendingAction, String)>,
     pub dialog: Option<Dialog>,
     pub sbx: Sbx,
+    /// The agents in `agents.txt`, or why they cannot be shown.
+    pub own_agents: Result<Vec<OwnAgent>, String>,
+    /// Nothing until Berth reads them for the first time.
+    pub sandboxes: Option<Sandboxes>,
+    pub sandbox_actions: HashMap<String, PendingAction>,
     pub stopping_sandboxes: bool,
+    reading_sandboxes: bool,
+    next_reading: Option<Task<()>>,
     /// Set while a whole project is selected, so containers added to it join in.
     pub project: Option<String>,
     /// Containers whose logs are open, with their color in the theme's series.
@@ -373,9 +394,17 @@ impl State {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
-        cx.observe_window_visibility(window, |this, visibility, _, _| {
+        cx.observe_window_visibility(window, |this, visibility, _, cx| {
             this.window_visible = visibility.is_visible();
             this.update_stats_visibility();
+            this.read_sandboxes(cx);
+        })
+        .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.load_agents(cx);
+                this.read_sandboxes(cx);
+            }
         })
         .detach();
         focus.focus(window, cx);
@@ -438,6 +467,8 @@ impl State {
             disk_indices: Vec::new(),
             disk_usage: None,
             disk_job: None,
+            disk_space: None,
+            measuring_disk: None,
             notice: None,
             inspecting: None,
             inspection: None,
@@ -462,7 +493,12 @@ impl State {
             failures: HashMap::new(),
             dialog: None,
             sbx: Sbx::default(),
+            own_agents: Ok(Vec::new()),
+            sandboxes: None,
+            sandbox_actions: HashMap::new(),
             stopping_sandboxes: false,
+            reading_sandboxes: false,
+            next_reading: None,
             project: None,
             selected: HashMap::new(),
             details: false,
@@ -473,7 +509,7 @@ impl State {
             error: None,
         };
         if state.settings.due(timestamp::now().as_secs()) {
-            state.check_updates(true, cx);
+            state.check_updates(cx);
         }
         state
     }
@@ -496,8 +532,16 @@ impl State {
         cx.notify();
     }
 
-    pub fn check_updates(&mut self, automatic: bool, cx: &mut Context<Self>) {
-        if !matches!(self.updater, UpdateState::Idle | UpdateState::Message(_)) {
+    /// Nothing to do with updates is under way or waits for an answer.
+    pub fn can_check_updates(&self) -> bool {
+        matches!(
+            self.updater,
+            UpdateState::Idle | UpdateState::UpToDate | UpdateState::Message(_)
+        )
+    }
+
+    pub fn check_updates(&mut self, cx: &mut Context<Self>) {
+        if !self.can_check_updates() {
             return;
         }
         self.settings.last_check = timestamp::now().as_secs();
@@ -514,8 +558,7 @@ impl State {
                         this.updater = UpdateState::Minor(release);
                     }
                     Ok(Some(release)) => this.download_update(release, cx),
-                    Ok(None) if automatic => this.updater = UpdateState::Idle,
-                    Ok(None) => this.updater = UpdateState::Message(strings::UP_TO_DATE.into()),
+                    Ok(None) => this.updater = UpdateState::UpToDate,
                     Err(error) => this.updater = UpdateState::Message(error.to_string()),
                 }
                 cx.notify();
@@ -581,24 +624,7 @@ impl State {
     }
 
     pub fn open_folder(&mut self, cx: &mut Context<Self>) {
-        let task = cx.background_executor().spawn(async {
-            let windows = system32()
-                .parent()
-                .ok_or_else(|| std::io::Error::other(strings::WINDOWS_MISSING))?;
-            std::process::Command::new(windows.join("explorer.exe"))
-                .arg(crate::bridge::home()?)
-                .spawn()
-                .map(|_| ())
-        });
-        cx.spawn(async move |this, cx| {
-            if let Err(error) = task.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.error = Some(strings::open_folder_error(error));
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        self.launch(|| explore(bridge::home()?), strings::open_folder_error, cx);
     }
 
     pub fn set_engine_power(&mut self, start: bool, cx: &mut Context<Self>) {
@@ -703,10 +729,37 @@ impl State {
         if view.is_disk() {
             self.refresh(cx);
         }
+        self.load_agents(cx);
         if view == View::Sandboxes && !matches!(self.sbx, Sbx::Ready(_)) {
             self.find_sandboxes(cx);
         }
+        self.read_sandboxes(cx);
+        self.measure_disk(cx);
         cx.notify();
+    }
+
+    pub fn own_engine(&self) -> bool {
+        self.distro
+            .as_ref()
+            .is_some_and(|distro| distro.eq_ignore_ascii_case(ENGINE))
+    }
+
+    /// Measures the disk of the engine while it is on screen.
+    fn measure_disk(&mut self, cx: &mut Context<Self>) {
+        if self.view != View::Settings || !self.own_engine() {
+            return;
+        }
+        let on = self.connection.is_ok();
+        let task = cx
+            .background_executor()
+            .spawn(async move { bridge::disk_space(on) });
+        self.measuring_disk = Some(cx.spawn(async move |this, cx| {
+            let space = task.await.ok();
+            let _ = this.update(cx, |this, cx| {
+                this.disk_space = space;
+                cx.notify();
+            });
+        }));
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -764,12 +817,15 @@ impl State {
             Some(Dialog::Delete(id)) if self.view == View::Containers => {
                 self.run_one(&id, PendingAction::Removing, cx);
             }
+            Some(Dialog::Delete(name)) if self.view == View::Sandboxes => {
+                self.run_sandbox(name, PendingAction::Removing, cx);
+            }
             Some(Dialog::Delete(id)) => self.clean_disk(Some(id), cx),
             Some(Dialog::Prune) => self.clean_disk(None, cx),
             Some(Dialog::ClearBuildCache) => {
                 self.run_disk(Command::ClearBuildCache, DiskJob::ClearBuildCache, cx);
             }
-            Some(Dialog::StopSandboxes) => self.stop_sandboxes(cx),
+            Some(Dialog::StopSandboxes) => self.stop_sandboxes(sandbox::stop_all, cx),
             None => self.confirm_update(cx),
         }
         cx.notify();
@@ -944,21 +1000,26 @@ impl State {
             return;
         };
         let (id, name, distro) = (item.id.clone(), item.name.clone(), self.distro.clone());
-        self.launch(move || launch_shell(&id, &name, distro.as_deref()), cx);
+        self.launch(
+            move || launch_shell(&id, &name, distro.as_deref()),
+            strings::terminal_error,
+            cx,
+        );
     }
 
     fn launch(
         &mut self,
-        terminal: impl FnOnce() -> io::Result<()> + Send + 'static,
+        program: impl FnOnce() -> io::Result<()> + Send + 'static,
+        failed: fn(io::Error) -> String,
         cx: &mut Context<Self>,
     ) {
         self.error = None;
         cx.notify();
-        let launch = cx.background_executor().spawn(async move { terminal() });
+        let launch = cx.background_executor().spawn(async move { program() });
         cx.spawn(async move |this, cx| {
             if let Err(error) = launch.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.error = Some(strings::terminal_error(error));
+                    this.error = Some(failed(error));
                     cx.notify();
                 });
             }
@@ -974,14 +1035,41 @@ impl State {
             let found = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.sbx = found.map_or(Sbx::Missing, Sbx::Ready);
+                this.read_sandboxes(cx);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    /// Asks for a folder and opens the agent in its sandbox, which `sbx` creates or resumes.
-    pub fn open_agent(&mut self, agent: &'static Agent, cx: &mut Context<Self>) {
+    /// Reads `agents.txt` again, which the user edits in another window.
+    fn load_agents(&mut self, cx: &mut Context<Self>) {
+        if self.view != View::Sandboxes {
+            return;
+        }
+        let agents = sandbox::own_agents();
+        if agents != self.own_agents {
+            self.own_agents = agents;
+            cx.notify();
+        }
+    }
+
+    pub fn edit_agents(&mut self, cx: &mut Context<Self>) {
+        self.launch(
+            || explore(sandbox::agents_file()?),
+            strings::agents_error,
+            cx,
+        );
+    }
+
+    /// Asks for a folder and opens an agent in its sandbox, which `sbx` creates or resumes.
+    /// `args` gives what `sbx` needs to open it on that folder.
+    pub fn open_agent(
+        &mut self,
+        name: SharedString,
+        args: impl FnOnce(PathBuf) -> Vec<OsString> + 'static,
+        cx: &mut Context<Self>,
+    ) {
         if self.stopping_sandboxes {
             return;
         }
@@ -989,15 +1077,14 @@ impl State {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(strings::open_here(agent.name).into()),
+            prompt: Some(strings::open_here(&name).into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(picked) = picked.await else { return };
             let _ = this.update(cx, |this, cx| match picked {
                 Ok(folders) => {
                     if let Some(folder) = folders.and_then(|mut folders| folders.pop()) {
-                        let args = vec!["run".into(), agent.id.into(), folder.into()];
-                        this.open_sbx(agent.name, args, cx);
+                        this.open_sbx(&name, args(folder), cx);
                     }
                 }
                 Err(error) => {
@@ -1009,31 +1096,124 @@ impl State {
         .detach();
     }
 
-    /// Without arguments, `sbx` shows its own dashboard.
+    /// Opens `sbx` in a terminal.
     pub fn open_sbx(&mut self, name: &str, args: Vec<OsString>, cx: &mut Context<Self>) {
-        let Sbx::Ready(sbx) = &self.sbx else { return };
-        let mut command = vec![sbx.clone().into_os_string()];
+        let Some(sbx) = self.sbx.path() else { return };
+        let mut command = vec![sbx.into_os_string()];
         command.extend(args);
         let title = strings::terminal_title(name);
-        self.launch(move || open_terminal(&title, &command), cx);
+        self.launch(
+            move || open_terminal(&title, &command),
+            strings::terminal_error,
+            cx,
+        );
     }
 
-    fn stop_sandboxes(&mut self, cx: &mut Context<Self>) {
-        let Sbx::Ready(sbx) = &self.sbx else { return };
-        let sbx = sbx.clone();
+    pub fn open_sandbox(&mut self, name: &str, cx: &mut Context<Self>) {
+        let list = self.sandboxes.as_ref().map(|sandboxes| &sandboxes.list);
+        let Some(sandbox) = list.and_then(|list| list.iter().find(|item| item.name == name)) else {
+            return;
+        };
+        let args = sandbox.open(self.own_agents.as_deref().unwrap_or_default());
+        let label = sandbox.label().to_owned();
+        self.open_sbx(&label, args, cx);
+    }
+
+    /// Reads the sandboxes now, and again every few seconds while they are on screen.
+    fn read_sandboxes(&mut self, cx: &mut Context<Self>) {
+        self.next_reading = None;
+        let Some(sbx) = self.sbx.path() else { return };
+        if self.view != View::Sandboxes
+            || !self.window_visible
+            || self.reading_sandboxes
+            || self.stopping_sandboxes
+        {
+            return;
+        }
+        self.reading_sandboxes = true;
+        self.run_sbx(
+            sbx,
+            |_| Ok(()),
+            |this, _| this.reading_sandboxes = false,
+            cx,
+        );
+    }
+
+    /// Stops or deletes a sandbox.
+    pub fn run_sandbox(&mut self, name: String, action: PendingAction, cx: &mut Context<Self>) {
+        let Some(sbx) = self.sbx.path() else { return };
+        if self.stopping_sandboxes || self.sandbox_actions.contains_key(&name) {
+            return;
+        }
+        self.sandbox_actions.insert(name.clone(), action);
+        self.error = None;
+        cx.notify();
+        let target = name.clone();
+        self.run_sbx(
+            sbx,
+            move |sbx| {
+                if action == PendingAction::Removing {
+                    sandbox::delete(sbx, &target)
+                } else {
+                    sandbox::stop(sbx, &target)
+                }
+            },
+            move |this, result| {
+                this.sandbox_actions.remove(&name);
+                if let Err(error) = result {
+                    this.error = Some(strings::detail(&name, error));
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Stops the service that is still in memory after the last sandbox.
+    pub fn free_memory(&mut self, cx: &mut Context<Self>) {
+        self.stop_sandboxes(sandbox::free_memory, cx);
+    }
+
+    fn stop_sandboxes(&mut self, stop: fn(&Path) -> io::Result<()>, cx: &mut Context<Self>) {
+        let Some(sbx) = self.sbx.path() else { return };
+        if self.stopping_sandboxes {
+            return;
+        }
         self.stopping_sandboxes = true;
         self.error = None;
+        cx.notify();
+        self.run_sbx(
+            sbx,
+            stop,
+            |this, result| {
+                this.stopping_sandboxes = false;
+                if let Err(error) = result {
+                    this.error = Some(strings::stop_sandboxes_error(error));
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Does `work` with `sbx` in the background and shows how it left the sandboxes.
+    fn run_sbx(
+        &mut self,
+        sbx: PathBuf,
+        work: impl FnOnce(&Path) -> io::Result<()> + Send + 'static,
+        done: impl FnOnce(&mut Self, io::Result<()>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let task = cx
             .background_executor()
-            .spawn(async move { sandbox::stop(&sbx) });
+            .spawn(async move { (work(&sbx), sandbox::read(&sbx)) });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let (result, sandboxes) = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.stopping_sandboxes = false;
-                match result {
-                    Ok(()) => this.show_notice(strings::SANDBOXES_STOPPED.into(), cx),
-                    Err(error) => this.error = Some(strings::stop_sandboxes_error(error)),
-                }
+                done(this, result);
+                this.sandboxes = Some(sandboxes);
+                this.next_reading = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(SANDBOXES_PERIOD).await;
+                    let _ = this.update(cx, |this, cx| this.read_sandboxes(cx));
+                }));
                 cx.notify();
             });
         })
@@ -1152,6 +1332,7 @@ impl State {
                 } else if self.view.is_disk() {
                     self.refresh(cx);
                 }
+                self.measure_disk(cx);
             }
             Event::ContainersUpdated {
                 mut items,
@@ -1248,6 +1429,10 @@ impl State {
                     self.finish_refresh(cx);
                 }
             }
+            Event::DiskFreed { reclaimed } if self.connection.is_err() => {
+                let size = strings::size_text(reclaimed);
+                self.show_notice(strings::given_back(size), cx);
+            }
             Event::DiskFreed { reclaimed } => self.show_freed(Some(reclaimed), cx),
             Event::DiskError(message) => {
                 self.error = Some(match self.disk_job.take() {
@@ -1309,7 +1494,7 @@ fn shell_args(id: &str, distro: Option<&str>) -> io::Result<Vec<OsString>> {
         args.push(system32().join("wsl.exe").into_os_string());
         args.extend(["-d", distro, "--", "docker"].map(OsString::from));
     } else {
-        let cli = crate::bridge::home()
+        let cli = bridge::home()
             .ok()
             .map(|dir| dir.join("bin/docker.exe"))
             .filter(|path| path.is_file())
@@ -1325,6 +1510,17 @@ fn shell_args(id: &str, distro: Option<&str>) -> io::Result<Vec<OsString>> {
     }
     args.extend(["exec", "-it", id, "sh", "-c", SHELL].map(OsString::from));
     Ok(args)
+}
+
+/// Opens a folder, or a file in the program that Windows uses for it.
+fn explore(path: PathBuf) -> io::Result<()> {
+    let windows = system32()
+        .parent()
+        .ok_or_else(|| io::Error::other(strings::WINDOWS_MISSING))?;
+    std::process::Command::new(windows.join("explorer.exe"))
+        .arg(path)
+        .spawn()
+        .map(|_| ())
 }
 
 /// Windows Terminal splits its command line at semicolons, even inside an argument.

@@ -90,24 +90,55 @@ pub const SANDBOX_STEPS: [(&str, &str); 3] = [
 pub const COPY: &str = "Copy";
 pub const COPIED: &str = "Copied";
 pub const CHECK_AGAIN: &str = "Check again";
-pub const CHOOSE_AGENT: &str = "Choose an agent";
-pub const CHOOSE_AGENT_HINT: &str =
-    "Then pick the folder to work on. It opens in a terminal, in a virtual machine of its own.";
-pub const AGENT_WARNING: &str = "Agents do not ask before they act. They can change or delete anything in the folder, and two agents on the same folder share its files.";
-pub const MANAGE: &str = "Manage";
-pub const DASHBOARD: &str = "Your sandboxes";
-pub const DASHBOARD_HINT: &str = "See them, stop them or delete them in a terminal";
+pub const START_AGENT: &str = "Start an agent";
+pub const AGENT_WARNING: &str = "Agents don't ask first. They can change, delete or leave files that run on your PC later. Review their work.";
+pub const ADD_AGENT: &str = "Add your own";
+pub const EDIT_AGENTS: &str = "Edit yours";
+/// What `agents.txt` says until the user adds an agent.
+pub const AGENTS_TEMPLATE: &str = r##"# Your own agents, one per line:
+#
+#   name = what goes after "sbx run"
+#
+# Berth adds the folder. Save this file and go back to Berth to see them.
+# Put quotes around a path with spaces. If you change the agent of a line,
+# change its name too, so it gets a new sandbox.
+#
+# Other models are experimental in sbx. Turn them on once in PowerShell:
+#
+#   sbx settings set platform.allowExperimentalFeatures true
+#   sbx settings set feature.model true
+#
+# A provider needs its key: use "Add API key" in Berth.
+# A kit from someone else runs its code with access to your folder.
+#
+# With --clone, the agent works on a copy of a Git project and your folder
+# stays as it is. Get its commits with "git fetch" while the sandbox runs.
+# Deleting the sandbox deletes the copy.
+#
+# Examples. Remove the # to use one:
+#
+# Claude + Kimi = --provider openrouter --model moonshotai/kimi-k3 claude
+# Gemma local = --provider ollama --model gemma4 opencode
+# Claude on a copy = --clone claude
+# My agent = C:\kits\my-agent
+"##;
 pub const API_KEYS: &str = "API keys";
-pub const API_KEYS_HINT: &str = "Windows stores them. Berth and the agents never see them";
-pub const ADD_KEY: &str = "Add key…";
-pub const SERVICE: &str = "Background service";
-pub const SERVICE_HINT: &str = "It keeps using memory after you close a sandbox";
-pub const STOP_SERVICE: &str = "Stop…";
-pub const STOP_SANDBOXES: &str = "Stop service";
-pub const STOP_SANDBOXES_ASK: &str = "Stop the sandboxes service?";
-pub const STOP_SANDBOXES_HINT: &str =
-    "Running sandboxes and their agents will stop. Their files stay on disk.";
-pub const SANDBOXES_STOPPED: &str = "Sandboxes service stopped";
+pub const API_KEYS_HINT: &str = "Windows keeps it. Berth never sees it.";
+pub const ADD_KEY: &str = "Add API key";
+pub const YOUR_SANDBOXES: &str = "Your sandboxes";
+/// How to get the first sandbox.
+pub const PICK_AGENT: &str = "Pick an agent";
+pub const CHOOSE_FOLDER: &str = "Choose a folder";
+pub const WORK_IN_TERMINAL: &str = "Work in the terminal";
+pub const NO_SANDBOXES: &str = "Your sandboxes will show up here, so you can reopen them.";
+pub const STOPPED: &str = "Stopped";
+pub const STOP_ALL: &str = "Stop all";
+pub const FREE_MEMORY: &str = "Free memory";
+pub const STOP_SANDBOXES_ASK: &str = "Stop all sandboxes?";
+pub const STOP_SANDBOXES_HINT: &str = "These agents will stop. Your files stay on disk.";
+pub const DELETE_SANDBOX_ASK: &str = "Delete this sandbox?";
+pub const DELETE_SANDBOX_HINT: &str =
+    "Your folder stays as it is. Anything that is only inside the sandbox is lost.";
 
 // Logs
 pub const LOG_HINT: &str =
@@ -144,10 +175,9 @@ pub const DISMISS: &str = "Dismiss";
 pub const DELETE: &str = "Delete";
 pub const STOP_ENGINE_ASK: &str = "Stop the engine?";
 pub const STOP_ENGINE_HINT: &str = "Running containers will stop. Images and volumes stay on disk.";
-pub const SHRINK_ASK: &str = "Shrink the disk?";
 pub const SHRINK_WARNING: &str =
     "Running containers will stop. The engine starts again when it finishes, in a few minutes.";
-pub const SHRINK: &str = "Shrink";
+pub const SHRINK: &str = "Get it back";
 pub const CLEAR_CACHE_ASK: &str = "Clear the build cache?";
 pub const CLEAR_CACHE_HINT: &str =
     "Images and volumes stay on disk. The next builds will take longer.";
@@ -162,32 +192,27 @@ pub const PRUNE_VOLUMES_HINT: &str =
 
 // Settings
 pub const APPEARANCE: &str = "Appearance";
-pub const THEME: &str = "Theme";
 pub const DARK: &str = "Dark";
 pub const LIGHT: &str = "Light";
 pub const UPDATES: &str = "Updates";
 pub const VERSION: &str = concat!("Berth ", env!("CARGO_PKG_VERSION"));
-pub const UPDATE_SOURCE: &str = "Updates come from GitHub Releases";
-pub const CHECK_UPDATES: &str = "Check for updates";
-pub const AUTO_UPDATE: &str = "Check automatically";
-pub const AUTO_UPDATE_HINT: &str = "Once a day";
-pub const PREVIOUS_VERSION: &str = "Previous version";
-pub const RESTORE_ASK: &str = "Restore…";
+const NUMBER: &str = env!("CARGO_PKG_VERSION");
+pub const CHECK_UPDATES: &str = "Check now";
+pub const AUTO_UPDATE: &str = "Check once a day";
+pub const PREVIOUS_VERSION: &str = "Something wrong with this version?";
+pub const RESTORE: &str = "Go back to the previous one";
 pub const CHECKING: &str = "Checking…";
 pub const DOWNLOADING: &str = "Downloading…";
 pub const UP_TO_DATE: &str = "Berth is up to date";
-pub const READY: &str = "The update is ready to install";
-pub const INSTALL_UPDATE: &str = "Install update";
+pub const MINOR_UPDATE: &str = "It may include breaking changes.";
+pub const INSTALL_UPDATE: &str = "Install";
 pub const DOWNLOAD: &str = "Download";
 pub const RESTART_ASK: &str = "Restart Berth?";
 pub const RESTART: &str = "Restart Berth";
 pub const RESTART_WARNING: &str = "Restarting Berth stops the engine and its containers.";
-pub const ENGINE: &str = "Engine";
-pub const OWN_ENGINE: &str = "Docker Engine on WSL2";
+pub const DISK_SPACE: &str = "Disk space";
+pub const DISK_HINT: &str = "Images, volumes and containers";
 pub const OPEN_FOLDER: &str = "Open folder";
-pub const DISK: &str = "Disk";
-pub const DISK_HINT: &str = "What you delete stays reserved until you shrink the disk";
-pub const SHRINK_DISK: &str = "Shrink…";
 pub const SPACE_UNKNOWN: &str =
     "Volume deleted. The engine does not report how much space it freed.";
 
@@ -205,7 +230,7 @@ pub const ENGINE_UNAVAILABLE: &str = "Docker Engine unavailable";
 pub const ENGINE_TIMEOUT: &str = "Engine not responding";
 pub const EXTERNAL_ENGINE: &str = "External engine";
 pub const RECONNECTING: &str = "Reconnecting…";
-pub const SHRINKING: &str = "Shrinking the disk…";
+pub const SHRINKING: &str = "Getting the space back…";
 pub const WSL_OUTDATED: &str =
     "This version of WSL cannot shrink disks. Run \"wsl --update\" and try again.";
 pub const CONNECTED: &str = "The engine is already connected";
@@ -372,8 +397,49 @@ pub fn freed(size: impl Display) -> String {
     format!("Freed {size}")
 }
 
-pub fn minor_update(tag: &str) -> String {
-    format!("Berth {tag} is available. It may include breaking changes.")
+pub fn docker_uses(size: impl Display) -> String {
+    format!("Docker uses {size} on your PC")
+}
+
+pub fn empty(size: impl Display) -> String {
+    format!("{size} empty")
+}
+
+/// The engine keeps a little of what is empty, so this is only close.
+pub fn get_back(size: impl Display) -> String {
+    format!("Get back about {size}")
+}
+
+pub fn get_back_ask(size: impl Display) -> String {
+    format!("{}?", get_back(size))
+}
+
+pub fn given_back(size: impl Display) -> String {
+    format!("Windows has {size} back")
+}
+
+/// The version that is running, and how many days ago Berth looked for a newer one.
+pub fn checked(days: Option<u64>) -> String {
+    match days {
+        None => format!("Version {NUMBER}"),
+        Some(0) => format!("Version {NUMBER}, checked today"),
+        Some(days) => {
+            let days = count_of(days as usize, "day");
+            format!("Version {NUMBER}, checked {days} ago")
+        }
+    }
+}
+
+pub fn update_available(tag: &str) -> String {
+    format!("Berth {} is available", tag.trim_start_matches('v'))
+}
+
+pub fn update_ready(tag: &str) -> String {
+    format!("Berth {} is ready", tag.trim_start_matches('v'))
+}
+
+pub fn before_installing() -> String {
+    format!("You have {NUMBER}. Installing restarts Berth and stops the containers.")
 }
 
 pub fn localhost(port: u16) -> String {
@@ -400,6 +466,14 @@ pub fn open_folder_error(error: impl Display) -> String {
     format!("Could not open the Berth folder · {error}")
 }
 
+pub fn agents_error(error: impl Display) -> String {
+    format!("Could not open agents.txt · {error}")
+}
+
+pub fn agent_line_error(line: usize) -> String {
+    format!("agents.txt, line {line}: write it as name = agent")
+}
+
 pub fn terminal_error(error: impl Display) -> String {
     format!("Could not open the terminal · {error}")
 }
@@ -409,7 +483,23 @@ pub fn open_here(agent: &str) -> String {
 }
 
 pub fn stop_sandboxes_error(error: impl Display) -> String {
-    format!("Could not stop the sandboxes service · {error}")
+    format!("Could not stop the sandboxes · {error}")
+}
+
+pub fn sandboxes_error(error: impl Display) -> String {
+    format!("Could not read the sandboxes · {error}")
+}
+
+pub fn sandbox_state(agent: &str, state: &str) -> String {
+    format!("{agent} · {state}")
+}
+
+pub fn using_memory(size: impl Display) -> String {
+    format!("Using {size} of memory")
+}
+
+pub fn still_using_memory(size: impl Display) -> String {
+    format!("Still using {size} of memory")
 }
 
 pub fn disk_error(name: impl Display, message: impl Display) -> String {

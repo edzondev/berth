@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use gpui_kit::{
     assets::IconName,
@@ -17,10 +17,10 @@ use gpui_kit::{
 };
 
 use crate::{
-    bridge::ENGINE,
-    consts::STANDALONE,
+    bridge::DiskSpace,
+    consts::{STANDALONE, WORTH_SHRINKING},
     docker::{Container, GroupAction, Level},
-    sandbox::{AGENTS, Agent},
+    sandbox::{AGENTS, Sandbox, Sandboxes},
     state::{
         self, Dialog, DiskJob, LOG_ROW, PAUSE_LIMIT, PendingAction, Sbx, State, UpdateState, View,
     },
@@ -39,12 +39,15 @@ const PORT: f32 = 58.;
 const CPU: f32 = 50.;
 const RAM: f32 = 74.;
 const ACTION: f32 = 40.;
+/// The widest that a page of settings or actions gets.
+const PAGE: f32 = 800.;
 struct ListDrag;
 
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
-        Bot, CircleStop, Container, Eraser, Layers, Power, TextWrap, Trash, X
+        Bot, CircleStop, Container, Eraser, KeyRound, Layers, Pencil, Plus, Power, TextWrap, Trash,
+        X
     ]
 );
 
@@ -177,12 +180,21 @@ fn title(text: impl Into<SharedString>) -> Div {
 }
 
 /// A page of settings or actions, under its name.
-fn page(heading: &'static str, content: Div) -> Div {
-    let content = content.max_w(px(660.)).gap(px(32.)).px_5().pt_2().pb_8();
+fn page(heading: &'static str, action: Option<Button>, content: Div) -> Div {
+    let content = content.max_w(px(PAGE)).gap(px(32.)).px_5().pt_2().pb_8();
     column()
         .flex_1()
         .min_h_0()
-        .child(row().flex_none().h(px(56.)).px_5().child(title(heading)))
+        .child(
+            row()
+                .flex_none()
+                .h(px(56.))
+                .max_w(px(PAGE))
+                .px_5()
+                .justify_between()
+                .child(title(heading))
+                .children(action),
+        )
         .child(
             div()
                 .flex_1()
@@ -191,24 +203,61 @@ fn page(heading: &'static str, content: Div) -> Div {
         )
 }
 
+fn subtitle(text: &'static str) -> Div {
+    div()
+        .text_size(px(14.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text)
+}
+
 fn section(heading: &'static str) -> Div {
-    column().flex_none().gap(px(14.)).child(
-        div()
-            .text_size(px(14.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(heading),
-    )
+    column().flex_none().gap(px(14.)).child(subtitle(heading))
+}
+
+fn panel(p: &Palette) -> Div {
+    column()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(rgb(p.line))
+}
+
+/// A square for an icon, which is lit while what it stands for is on.
+fn tile(p: &Palette, lit: bool, icon: impl IntoElement) -> Div {
+    let (back, front) = if lit {
+        (p.selected, p.text)
+    } else {
+        (p.raise, p.muted)
+    };
+    row()
+        .relative()
+        .flex_none()
+        .size(px(40.))
+        .justify_center()
+        .rounded(px(10.))
+        .bg(rgb(back))
+        .text_color(rgb(front))
+        .child(icon)
+}
+
+/// The name of something, and what there is to know about it.
+fn about(p: &Palette, name: impl Into<SharedString>, note: impl Into<SharedString>) -> Div {
+    grow()
+        .child(
+            div()
+                .truncate()
+                .font_weight(FontWeight::MEDIUM)
+                .child(name.into()),
+        )
+        .child(div().text_color(rgb(p.muted)).child(note.into()))
+}
+
+/// The logo of an agent, or a robot for the ones that Berth does not know.
+fn agent_logo(svg: Option<&'static [u8]>, size: f32) -> Icon {
+    svg.map_or_else(|| glyph(IconName::Bot), |svg| Icon::default().data(svg))
+        .size(px(size))
 }
 
 /// What a line of a page is about. Its control goes next to it.
-fn line(p: &Palette, label: &str, note: Option<String>) -> Div {
-    row().gap_4().child(
-        grow()
-            .child(label.to_owned())
-            .children(note.map(|note| div().text_color(rgb(p.muted)).child(note))),
-    )
-}
-
 fn segments(p: &Palette) -> Div {
     row()
         .flex_none()
@@ -1823,16 +1872,33 @@ impl State {
     // Sandboxes
 
     fn sandboxes_view(&self, cx: &Context<Self>) -> Div {
-        let content = match self.sbx {
-            Sbx::Checking => div()
-                .text_color(rgb(self.palette().muted))
-                .child(strings::CHECKING),
-            Sbx::Missing => column().child(self.sandbox_setup(cx)),
-            Sbx::Ready(_) => column()
-                .child(self.sandbox_agents(cx))
-                .child(self.sandbox_service(cx)),
+        let (action, content) = match self.sbx {
+            Sbx::Checking => (
+                None,
+                div()
+                    .text_color(rgb(self.palette().muted))
+                    .child(strings::CHECKING),
+            ),
+            Sbx::Missing => (None, column().child(self.sandbox_setup(cx))),
+            Sbx::Ready(_) => (
+                Some(
+                    button("add-key", strings::ADD_KEY)
+                        .icon(glyph(IconName::KeyRound).size(px(14.)))
+                        .tooltip(strings::API_KEYS_HINT)
+                        .disabled(self.stopping_sandboxes)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let args = vec!["secret".into(), "set".into()];
+                            this.open_sbx(strings::API_KEYS, args, cx);
+                        })),
+                ),
+                column().child(self.sandbox_agents(cx)).children(
+                    self.sandboxes
+                        .as_ref()
+                        .map(|all| self.sandbox_list(all, cx)),
+                ),
+            ),
         };
-        page(strings::SANDBOXES, content)
+        page(strings::SANDBOXES, action, content)
     }
 
     fn sandbox_setup(&self, cx: &Context<Self>) -> Div {
@@ -1875,101 +1941,465 @@ impl State {
 
     fn sandbox_agents(&self, cx: &Context<Self>) -> Div {
         let p = self.palette();
-        let note = |text: &'static str| div().text_color(rgb(p.muted)).child(text);
-        section(strings::CHOOSE_AGENT)
-            .child(note(strings::CHOOSE_AGENT_HINT))
+        let own = self.own_agents.as_deref().unwrap_or_default();
+        let (icon, label) = if self.own_agents.as_ref().is_ok_and(Vec::is_empty) {
+            (IconName::Plus, strings::ADD_AGENT)
+        } else {
+            (IconName::Pencil, strings::EDIT_AGENTS)
+        };
+        let cards = AGENTS.iter().map(|agent| {
+            let logo = agent_logo(Some(agent.logo), 28.);
+            self.agent_card(agent.id, agent.name, logo)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let args =
+                        move |folder: PathBuf| vec!["run".into(), agent.id.into(), folder.into()];
+                    this.open_agent(agent.name.into(), args, cx);
+                }))
+        });
+        let own_cards = own.iter().enumerate().map(|(ix, agent)| {
+            let logo = agent_logo(agent.logo(), 28.);
+            let (name, agent) = (SharedString::from(agent.name.clone()), agent.clone());
+            self.agent_card(("own-agent", ix), name.clone(), logo)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let agent = agent.clone();
+                    this.open_agent(name.clone(), move |folder| agent.run(folder), cx);
+                }))
+        });
+        section(strings::START_AGENT)
             .child(
                 div()
                     .grid()
-                    .grid_cols(4)
+                    .grid_cols(5)
                     .gap_2()
-                    .children(AGENTS.iter().map(|agent| self.agent_card(agent, cx))),
+                    .children(cards)
+                    .children(own_cards)
+                    .child(
+                        self.agent_card("edit-agents", label, glyph(icon).size(px(20.)))
+                            .bg(transparent_black())
+                            .border_dashed()
+                            .border_color(rgb(p.edge))
+                            .text_color(rgb(p.muted))
+                            .on_click(cx.listener(|this, _, _, cx| this.edit_agents(cx))),
+                    ),
             )
-            .child(note(strings::AGENT_WARNING))
+            .children(
+                self.own_agents
+                    .as_ref()
+                    .err()
+                    .map(|error| div().text_color(rgb(p.red)).child(error.clone())),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .size(px(16.))
+                            .text_color(rgb(p.amber)),
+                    )
+                    .child(
+                        grow()
+                            .text_color(rgb(p.muted))
+                            .child(strings::AGENT_WARNING),
+                    ),
+            )
     }
 
-    fn agent_card(&self, agent: &'static Agent, cx: &Context<Self>) -> Stateful<Div> {
+    fn agent_card(
+        &self,
+        id: impl Into<ElementId>,
+        name: impl Into<SharedString>,
+        icon: Icon,
+    ) -> Stateful<Div> {
         let p = self.palette();
-        let logo = Icon::default().data(agent.logo);
-        pressable(column().id(agent.id), p)
-            .aria_label(agent.name)
+        let name = name.into();
+        pressable(column().id(id), p)
+            .aria_label(name.clone())
             .items_center()
             .justify_center()
             .gap(px(10.))
             .h(px(92.))
-            .rounded_lg()
+            .rounded(px(10.))
             .bg(rgb(p.raise))
             .border_color(rgb(p.line))
             .font_weight(FontWeight::MEDIUM)
             .when(self.stopping_sandboxes, |d| d.opacity(0.5))
-            .hover(|d| d.border_color(rgb(p.blue)))
-            .child(logo.size(px(26.)).text_color(rgb(p.text)))
-            .child(agent.name)
-            .on_click(cx.listener(move |this, _, _, cx| this.open_agent(agent, cx)))
+            .hover(|d| d.bg(rgb(p.selected)).border_color(rgb(p.blue)))
+            .child(icon)
+            .child(div().max_w_full().px_2().truncate().child(name))
     }
 
-    fn sandbox_service(&self, cx: &Context<Self>) -> Div {
+    fn sandbox_list(&self, all: &Sandboxes, cx: &Context<Self>) -> Div {
         let p = self.palette();
-        section(strings::MANAGE)
-            .child(
-                line(p, strings::DASHBOARD, Some(strings::DASHBOARD_HINT.into())).child(
-                    button("sandboxes-dashboard", strings::OPEN)
-                        .disabled(self.stopping_sandboxes)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_sbx(strings::SANDBOXES, Vec::new(), cx);
-                        })),
-                ),
-            )
-            .child(
-                line(p, strings::API_KEYS, Some(strings::API_KEYS_HINT.into())).child(
-                    button("add-key", strings::ADD_KEY)
-                        .disabled(self.stopping_sandboxes)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let args = vec!["secret".into(), "set".into()];
-                            this.open_sbx(strings::API_KEYS, args, cx);
-                        })),
-                ),
-            )
-            .child(
-                line(p, strings::SERVICE, Some(strings::SERVICE_HINT.into())).child(
-                    button("stop-sandboxes", strings::STOP_SERVICE)
+        let running = all.running().next().is_some();
+        let (memory, label, icon) = if running {
+            let memory = all.memory.map(strings::size_text);
+            let memory = memory.map(strings::using_memory);
+            (memory, strings::STOP_ALL, IconName::CircleStop)
+        } else {
+            let memory = all.memory.map(strings::size_text);
+            let memory = memory.map(strings::still_using_memory);
+            (memory, strings::FREE_MEMORY, IconName::Moon)
+        };
+        let header = row()
+            .min_h(px(32.))
+            .gap_3()
+            .child(subtitle(strings::YOUR_SANDBOXES).flex_1())
+            // With the service off there is nothing to stop.
+            .when_some(memory, |d, memory| {
+                d.child(div().text_color(rgb(p.muted)).child(memory)).child(
+                    button("stop-sandboxes", label)
+                        .icon(glyph(icon).size(px(14.)))
                         .loading(self.stopping_sandboxes)
-                        .disabled(self.stopping_sandboxes)
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.ask(Dialog::StopSandboxes, cx)),
-                        ),
-                ),
+                        .disabled(self.stopping_sandboxes || !self.sandbox_actions.is_empty())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if running {
+                                this.ask(Dialog::StopSandboxes, cx);
+                            } else {
+                                this.free_memory(cx);
+                            }
+                        })),
+                )
+            });
+        let content = if !all.list.is_empty() {
+            let rows = all.list.iter().enumerate().map(|(ix, item)| {
+                self.sandbox_row(item, cx)
+                    .when(ix > 0, |d| d.border_t_1().border_color(rgb(p.line)))
+            });
+            Some(panel(p).children(rows))
+        } else if all.error.is_none() {
+            Some(self.sandbox_steps())
+        } else {
+            None
+        };
+        column()
+            .flex_none()
+            .gap(px(12.))
+            .child(header)
+            .children(
+                all.error
+                    .as_ref()
+                    .map(|error| div().text_color(rgb(p.red)).child(error.clone())),
             )
+            .children(content)
+    }
+
+    fn sandbox_row(&self, item: &Sandbox, cx: &Context<Self>) -> Stateful<Div> {
+        let p = self.palette();
+        let (agent, logo) = item.agent(self.own_agents.as_deref().unwrap_or_default());
+        let action = self.sandbox_actions.get(&item.name).copied().or_else(|| {
+            (self.stopping_sandboxes && item.running).then_some(PendingAction::Stopping)
+        });
+        let (kind, state, color) = match action {
+            Some(action) => (Slot::Busy, strings::doing(action), p.amber),
+            None if item.running => (Slot::Running, strings::RUNNING, p.muted),
+            None => (Slot::Empty, strings::STOPPED, p.muted),
+        };
+        let badge = div()
+            .absolute()
+            .right(px(-3.))
+            .bottom(px(-3.))
+            .p(px(2.))
+            .rounded(px(4.))
+            .bg(rgb(p.panel))
+            .child(slot(p, kind, 9.));
+        let (open, stop, delete) = (item.name.clone(), item.name.clone(), item.name.clone());
+        row()
+            .id(SharedString::from(item.name.clone()))
+            .flex_none()
+            .h(px(64.))
+            .gap(px(14.))
+            .pl(px(14.))
+            .pr(px(12.))
+            .child(tile(p, kind != Slot::Empty, agent_logo(logo, 20.)).child(badge))
+            .child(
+                grow()
+                    .child(
+                        div()
+                            .id("name")
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .tooltip(tip(item.folder.display().to_string()))
+                            .child(item.label().to_owned()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(rgb(color))
+                            .child(strings::sandbox_state(agent, state)),
+                    ),
+            )
+            .when(action.is_none(), |d| {
+                d.child(
+                    button("open", strings::OPEN)
+                        .icon(Icon::new(IconName::SquareTerminal).size(px(14.)))
+                        .disabled(self.stopping_sandboxes)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_sandbox(&open, cx);
+                        })),
+                )
+                .child(
+                    row()
+                        .flex_none()
+                        .w(px(58.))
+                        .gap(px(2.))
+                        .justify_end()
+                        .when(item.running, |d| {
+                            d.child(
+                                icon_button(
+                                    "stop",
+                                    strings::act_on(GroupAction::Stop, item.label()),
+                                    action_icon(GroupAction::Stop),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.run_sandbox(stop.clone(), PendingAction::Stopping, cx);
+                                    },
+                                )),
+                            )
+                        })
+                        .child(
+                            icon_button(
+                                "delete",
+                                strings::delete(item.label()),
+                                glyph(IconName::Trash),
+                            )
+                            .disabled(self.stopping_sandboxes)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.ask(Dialog::Delete(delete.clone()), cx);
+                                },
+                            )),
+                        ),
+                )
+            })
+    }
+
+    /// How to get the first sandbox, in the place where it will be.
+    fn sandbox_steps(&self) -> Div {
+        let p = self.palette();
+        let steps = [
+            (IconName::Bot, strings::PICK_AGENT),
+            (IconName::FolderOpen, strings::CHOOSE_FOLDER),
+            (IconName::SquareTerminal, strings::WORK_IN_TERMINAL),
+        ];
+        let steps = steps.into_iter().enumerate().map(|(ix, (icon, label))| {
+            row()
+                .gap_4()
+                .when(ix > 0, |d| {
+                    d.child(
+                        Icon::new(IconName::ArrowRight)
+                            .size(px(16.))
+                            .text_color(rgb(p.muted)),
+                    )
+                })
+                .child(
+                    row()
+                        .gap(px(10.))
+                        .child(tile(p, true, glyph(icon).size(px(20.))))
+                        .child(label),
+                )
+        });
+        panel(p)
+            .items_center()
+            .gap(px(18.))
+            .px_5()
+            .py_6()
+            .child(row().gap_4().children(steps))
+            .child(div().text_color(rgb(p.muted)).child(strings::NO_SANDBOXES))
     }
 
     // Settings
 
     fn settings_view(&self, cx: &Context<Self>) -> Div {
+        let themes = row()
+            .gap_4()
+            .child(self.theme_card(strings::DARK, false, cx))
+            .child(self.theme_card(strings::LIGHT, true, cx));
+        let content = column()
+            .child(section(strings::APPEARANCE).child(themes))
+            .children(
+                self.own_engine()
+                    .then(|| section(strings::DISK_SPACE).child(self.disk_panel(cx))),
+            )
+            .child(section(strings::UPDATES).child(self.updates_panel(cx)));
+        page(strings::SETTINGS, None, content)
+    }
+
+    /// A small window with the colors of a theme.
+    fn theme_card(&self, label: &'static str, light: bool, cx: &Context<Self>) -> Div {
         let p = self.palette();
-        let theme = |label: &'static str, light: bool| {
-            self.segment(
-                label,
-                self.settings.light == light,
-                move |this, cx| this.set_light(light, cx),
-                cx,
-            )
+        let theme = palette(light);
+        let on = self.settings.light == light;
+        let bar = |width| {
+            div()
+                .h(px(6.))
+                .w(relative(width))
+                .rounded(px(3.))
+                .bg(rgb(theme.edge))
         };
-        let own_engine = self
-            .distro
-            .as_ref()
-            .is_some_and(|distro| distro.eq_ignore_ascii_case(ENGINE));
-        let idle = matches!(self.updater, UpdateState::Idle | UpdateState::Message(_));
-        let updates = section(strings::UPDATES)
+        let card = || {
+            div()
+                .flex_1()
+                .h(px(24.))
+                .rounded(px(5.))
+                .bg(rgb(theme.edge))
+        };
+        let sidebar = column()
+            .flex_none()
+            .w(px(52.))
+            .h_full()
+            .gap_2()
+            .px(px(9.))
+            .py_3()
+            .rounded_l(px(8.))
+            .bg(rgb(theme.shell))
+            .child(slot(theme, Slot::Running, 10.))
+            .children([1., 0.8, 0.9].map(bar));
+        let content = column()
+            .flex_1()
+            .h_full()
+            .gap(px(9.))
+            .px_3()
+            .py(px(14.))
+            .rounded_r(px(8.))
+            .bg(rgb(theme.panel))
+            .child(bar(0.45))
+            .child(row().gap(px(6.)).children([card(), card(), card()]))
+            .children([1., 0.7].map(bar));
+        column()
+            .gap_2()
             .child(
-                line(p, strings::VERSION, Some(self.update_note())).child(self.update_button(cx)),
+                pressable(row().id(label), p)
+                    .aria_label(label)
+                    .aria_selected(on)
+                    .w(px(190.))
+                    .h(px(112.))
+                    .rounded(px(10.))
+                    .border_2()
+                    .border_color(rgb(if on { p.blue } else { p.line }))
+                    .hover(|d| d.border_color(rgb(if on { p.blue } else { p.edge })))
+                    .child(sidebar)
+                    .child(content)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_light(light, cx))),
             )
+            .child(row().h(px(20.)).gap(px(6.)).child(label).when(on, |d| {
+                d.child(
+                    Icon::new(IconName::Check)
+                        .size(px(16.))
+                        .text_color(rgb(p.blue)),
+                )
+            }))
+    }
+
+    fn disk_panel(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette();
+        let space = self.disk_space;
+        let total = size_label(space.map(|space| space.total));
+        // The engine always keeps some empty space, which would only look like a problem.
+        let usage = space
+            .and_then(|space| Some((space, space.used?, space.empty()?)))
+            .filter(|(_, _, empty)| *empty >= WORTH_SHRINKING);
+        let blue = Background::from(rgb(p.blue));
+        let hatch = pattern_slash(rgb(p.edge), 2., 5.);
+        let key = |color: Background, text: String| {
+            row()
+                .gap_2()
+                .child(div().size(px(10.)).rounded(px(3.)).bg(color))
+                .child(text)
+        };
+        panel(p)
+            .gap_4()
+            .p(px(14.))
             .child(
-                line(
-                    p,
-                    strings::AUTO_UPDATE,
-                    Some(strings::AUTO_UPDATE_HINT.into()),
+                row()
+                    .gap(px(14.))
+                    .child(tile(p, true, Icon::new(IconName::HardDrive).size(px(20.))))
+                    .child(about(p, strings::docker_uses(total), strings::DISK_HINT))
+                    .child(
+                        button("open-folder", strings::OPEN_FOLDER)
+                            .icon(Icon::new(IconName::FolderOpen).size(px(14.)))
+                            .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx))),
+                    ),
+            )
+            .when_some(usage, |d, (space, used, empty)| {
+                d.child(
+                    row()
+                        .h(px(12.))
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(used as f32 / space.total.max(1) as f32))
+                                .rounded_l(px(6.))
+                                .bg(blue),
+                        )
+                        .child(div().h_full().flex_1().rounded_r(px(6.)).bg(hatch)),
                 )
                 .child(
+                    row()
+                        .min_h(px(32.))
+                        .gap_5()
+                        .child(key(blue, strings::used(strings::size_text(used))))
+                        .child(key(hatch, strings::empty(strings::size_text(empty))))
+                        .child(div().flex_1())
+                        .child(
+                            button("shrink-disk", strings::get_back(strings::size_text(empty)))
+                                .primary()
+                                .disabled(
+                                    self.engine_busy
+                                        || self.disk_job.is_some()
+                                        || self.connection.is_err(),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.ask(Dialog::ShrinkDisk, cx);
+                                })),
+                        ),
+                )
+            })
+            .when(self.connection == Err(strings::SHRINKING), |d| {
+                d.child(
+                    row()
+                        .gap_2()
+                        .text_color(rgb(p.muted))
+                        .child(Spinner::new().small())
+                        .child(strings::SHRINKING),
+                )
+            })
+    }
+
+    fn updates_panel(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette();
+        let (heading, note) = self.update_text();
+        let found = matches!(
+            self.updater,
+            UpdateState::Minor(_) | UpdateState::Ready(_) | UpdateState::Confirm(Some(_))
+        );
+        let option = |text: &'static str| {
+            row()
+                .min_h(px(48.))
+                .gap(px(14.))
+                .pl(px(14.))
+                .pr(px(12.))
+                .border_t_1()
+                .border_color(rgb(p.line))
+                .child(grow().child(text))
+        };
+        panel(p)
+            .child(
+                row()
+                    .min_h(px(68.))
+                    .gap(px(14.))
+                    .pl(px(14.))
+                    .pr(px(12.))
+                    .py_2()
+                    .rounded_t(px(11.))
+                    .when(found, |d| d.bg(rgb(p.selected)))
+                    .child(tile(p, true, mark(p, 20., 1.)))
+                    .child(about(p, heading, note))
+                    .child(self.update_button(cx)),
+            )
+            .child(
+                option(strings::AUTO_UPDATE).child(
                     Switch::new("auto-update")
                         .checked(self.settings.auto_update)
                         .accessibility_label(strings::AUTO_UPDATE)
@@ -1978,82 +2408,54 @@ impl State {
             )
             .when(self.has_previous, |d| {
                 d.child(
-                    line(
-                        p,
-                        strings::PREVIOUS_VERSION,
-                        Some(strings::RESTART_WARNING.into()),
-                    )
-                    .child(
-                        button("restore", strings::RESTORE_ASK)
-                            .disabled(!idle)
+                    option(strings::PREVIOUS_VERSION).child(
+                        button("restore", strings::RESTORE)
+                            .icon(Icon::new(IconName::Undo2).size(px(14.)))
+                            .disabled(!self.can_check_updates())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.updater = UpdateState::Confirm(None);
                                 cx.notify();
                             })),
                     ),
                 )
-            });
-        let engine = own_engine.then(|| {
-            section(strings::ENGINE)
-                .child(
-                    line(p, ENGINE, Some(strings::OWN_ENGINE.into())).child(
-                        button("open-folder", strings::OPEN_FOLDER)
-                            .icon(Icon::new(IconName::Folder).size(px(14.)))
-                            .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx))),
-                    ),
-                )
-                .child(
-                    line(p, strings::DISK, Some(strings::DISK_HINT.into())).child(
-                        button("shrink-disk", strings::SHRINK_DISK)
-                            .disabled(
-                                self.engine_busy
-                                    || self.disk_job.is_some()
-                                    || self.connection.is_err(),
-                            )
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.ask(Dialog::ShrinkDisk, cx)),
-                            ),
-                    ),
-                )
-        });
-        let content = column()
-            .child(
-                section(strings::APPEARANCE).child(
-                    line(p, strings::THEME, None).child(
-                        segments(p)
-                            .child(theme(strings::DARK, false))
-                            .child(theme(strings::LIGHT, true)),
-                    ),
-                ),
-            )
-            .child(updates)
-            .children(engine);
-        page(strings::SETTINGS, content)
+            })
     }
 
-    fn update_note(&self) -> String {
+    fn update_text(&self) -> (String, String) {
+        let now = |note: &str| (strings::VERSION.to_owned(), note.to_owned());
+        let checked = || strings::checked(self.settings.days_since_check());
         match &self.updater {
-            UpdateState::Idle => strings::UPDATE_SOURCE.into(),
-            UpdateState::Checking => strings::CHECKING.into(),
-            UpdateState::Minor(release) => strings::minor_update(release.tag()),
-            UpdateState::Downloading => strings::DOWNLOADING.into(),
-            UpdateState::Ready(_) | UpdateState::Confirm(Some(_)) => strings::READY.into(),
-            UpdateState::Confirm(None) | UpdateState::Installing => strings::INSTALLING.into(),
-            UpdateState::Message(text) => text.clone(),
+            UpdateState::Idle => (strings::APP.into(), checked()),
+            UpdateState::UpToDate => (strings::UP_TO_DATE.into(), checked()),
+            UpdateState::Checking => now(strings::CHECKING),
+            UpdateState::Minor(release) => (
+                strings::update_available(release.tag()),
+                strings::MINOR_UPDATE.into(),
+            ),
+            UpdateState::Downloading => now(strings::DOWNLOADING),
+            UpdateState::Ready(file) | UpdateState::Confirm(Some(file)) => (
+                strings::update_ready(&file.tag),
+                strings::before_installing(),
+            ),
+            UpdateState::Confirm(None) | UpdateState::Installing => now(strings::INSTALLING),
+            UpdateState::Message(text) => now(text),
         }
     }
 
     fn update_button(&self, cx: &Context<Self>) -> Button {
-        let (label, primary) = match &self.updater {
-            UpdateState::Minor(_) => (strings::DOWNLOAD, true),
-            UpdateState::Ready(_) => (strings::INSTALL_UPDATE, true),
-            _ => (strings::CHECK_UPDATES, false),
+        let (label, icon, primary) = match &self.updater {
+            UpdateState::Minor(_) => (strings::DOWNLOAD, IconName::Download, true),
+            UpdateState::Ready(_) | UpdateState::Confirm(Some(_)) => {
+                (strings::INSTALL_UPDATE, IconName::Download, true)
+            }
+            _ => (strings::CHECK_UPDATES, IconName::RefreshCw, false),
         };
         let busy = matches!(
             self.updater,
             UpdateState::Checking | UpdateState::Downloading | UpdateState::Installing
         );
         button("update", label)
+            .icon(Icon::new(icon).size(px(14.)))
             .when(primary, |b| b.primary())
             .loading(busy)
             .disabled(busy)
@@ -2061,7 +2463,7 @@ impl State {
                 if primary {
                     this.confirm_update(cx);
                 } else {
-                    this.check_updates(false, cx);
+                    this.check_updates(cx);
                 }
             }))
     }
@@ -2074,6 +2476,29 @@ impl State {
         }
         let p = self.palette();
         let images = self.view == View::Images;
+        let disk_item = |item: DiskRow| {
+            row()
+                .flex_none()
+                .gap_4()
+                .py(px(5.))
+                .child(grow().truncate().child(item.label))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(p.muted))
+                        .child(size_label(item.size)),
+                )
+        };
+        let sandbox_item = |item: &Sandbox| {
+            let (agent, logo) = item.agent(self.own_agents.as_deref().unwrap_or_default());
+            row()
+                .flex_none()
+                .gap_3()
+                .py(px(6.))
+                .child(tile(p, true, agent_logo(logo, 20.)))
+                .child(about(p, item.label().to_owned(), agent.to_owned()))
+        };
+        let sandboxes = self.sandboxes.iter().flat_map(|all| &all.list);
         let mut items = Vec::new();
         let (heading, text, confirm) = match &self.dialog {
             None => (
@@ -2087,7 +2512,7 @@ impl State {
                 strings::POWER_OFF.into(),
             ),
             Some(Dialog::ShrinkDisk) => (
-                strings::SHRINK_ASK.into(),
+                strings::get_back_ask(size_label(self.disk_space.and_then(DiskSpace::empty))),
                 strings::SHRINK_WARNING,
                 strings::SHRINK.into(),
             ),
@@ -2096,11 +2521,28 @@ impl State {
                 strings::CLEAR_CACHE_HINT,
                 strings::CLEAR.into(),
             ),
-            Some(Dialog::StopSandboxes) => (
-                strings::STOP_SANDBOXES_ASK.into(),
-                strings::STOP_SANDBOXES_HINT,
-                strings::STOP_SANDBOXES.into(),
-            ),
+            Some(Dialog::StopSandboxes) => {
+                items = sandboxes
+                    .filter(|item| item.running)
+                    .map(sandbox_item)
+                    .collect();
+                (
+                    strings::STOP_SANDBOXES_ASK.into(),
+                    strings::STOP_SANDBOXES_HINT,
+                    strings::STOP_ALL.into(),
+                )
+            }
+            Some(Dialog::Delete(name)) if self.view == View::Sandboxes => {
+                items = sandboxes
+                    .filter(|item| item.name == *name)
+                    .map(sandbox_item)
+                    .collect();
+                (
+                    strings::DELETE_SANDBOX_ASK.into(),
+                    strings::DELETE_SANDBOX_HINT,
+                    strings::DELETE.into(),
+                )
+            }
             Some(Dialog::Delete(id)) if self.view == View::Containers => {
                 let item = self.containers.iter().find(|c| c.id == *id)?;
                 (
@@ -2113,6 +2555,7 @@ impl State {
                 items = (0..self.images.len().max(self.volumes.len()))
                     .filter_map(|i| self.disk_row_data(i))
                     .filter(|row| row.id == id)
+                    .map(disk_item)
                     .collect();
                 if images {
                     (
@@ -2129,7 +2572,7 @@ impl State {
                 }
             }
             Some(Dialog::Prune) => {
-                items = self.prunable();
+                items = self.prunable().into_iter().map(disk_item).collect();
                 (
                     strings::prune_ask(items.len(), images),
                     if images {
@@ -2141,22 +2584,10 @@ impl State {
                 )
             }
         };
-        let list = column()
-            .px_3()
-            .py(px(6.))
-            .children(items.iter().map(|row_| {
-                row()
-                    .flex_none()
-                    .gap_4()
-                    .py(px(5.))
-                    .child(grow().truncate().child(row_.label.clone()))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(rgb(p.muted))
-                            .child(size_label(row_.size)),
-                    )
-            }));
+        let danger = !matches!(
+            self.dialog,
+            Some(Dialog::StopSandboxes | Dialog::ShrinkDisk)
+        );
         Some(
             div()
                 .absolute()
@@ -2189,7 +2620,7 @@ impl State {
                                     .overflow_y_scroll()
                                     .rounded_md()
                                     .bg(rgb(p.raise))
-                                    .child(list),
+                                    .child(column().px_3().py(px(6.)).children(items)),
                             )
                         })
                         .child(
@@ -2203,7 +2634,7 @@ impl State {
                                 )
                                 .child(
                                     button("confirm", confirm)
-                                        .danger()
+                                        .map(|b| if danger { b.danger() } else { b.primary() })
                                         .on_click(cx.listener(|this, _, _, cx| this.confirm(cx))),
                                 ),
                         )
