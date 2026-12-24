@@ -12,7 +12,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::bridge::system32;
+use crate::bridge::{self, DiskSpace, ENGINE, system32};
 use crate::consts::{SANDBOXES_PERIOD, STANDALONE};
 use crate::docker::{
     Command, Container, Event, GroupAction, ImageRow, Inspection, Level, Metrics,
@@ -312,7 +312,9 @@ fn targets<'a>(
 }
 
 pub enum UpdateState {
+    /// Berth has not looked for updates since it started.
     Idle,
+    UpToDate,
     Checking,
     Minor(update::Release),
     Downloading,
@@ -336,6 +338,9 @@ pub struct State {
     /// Bytes in use and bytes no container uses, unless the engine cannot tell.
     pub disk_usage: Option<(u64, u64)>,
     pub disk_job: Option<DiskJob>,
+    /// What the disk of Berth's engine takes, for Settings.
+    pub disk_space: Option<DiskSpace>,
+    measuring_disk: Option<Task<()>>,
     pub notice: Option<(String, Instant)>,
     pub inspecting: Option<String>,
     pub inspection: Option<Inspection>,
@@ -462,6 +467,8 @@ impl State {
             disk_indices: Vec::new(),
             disk_usage: None,
             disk_job: None,
+            disk_space: None,
+            measuring_disk: None,
             notice: None,
             inspecting: None,
             inspection: None,
@@ -502,7 +509,7 @@ impl State {
             error: None,
         };
         if state.settings.due(timestamp::now().as_secs()) {
-            state.check_updates(true, cx);
+            state.check_updates(cx);
         }
         state
     }
@@ -525,8 +532,16 @@ impl State {
         cx.notify();
     }
 
-    pub fn check_updates(&mut self, automatic: bool, cx: &mut Context<Self>) {
-        if !matches!(self.updater, UpdateState::Idle | UpdateState::Message(_)) {
+    /// Nothing to do with updates is under way or waits for an answer.
+    pub fn can_check_updates(&self) -> bool {
+        matches!(
+            self.updater,
+            UpdateState::Idle | UpdateState::UpToDate | UpdateState::Message(_)
+        )
+    }
+
+    pub fn check_updates(&mut self, cx: &mut Context<Self>) {
+        if !self.can_check_updates() {
             return;
         }
         self.settings.last_check = timestamp::now().as_secs();
@@ -543,8 +558,7 @@ impl State {
                         this.updater = UpdateState::Minor(release);
                     }
                     Ok(Some(release)) => this.download_update(release, cx),
-                    Ok(None) if automatic => this.updater = UpdateState::Idle,
-                    Ok(None) => this.updater = UpdateState::Message(strings::UP_TO_DATE.into()),
+                    Ok(None) => this.updater = UpdateState::UpToDate,
                     Err(error) => this.updater = UpdateState::Message(error.to_string()),
                 }
                 cx.notify();
@@ -610,11 +624,7 @@ impl State {
     }
 
     pub fn open_folder(&mut self, cx: &mut Context<Self>) {
-        self.launch(
-            || explore(crate::bridge::home()?),
-            strings::open_folder_error,
-            cx,
-        );
+        self.launch(|| explore(bridge::home()?), strings::open_folder_error, cx);
     }
 
     pub fn set_engine_power(&mut self, start: bool, cx: &mut Context<Self>) {
@@ -724,7 +734,32 @@ impl State {
             self.find_sandboxes(cx);
         }
         self.read_sandboxes(cx);
+        self.measure_disk(cx);
         cx.notify();
+    }
+
+    pub fn own_engine(&self) -> bool {
+        self.distro
+            .as_ref()
+            .is_some_and(|distro| distro.eq_ignore_ascii_case(ENGINE))
+    }
+
+    /// Measures the disk of the engine while it is on screen.
+    fn measure_disk(&mut self, cx: &mut Context<Self>) {
+        if self.view != View::Settings || !self.own_engine() {
+            return;
+        }
+        let on = self.connection.is_ok();
+        let task = cx
+            .background_executor()
+            .spawn(async move { bridge::disk_space(on) });
+        self.measuring_disk = Some(cx.spawn(async move |this, cx| {
+            let space = task.await.ok();
+            let _ = this.update(cx, |this, cx| {
+                this.disk_space = space;
+                cx.notify();
+            });
+        }));
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -1297,6 +1332,7 @@ impl State {
                 } else if self.view.is_disk() {
                     self.refresh(cx);
                 }
+                self.measure_disk(cx);
             }
             Event::ContainersUpdated {
                 mut items,
@@ -1393,6 +1429,10 @@ impl State {
                     self.finish_refresh(cx);
                 }
             }
+            Event::DiskFreed { reclaimed } if self.connection.is_err() => {
+                let size = strings::size_text(reclaimed);
+                self.show_notice(strings::given_back(size), cx);
+            }
             Event::DiskFreed { reclaimed } => self.show_freed(Some(reclaimed), cx),
             Event::DiskError(message) => {
                 self.error = Some(match self.disk_job.take() {
@@ -1454,7 +1494,7 @@ fn shell_args(id: &str, distro: Option<&str>) -> io::Result<Vec<OsString>> {
         args.push(system32().join("wsl.exe").into_os_string());
         args.extend(["-d", distro, "--", "docker"].map(OsString::from));
     } else {
-        let cli = crate::bridge::home()
+        let cli = bridge::home()
             .ok()
             .map(|dir| dir.join("bin/docker.exe"))
             .filter(|path| path.is_file())

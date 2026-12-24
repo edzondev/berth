@@ -46,6 +46,12 @@ impl Settings {
         self.auto_update && now.saturating_sub(self.last_check) > UPDATE_INTERVAL
     }
 
+    /// How long ago Berth looked for updates, unless it never did.
+    pub fn days_since_check(&self) -> Option<u64> {
+        let elapsed = timestamp::now().as_secs().saturating_sub(self.last_check);
+        (self.last_check > 0).then_some(elapsed / 86_400)
+    }
+
     pub fn save(&self) -> io::Result<()> {
         let root = bridge::home()?;
         fs::create_dir_all(&root)?;
@@ -183,6 +189,7 @@ fn check_hash(path: &Path, expected: &str) -> io::Result<()> {
 }
 
 pub struct Download {
+    pub tag: String,
     path: PathBuf,
     hash: String,
 }
@@ -204,6 +211,7 @@ pub fn download(release: &Release) -> io::Result<Download> {
         env::current_exe()?.with_added_extension(format!("{}.part", timestamp::now().as_nanos()));
     let file = fs::File::create_new(&path)?;
     let download = Download {
+        tag: release.tag.clone(),
         path,
         hash: hash.to_owned(),
     };

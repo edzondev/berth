@@ -77,7 +77,7 @@ cargo build --release --locked
 - Containers can use the fixed drives that are connected when the engine starts. For USB sticks and network drives, copy the files first.
 - `host.docker.internal` reaches servers that listen on every interface (`0.0.0.0`), not only on `127.0.0.1`, and Windows Firewall has to allow them. It needs WSL’s default networking mode (NAT).
 - The engine keeps up to 20 GB of build cache and the last 30 MB of logs of each new container. To change it, edit `/etc/docker/daemon.json` in `berth-engine`. Berth never replaces that file.
-- Shrinking the disk needs WSL 3.0 or later. To get it, run `wsl --update`.
+- **Settings** shows the disk space that Docker takes on your PC and how much of it is empty. Getting it back needs WSL 3.0 or later. To update WSL, run `wsl --update`.
 - Sandboxes need Windows 11, a Docker account, and Docker’s `sbx` 0.55.2 or later, which Berth does not install. The **Sandboxes** page lists the commands. They do not use Berth’s engine.
 - Most agents ask you to sign in the first time. Copilot needs a GitHub token before you open it: `sbx secret set github --command 'gh auth token'`. OpenCode needs a key from your model provider: choose **Add API key** on the same page. `sbx` asks for it in a terminal and stores it in Windows. Grok does not ship with `sbx`, which downloads it from Docker Hub the first time and may ask you to approve its access.
 - Your own agents go in `%LOCALAPPDATA%\Berth\agents.txt`, one per line: a name, `=`, and what goes after `sbx run`. **Add your own** opens the file, which explains the rest. Each line gets its own sandbox in each folder. Choosing a model is experimental in `sbx`, and Berth does not turn it on for you.

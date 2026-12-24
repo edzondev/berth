@@ -10,6 +10,8 @@ pub const UPDATE_KEY: &str = include_str!("../assets/update-public-key.hex");
 pub const UPDATE_FILES: [&str; 3] = ["checksums.txt", "checksums.txt.sig", "berth.exe"];
 pub const SETTINGS_FILE: &str = "settings.txt";
 pub const AGENTS_FILE: &str = "agents.txt";
+/// With less empty space than this, it is not worth it to stop the engine to get it back.
+pub const WORTH_SHRINKING: u64 = 1_000_000_000;
 /// What `sbx ls --json` said the last time.
 pub const SANDBOXES_FILE: &str = "sandboxes.json";
 /// How often Berth looks at the sandboxes that are on screen.

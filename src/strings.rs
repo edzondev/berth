@@ -175,10 +175,9 @@ pub const DISMISS: &str = "Dismiss";
 pub const DELETE: &str = "Delete";
 pub const STOP_ENGINE_ASK: &str = "Stop the engine?";
 pub const STOP_ENGINE_HINT: &str = "Running containers will stop. Images and volumes stay on disk.";
-pub const SHRINK_ASK: &str = "Shrink the disk?";
 pub const SHRINK_WARNING: &str =
     "Running containers will stop. The engine starts again when it finishes, in a few minutes.";
-pub const SHRINK: &str = "Shrink";
+pub const SHRINK: &str = "Get it back";
 pub const CLEAR_CACHE_ASK: &str = "Clear the build cache?";
 pub const CLEAR_CACHE_HINT: &str =
     "Images and volumes stay on disk. The next builds will take longer.";
@@ -193,32 +192,27 @@ pub const PRUNE_VOLUMES_HINT: &str =
 
 // Settings
 pub const APPEARANCE: &str = "Appearance";
-pub const THEME: &str = "Theme";
 pub const DARK: &str = "Dark";
 pub const LIGHT: &str = "Light";
 pub const UPDATES: &str = "Updates";
 pub const VERSION: &str = concat!("Berth ", env!("CARGO_PKG_VERSION"));
-pub const UPDATE_SOURCE: &str = "Updates come from GitHub Releases";
-pub const CHECK_UPDATES: &str = "Check for updates";
-pub const AUTO_UPDATE: &str = "Check automatically";
-pub const AUTO_UPDATE_HINT: &str = "Once a day";
-pub const PREVIOUS_VERSION: &str = "Previous version";
-pub const RESTORE_ASK: &str = "Restore…";
+const NUMBER: &str = env!("CARGO_PKG_VERSION");
+pub const CHECK_UPDATES: &str = "Check now";
+pub const AUTO_UPDATE: &str = "Check once a day";
+pub const PREVIOUS_VERSION: &str = "Something wrong with this version?";
+pub const RESTORE: &str = "Go back to the previous one";
 pub const CHECKING: &str = "Checking…";
 pub const DOWNLOADING: &str = "Downloading…";
 pub const UP_TO_DATE: &str = "Berth is up to date";
-pub const READY: &str = "The update is ready to install";
-pub const INSTALL_UPDATE: &str = "Install update";
+pub const MINOR_UPDATE: &str = "It may include breaking changes.";
+pub const INSTALL_UPDATE: &str = "Install";
 pub const DOWNLOAD: &str = "Download";
 pub const RESTART_ASK: &str = "Restart Berth?";
 pub const RESTART: &str = "Restart Berth";
 pub const RESTART_WARNING: &str = "Restarting Berth stops the engine and its containers.";
-pub const ENGINE: &str = "Engine";
-pub const OWN_ENGINE: &str = "Docker Engine on WSL2";
+pub const DISK_SPACE: &str = "Disk space";
+pub const DISK_HINT: &str = "Images, volumes and containers";
 pub const OPEN_FOLDER: &str = "Open folder";
-pub const DISK: &str = "Disk";
-pub const DISK_HINT: &str = "What you delete stays reserved until you shrink the disk";
-pub const SHRINK_DISK: &str = "Shrink…";
 pub const SPACE_UNKNOWN: &str =
     "Volume deleted. The engine does not report how much space it freed.";
 
@@ -236,7 +230,7 @@ pub const ENGINE_UNAVAILABLE: &str = "Docker Engine unavailable";
 pub const ENGINE_TIMEOUT: &str = "Engine not responding";
 pub const EXTERNAL_ENGINE: &str = "External engine";
 pub const RECONNECTING: &str = "Reconnecting…";
-pub const SHRINKING: &str = "Shrinking the disk…";
+pub const SHRINKING: &str = "Getting the space back…";
 pub const WSL_OUTDATED: &str =
     "This version of WSL cannot shrink disks. Run \"wsl --update\" and try again.";
 pub const CONNECTED: &str = "The engine is already connected";
@@ -403,8 +397,48 @@ pub fn freed(size: impl Display) -> String {
     format!("Freed {size}")
 }
 
-pub fn minor_update(tag: &str) -> String {
-    format!("Berth {tag} is available. It may include breaking changes.")
+pub fn docker_uses(size: impl Display) -> String {
+    format!("Docker uses {size} on your PC")
+}
+
+pub fn empty(size: impl Display) -> String {
+    format!("{size} empty")
+}
+
+pub fn get_back(size: impl Display) -> String {
+    format!("Get back {size}")
+}
+
+pub fn get_back_ask(size: impl Display) -> String {
+    format!("{}?", get_back(size))
+}
+
+pub fn given_back(size: impl Display) -> String {
+    format!("Windows has {size} back")
+}
+
+/// The version that is running, and how many days ago Berth looked for a newer one.
+pub fn checked(days: Option<u64>) -> String {
+    match days {
+        None => format!("Version {NUMBER}"),
+        Some(0) => format!("Version {NUMBER}, checked today"),
+        Some(days) => {
+            let days = count_of(days as usize, "day");
+            format!("Version {NUMBER}, checked {days} ago")
+        }
+    }
+}
+
+pub fn update_available(tag: &str) -> String {
+    format!("Berth {} is available", tag.trim_start_matches('v'))
+}
+
+pub fn update_ready(tag: &str) -> String {
+    format!("Berth {} is ready", tag.trim_start_matches('v'))
+}
+
+pub fn before_installing() -> String {
+    format!("You have {NUMBER}. Installing restarts Berth and stops the containers.")
 }
 
 pub fn localhost(port: u16) -> String {

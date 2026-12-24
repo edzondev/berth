@@ -184,6 +184,46 @@ pub fn home() -> io::Result<PathBuf> {
     Ok(folder("LOCALAPPDATA")?.join("Berth"))
 }
 
+/// The disk of the engine, which is a file on the PC that grows and never shrinks by itself.
+#[derive(Clone, Copy)]
+pub struct DiskSpace {
+    pub total: u64,
+    /// Only known while the engine is on.
+    pub used: Option<u64>,
+}
+
+impl DiskSpace {
+    /// What the engine no longer uses, so the PC can have it back.
+    pub fn empty(self) -> Option<u64> {
+        Some(self.total.saturating_sub(self.used?))
+    }
+}
+
+fn disk_size() -> io::Result<u64> {
+    Ok(fs::metadata(home()?.join("wsl").join(ENGINE).join("ext4.vhdx"))?.len())
+}
+
+/// Measures the disk of the engine. Asking what is in use would turn the engine on, so `on`
+/// says whether it already is. This blocks until WSL answers.
+pub fn disk_space(on: bool) -> io::Result<DiskSpace> {
+    let used = || {
+        let mut df = shell(ENGINE, "df -kP /");
+        df.stdout(Stdio::piped());
+        let out = df.into_std().output().ok()?;
+        used_space(&String::from_utf8_lossy(&out.stdout))
+    };
+    Ok(DiskSpace {
+        total: disk_size()?,
+        used: on.then(used).flatten(),
+    })
+}
+
+/// The bytes in use, from the last line that `df -kP` prints.
+fn used_space(df: &str) -> Option<u64> {
+    let blocks: u64 = df.lines().last()?.split_whitespace().nth(2)?.parse().ok()?;
+    blocks.checked_mul(1024)
+}
+
 fn folder(key: &str) -> io::Result<PathBuf> {
     std::env::var_os(key)
         .map(PathBuf::from)
@@ -910,9 +950,6 @@ impl Bridge {
 
     /// Gives Windows the space that the engine no longer uses, and returns how much.
     pub async fn shrink_disk(&mut self) -> Result<u64, String> {
-        let size = || -> io::Result<u64> {
-            Ok(fs::metadata(home()?.join("wsl").join(ENGINE).join("ext4.vhdx"))?.len())
-        };
         // Without a distribution this does nothing. Versions that cannot do it name the
         // option they do not know, in any language.
         if let Err(error) = checked(wsl().args(["--manage", "--compact"])).await
@@ -920,13 +957,13 @@ impl Bridge {
         {
             return Err(strings::WSL_OUTDATED.into());
         }
-        let before = size().unwrap_or_default();
+        let before = disk_size().unwrap_or_default();
         self.power(false).await?;
         // WSL cannot cancel this and keeps the engine locked until it ends, so do not limit it.
         let result = run(wsl().args(["--manage", ENGINE, "--compact"])).await;
         self.power(true).await?;
         result.map_err(strings::shrink_failed)?;
-        Ok(before.saturating_sub(size().unwrap_or(before)))
+        Ok(before.saturating_sub(disk_size().unwrap_or(before)))
     }
 
     pub async fn power(&mut self, start: bool) -> Result<(), String> {
@@ -957,6 +994,19 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_how_much_of_the_disk_is_in_use() {
+        let df = "Filesystem           1024-blocks    Used Available Capacity Mounted on\n\
+                  /dev/sdd             1055762868 7714844 994343952   1% /\n";
+        assert_eq!(used_space(df), Some(7_900_000_256));
+        assert_eq!(used_space(""), None);
+        assert_eq!(used_space("The distribution was not found."), None);
+        let space = |used| DiskSpace { total: 12, used };
+        assert_eq!(space(Some(8)).empty(), Some(4));
+        assert_eq!(space(Some(13)).empty(), Some(0));
+        assert_eq!(space(None).empty(), None);
+    }
 
     #[tokio::test]
     async fn trusts_current_users_pipe() -> io::Result<()> {
