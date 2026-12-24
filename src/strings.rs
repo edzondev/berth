@@ -91,7 +91,7 @@ pub const COPY: &str = "Copy";
 pub const COPIED: &str = "Copied";
 pub const CHECK_AGAIN: &str = "Check again";
 pub const START_AGENT: &str = "Start an agent";
-pub const AGENT_WARNING: &str = "Agents don't ask first. They can change, delete or leave files that run on your PC later. Review their work.";
+pub const AGENT_WARNING: &str = "Agents don't ask first. They can change, delete or leave files that run on your PC later, even ones Git doesn't show.";
 pub const ADD_AGENT: &str = "Add your own";
 pub const EDIT_AGENTS: &str = "Edit yours";
 /// What `agents.txt` says until the user adds an agent.
@@ -212,6 +212,15 @@ pub const RESTART: &str = "Restart Berth";
 pub const RESTART_WARNING: &str = "Restarting Berth stops the engine and its containers.";
 pub const DISK_SPACE: &str = "Disk space";
 pub const DISK_HINT: &str = "Images, volumes and containers";
+pub const LINUX: &str = "Docker in Linux";
+pub const LINUX_HINT: &str = "Use docker from a WSL terminal, on projects under /home.";
+pub const LINUX_DOWNLOAD: &str = "Downloads 113 MB";
+pub const LINUX_ADDING: &str = "Adding docker…";
+pub const LINUX_REMOVING: &str = "Removing docker…";
+pub const LINUX_READY: &str = "docker and docker compose work in its terminal";
+pub const LINUX_WAITING: &str = "docker works in its terminal while the engine is on";
+pub const LINUX_OTHER: &str = "It has its own Docker, so Berth leaves it alone";
+pub const LINUX_SYSTEMD: &str = "Berth needs systemd, which is off in this distribution";
 pub const OPEN_FOLDER: &str = "Open folder";
 pub const SPACE_UNKNOWN: &str =
     "Volume deleted. The engine does not report how much space it freed.";
@@ -395,6 +404,18 @@ pub fn untagged(id: &str) -> String {
 
 pub fn freed(size: impl Display) -> String {
     format!("Freed {size}")
+}
+
+pub fn one_at_a_time(other: &str) -> String {
+    format!("One at a time. Turning it on turns {other} off.")
+}
+
+pub fn use_docker_in(name: &str) -> String {
+    format!("Use docker in {name}")
+}
+
+pub fn linux_error(name: &str, error: impl Display) -> String {
+    format!("Docker in {name}: {error}")
 }
 
 pub fn docker_uses(size: impl Display) -> String {

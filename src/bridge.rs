@@ -34,8 +34,9 @@ use crate::consts::{
 };
 
 use crate::{
-    requests,
+    linux, requests,
     strings::{self, WSL_REQUIRED},
+    update::Settings,
 };
 
 pub const PIPE: &str = r"\\.\pipe\docker_engine";
@@ -108,7 +109,7 @@ fn docker_cli(root: &Path) -> Command {
     cmd
 }
 
-fn wsl() -> Command {
+pub(crate) fn wsl() -> Command {
     // The one in System32 only starts this one and waits, so every connection to the
     // engine would keep two processes. Older versions of WSL only have the former.
     let installed = system32()
@@ -129,7 +130,7 @@ fn wsl_script(distro: &str, script: &str) -> String {
     }
 }
 
-fn shell(distro: &str, script: &str) -> Command {
+pub(crate) fn shell(distro: &str, script: &str) -> Command {
     let script = wsl_script(distro, script);
     let mut cmd = wsl();
     cmd.arg("-d")
@@ -145,17 +146,20 @@ fn shell(distro: &str, script: &str) -> Command {
 }
 
 // wsl.exe -l -q writes UTF-16LE unless WSL_UTF8=1 (cleared in wsl()).
-fn distros(bytes: &[u8]) -> Vec<String> {
+pub(crate) fn wsl_text(bytes: &[u8]) -> String {
     let units = bytes
         .as_chunks::<2>()
         .0
         .iter()
         .copied()
         .map(u16::from_le_bytes);
-    let text: String = char::decode_utf16(units)
+    char::decode_utf16(units)
         .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect();
-    let mut names: Vec<_> = text
+        .collect()
+}
+
+fn distros(bytes: &[u8]) -> Vec<String> {
+    let mut names: Vec<_> = wsl_text(bytes)
         .trim_start_matches('\u{feff}')
         .lines()
         .map(|s| s.trim_matches(|c: char| c.is_whitespace() || c == '\0'))
@@ -231,7 +235,7 @@ fn folder(key: &str) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other(strings::missing(key)))
 }
 
-async fn checked(cmd: &mut Command) -> io::Result<String> {
+pub(crate) async fn checked(cmd: &mut Command) -> io::Result<String> {
     let program = cmd.as_std().get_program().to_string_lossy().into_owned();
     timeout(Duration::from_secs(600), run(cmd))
         .await
@@ -310,7 +314,7 @@ async fn file_hash(path: &Path) -> io::Result<String> {
     certutil_hash(&output)
 }
 
-async fn download(url: &str, sha: &str, dest: &Path) -> io::Result<()> {
+pub(crate) async fn download(url: &str, sha: &str, dest: &Path) -> io::Result<()> {
     if dest.is_file() && file_hash(dest).await? == sha {
         return Ok(());
     }
@@ -887,7 +891,13 @@ impl Bridge {
         if socket_ready().await {
             return Ok(());
         }
-        let child = shell(ENGINE, DOCKERD)
+        // Containers that start with the engine may use the folders of a distribution. If this
+        // fails, they are missing, and the interface says why once the engine is on.
+        if let Some(name) = Settings::load().linux {
+            let share = shell(&name, linux::SHARE_HOME).status();
+            let _ = timeout(Duration::from_secs(30), share).await;
+        }
+        let child = shell(ENGINE, &format!("{}{DOCKERD}", linux::TAKE_HOME))
             .spawn()
             .map_err(|e| e.to_string())?;
         self.daemon = Some(child);

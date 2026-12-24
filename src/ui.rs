@@ -239,6 +239,18 @@ fn tile(p: &Palette, lit: bool, icon: impl IntoElement) -> Div {
         .child(icon)
 }
 
+/// The state of what a tile stands for, in its corner.
+fn badge(p: &Palette, kind: Slot) -> Div {
+    div()
+        .absolute()
+        .right(px(-3.))
+        .bottom(px(-3.))
+        .p(px(2.))
+        .rounded(px(4.))
+        .bg(rgb(p.panel))
+        .child(slot(p, kind, 9.))
+}
+
 /// The name of something, and what there is to know about it.
 fn about(p: &Palette, name: impl Into<SharedString>, note: impl Into<SharedString>) -> Div {
     grow()
@@ -2094,14 +2106,6 @@ impl State {
             None if item.running => (Slot::Running, strings::RUNNING, p.muted),
             None => (Slot::Empty, strings::STOPPED, p.muted),
         };
-        let badge = div()
-            .absolute()
-            .right(px(-3.))
-            .bottom(px(-3.))
-            .p(px(2.))
-            .rounded(px(4.))
-            .bg(rgb(p.panel))
-            .child(slot(p, kind, 9.));
         let (open, stop, delete) = (item.name.clone(), item.name.clone(), item.name.clone());
         row()
             .id(SharedString::from(item.name.clone()))
@@ -2110,7 +2114,7 @@ impl State {
             .gap(px(14.))
             .pl(px(14.))
             .pr(px(12.))
-            .child(tile(p, kind != Slot::Empty, agent_logo(logo, 20.)).child(badge))
+            .child(tile(p, kind != Slot::Empty, agent_logo(logo, 20.)).child(badge(p, kind)))
             .child(
                 grow()
                     .child(
@@ -2217,6 +2221,7 @@ impl State {
             .child(self.theme_card(strings::LIGHT, true, cx));
         let content = column()
             .child(section(strings::APPEARANCE).child(themes))
+            .children(self.linux_section(cx))
             .children(
                 self.own_engine()
                     .then(|| section(strings::DISK_SPACE).child(self.disk_panel(cx))),
@@ -2289,6 +2294,72 @@ impl State {
                         .text_color(rgb(p.blue)),
                 )
             }))
+    }
+
+    fn linux_section(&self, cx: &Context<Self>) -> Option<Div> {
+        if !self.own_engine() || self.distributions.is_empty() {
+            return None;
+        }
+        let p = self.palette();
+        let rows = self.distributions.iter().enumerate();
+        let heading = column()
+            .child(subtitle(strings::LINUX))
+            .child(div().text_color(rgb(p.muted)).child(strings::LINUX_HINT));
+        Some(
+            column()
+                .flex_none()
+                .gap(px(14.))
+                .child(heading)
+                .child(panel(p).children(rows.map(|(i, name)| self.linux_row(i, name, cx)))),
+        )
+    }
+
+    fn linux_row(&self, index: usize, name: &str, cx: &Context<Self>) -> Div {
+        let p = self.palette();
+        let current = self.settings.linux.as_deref();
+        let on = current == Some(name);
+        let changing = self
+            .changing_linux
+            .as_ref()
+            .and_then(|(other, will)| (other == name).then_some(*will));
+        let refused = self.refused.get(name).copied();
+        let engine_on = self.connection.is_ok();
+        let (note, kind) = match changing {
+            Some(false) => (strings::LINUX_REMOVING, Some(Slot::Busy)),
+            Some(true) if on => (strings::CONNECTING, Some(Slot::Busy)),
+            Some(true) => (strings::LINUX_ADDING, Some(Slot::Busy)),
+            None if on && engine_on => (strings::LINUX_READY, Some(Slot::Running)),
+            None if on => (strings::LINUX_WAITING, Some(Slot::Empty)),
+            None => (refused.unwrap_or(strings::LINUX_DOWNLOAD), None),
+        };
+        let note = match current {
+            Some(other) if kind.is_none() && refused.is_none() => strings::one_at_a_time(other),
+            _ => note.to_owned(),
+        };
+        let owned = name.to_owned();
+        row()
+            .min_h(px(68.))
+            .gap(px(14.))
+            .pl(px(14.))
+            .pr(px(12.))
+            .py_2()
+            .when(index > 0, |d| d.border_t_1().border_color(rgb(p.line)))
+            .child(
+                tile(p, on, Icon::new(IconName::Terminal).size(px(20.)))
+                    .children(kind.map(|kind| badge(p, kind))),
+            )
+            .child(about(p, name.to_owned(), note))
+            .when(refused.is_none(), |d| {
+                d.child(
+                    Switch::new(("linux", index))
+                        .checked(changing.unwrap_or(on))
+                        .disabled(self.changing_linux.is_some() || self.engine_busy)
+                        .accessibility_label(strings::use_docker_in(name))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_linux(owned.clone(), cx);
+                        })),
+                )
+            })
     }
 
     fn disk_panel(&self, cx: &Context<Self>) -> Div {
