@@ -19,7 +19,7 @@ use windows_sys::Win32::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
             TH32CS_SNAPPROCESS,
         },
-        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2},
         Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
     },
 };
@@ -376,19 +376,21 @@ fn service_memory() -> Option<u64> {
     on.then_some(total)
 }
 
+/// The same number as Task Manager: without what the process shares with others.
 fn memory_of(process: u32) -> u64 {
-    let mut counters = PROCESS_MEMORY_COUNTERS::default();
-    // SAFETY: the handle is valid until it is closed, and `counters` has the size given.
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX2::default();
+    // SAFETY: the handle is valid until it is closed. `counters` has the size given, which
+    // tells Windows that it is the longer version of the struct in the signature.
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process);
         if handle.is_null() {
             return 0;
         }
-        let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-        K32GetProcessMemoryInfo(handle, &mut counters, size);
+        let size = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+        K32GetProcessMemoryInfo(handle, (&raw mut counters).cast(), size);
         CloseHandle(handle);
     }
-    counters.WorkingSetSize as u64
+    counters.PrivateWorkingSetSize as u64
 }
 
 /// Stops a sandbox and keeps it.

@@ -2295,7 +2295,10 @@ impl State {
         let p = self.palette();
         let space = self.disk_space;
         let total = size_label(space.map(|space| space.total));
-        let usage = space.and_then(|space| Some((space, space.used?, space.empty()?)));
+        // The engine always keeps some empty space, which would only look like a problem.
+        let usage = space
+            .and_then(|space| Some((space, space.used?, space.empty()?)))
+            .filter(|(_, _, empty)| *empty >= WORTH_SHRINKING);
         let blue = Background::from(rgb(p.blue));
         let hatch = pattern_slash(rgb(p.edge), 2., 5.);
         let key = |color: Background, text: String| {
@@ -2339,20 +2342,18 @@ impl State {
                         .child(key(blue, strings::used(strings::size_text(used))))
                         .child(key(hatch, strings::empty(strings::size_text(empty))))
                         .child(div().flex_1())
-                        .when(empty >= WORTH_SHRINKING, |d| {
-                            d.child(
-                                button("shrink-disk", strings::get_back(strings::size_text(empty)))
-                                    .primary()
-                                    .disabled(
-                                        self.engine_busy
-                                            || self.disk_job.is_some()
-                                            || self.connection.is_err(),
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.ask(Dialog::ShrinkDisk, cx);
-                                    })),
-                            )
-                        }),
+                        .child(
+                            button("shrink-disk", strings::get_back(strings::size_text(empty)))
+                                .primary()
+                                .disabled(
+                                    self.engine_busy
+                                        || self.disk_job.is_some()
+                                        || self.connection.is_err(),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.ask(Dialog::ShrinkDisk, cx);
+                                })),
+                        ),
                 )
             })
             .when(self.connection == Err(strings::SHRINKING), |d| {
