@@ -405,8 +405,9 @@ pub fn empty(size: impl Display) -> String {
     format!("{size} empty")
 }
 
+/// The engine keeps a little of what is empty, so this is only close.
 pub fn get_back(size: impl Display) -> String {
-    format!("Get back {size}")
+    format!("Get back about {size}")
 }
 
 pub fn get_back_ask(size: impl Display) -> String {
