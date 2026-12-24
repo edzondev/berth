@@ -90,12 +90,10 @@ pub const SANDBOX_STEPS: [(&str, &str); 3] = [
 pub const COPY: &str = "Copy";
 pub const COPIED: &str = "Copied";
 pub const CHECK_AGAIN: &str = "Check again";
-pub const CHOOSE_AGENT: &str = "Choose an agent";
-pub const CHOOSE_AGENT_HINT: &str =
-    "Then pick the folder to work on. It opens in a terminal, in a virtual machine of its own.";
-pub const AGENT_WARNING: &str = "Agents do not ask before they act. They can change or delete anything in the folder, and two agents on the same folder share its files. They can also leave files that run on your PC later, such as Git hooks or editor tasks, so review what they did.";
-pub const ADD_AGENT: &str = "Add your own agent or model";
-pub const EDIT_AGENTS: &str = "Edit your agents";
+pub const START_AGENT: &str = "Start an agent";
+pub const AGENT_WARNING: &str = "Agents don't ask first. They can change, delete or leave files that run on your PC later. Review their work.";
+pub const ADD_AGENT: &str = "Add your own";
+pub const EDIT_AGENTS: &str = "Edit yours";
 /// What `agents.txt` says until the user adds an agent.
 pub const AGENTS_TEMPLATE: &str = r##"# Your own agents, one per line:
 #
@@ -110,7 +108,7 @@ pub const AGENTS_TEMPLATE: &str = r##"# Your own agents, one per line:
 #   sbx settings set platform.allowExperimentalFeatures true
 #   sbx settings set feature.model true
 #
-# A provider needs its key: use "Add key" in Berth.
+# A provider needs its key: use "Add API key" in Berth.
 # A kit from someone else runs its code with access to your folder.
 #
 # With --clone, the agent works on a copy of a Git project and your folder
@@ -124,20 +122,23 @@ pub const AGENTS_TEMPLATE: &str = r##"# Your own agents, one per line:
 # Claude on a copy = --clone claude
 # My agent = C:\kits\my-agent
 "##;
-pub const MANAGE: &str = "Manage";
-pub const DASHBOARD: &str = "Your sandboxes";
-pub const DASHBOARD_HINT: &str = "See them, stop them or delete them in a terminal";
 pub const API_KEYS: &str = "API keys";
-pub const API_KEYS_HINT: &str = "Windows stores them. Berth and the agents never see them";
-pub const ADD_KEY: &str = "Add key…";
-pub const SERVICE: &str = "Background service";
-pub const SERVICE_HINT: &str = "It keeps using memory after you close a sandbox";
-pub const STOP_SERVICE: &str = "Stop…";
-pub const STOP_SANDBOXES: &str = "Stop service";
-pub const STOP_SANDBOXES_ASK: &str = "Stop the sandboxes service?";
-pub const STOP_SANDBOXES_HINT: &str =
-    "Running sandboxes and their agents will stop. Their files stay on disk.";
-pub const SANDBOXES_STOPPED: &str = "Sandboxes service stopped";
+pub const API_KEYS_HINT: &str = "Windows keeps it. Berth never sees it.";
+pub const ADD_KEY: &str = "Add API key";
+pub const YOUR_SANDBOXES: &str = "Your sandboxes";
+/// How to get the first sandbox.
+pub const PICK_AGENT: &str = "Pick an agent";
+pub const CHOOSE_FOLDER: &str = "Choose a folder";
+pub const WORK_IN_TERMINAL: &str = "Work in the terminal";
+pub const NO_SANDBOXES: &str = "Your sandboxes will show up here, so you can reopen them.";
+pub const STOPPED: &str = "Stopped";
+pub const STOP_ALL: &str = "Stop all";
+pub const FREE_MEMORY: &str = "Free memory";
+pub const STOP_SANDBOXES_ASK: &str = "Stop all sandboxes?";
+pub const STOP_SANDBOXES_HINT: &str = "These agents will stop. Your files stay on disk.";
+pub const DELETE_SANDBOX_ASK: &str = "Delete this sandbox?";
+pub const DELETE_SANDBOX_HINT: &str =
+    "Your folder stays as it is. Anything that is only inside the sandbox is lost.";
 
 // Logs
 pub const LOG_HINT: &str =
@@ -447,7 +448,23 @@ pub fn open_here(agent: &str) -> String {
 }
 
 pub fn stop_sandboxes_error(error: impl Display) -> String {
-    format!("Could not stop the sandboxes service · {error}")
+    format!("Could not stop the sandboxes · {error}")
+}
+
+pub fn sandboxes_error(error: impl Display) -> String {
+    format!("Could not read the sandboxes · {error}")
+}
+
+pub fn sandbox_state(agent: &str, state: &str) -> String {
+    format!("{agent} · {state}")
+}
+
+pub fn using_memory(size: impl Display) -> String {
+    format!("Using {size} of memory")
+}
+
+pub fn still_using_memory(size: impl Display) -> String {
+    format!("Still using {size} of memory")
 }
 
 pub fn disk_error(name: impl Display, message: impl Display) -> String {

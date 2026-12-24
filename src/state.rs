@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     ffi::{OsStr, OsString},
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -13,12 +13,12 @@ use gpui_kit::{
 };
 
 use crate::bridge::system32;
-use crate::consts::STANDALONE;
+use crate::consts::{SANDBOXES_PERIOD, STANDALONE};
 use crate::docker::{
     Command, Container, Event, GroupAction, ImageRow, Inspection, Level, Metrics,
     RawLogLine as LogEntry, VolumeRow,
 };
-use crate::sandbox::{self, OwnAgent};
+use crate::sandbox::{self, OwnAgent, Sandboxes};
 use crate::theme::{self, SERIES};
 use crate::{strings, timestamp, update};
 
@@ -56,6 +56,15 @@ pub enum Sbx {
     Checking,
     Missing,
     Ready(PathBuf),
+}
+
+impl Sbx {
+    fn path(&self) -> Option<PathBuf> {
+        match self {
+            Self::Ready(path) => Some(path.clone()),
+            Self::Checking | Self::Missing => None,
+        }
+    }
 }
 
 /// A question that blocks the window until it is answered.
@@ -350,7 +359,12 @@ pub struct State {
     pub sbx: Sbx,
     /// The agents in `agents.txt`, or why they cannot be shown.
     pub own_agents: Result<Vec<OwnAgent>, String>,
+    /// Nothing until Berth reads them for the first time.
+    pub sandboxes: Option<Sandboxes>,
+    pub sandbox_actions: HashMap<String, PendingAction>,
     pub stopping_sandboxes: bool,
+    reading_sandboxes: bool,
+    next_reading: Option<Task<()>>,
     /// Set while a whole project is selected, so containers added to it join in.
     pub project: Option<String>,
     /// Containers whose logs are open, with their color in the theme's series.
@@ -375,14 +389,16 @@ impl State {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
-        cx.observe_window_visibility(window, |this, visibility, _, _| {
+        cx.observe_window_visibility(window, |this, visibility, _, cx| {
             this.window_visible = visibility.is_visible();
             this.update_stats_visibility();
+            this.read_sandboxes(cx);
         })
         .detach();
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.load_agents(cx);
+                this.read_sandboxes(cx);
             }
         })
         .detach();
@@ -471,7 +487,11 @@ impl State {
             dialog: None,
             sbx: Sbx::default(),
             own_agents: Ok(Vec::new()),
+            sandboxes: None,
+            sandbox_actions: HashMap::new(),
             stopping_sandboxes: false,
+            reading_sandboxes: false,
+            next_reading: None,
             project: None,
             selected: HashMap::new(),
             details: false,
@@ -703,6 +723,7 @@ impl State {
         if view == View::Sandboxes && !matches!(self.sbx, Sbx::Ready(_)) {
             self.find_sandboxes(cx);
         }
+        self.read_sandboxes(cx);
         cx.notify();
     }
 
@@ -761,12 +782,15 @@ impl State {
             Some(Dialog::Delete(id)) if self.view == View::Containers => {
                 self.run_one(&id, PendingAction::Removing, cx);
             }
+            Some(Dialog::Delete(name)) if self.view == View::Sandboxes => {
+                self.run_sandbox(name, PendingAction::Removing, cx);
+            }
             Some(Dialog::Delete(id)) => self.clean_disk(Some(id), cx),
             Some(Dialog::Prune) => self.clean_disk(None, cx),
             Some(Dialog::ClearBuildCache) => {
                 self.run_disk(Command::ClearBuildCache, DiskJob::ClearBuildCache, cx);
             }
-            Some(Dialog::StopSandboxes) => self.stop_sandboxes(cx),
+            Some(Dialog::StopSandboxes) => self.stop_sandboxes(sandbox::stop_all, cx),
             None => self.confirm_update(cx),
         }
         cx.notify();
@@ -976,6 +1000,7 @@ impl State {
             let found = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.sbx = found.map_or(Sbx::Missing, Sbx::Ready);
+                this.read_sandboxes(cx);
                 cx.notify();
             });
         })
@@ -1036,10 +1061,10 @@ impl State {
         .detach();
     }
 
-    /// Without arguments, `sbx` shows its own dashboard.
+    /// Opens `sbx` in a terminal.
     pub fn open_sbx(&mut self, name: &str, args: Vec<OsString>, cx: &mut Context<Self>) {
-        let Sbx::Ready(sbx) = &self.sbx else { return };
-        let mut command = vec![sbx.clone().into_os_string()];
+        let Some(sbx) = self.sbx.path() else { return };
+        let mut command = vec![sbx.into_os_string()];
         command.extend(args);
         let title = strings::terminal_title(name);
         self.launch(
@@ -1049,22 +1074,111 @@ impl State {
         );
     }
 
-    fn stop_sandboxes(&mut self, cx: &mut Context<Self>) {
-        let Sbx::Ready(sbx) = &self.sbx else { return };
-        let sbx = sbx.clone();
+    pub fn open_sandbox(&mut self, name: &str, cx: &mut Context<Self>) {
+        let list = self.sandboxes.as_ref().map(|sandboxes| &sandboxes.list);
+        let Some(sandbox) = list.and_then(|list| list.iter().find(|item| item.name == name)) else {
+            return;
+        };
+        let args = sandbox.open(self.own_agents.as_deref().unwrap_or_default());
+        let label = sandbox.label().to_owned();
+        self.open_sbx(&label, args, cx);
+    }
+
+    /// Reads the sandboxes now, and again every few seconds while they are on screen.
+    fn read_sandboxes(&mut self, cx: &mut Context<Self>) {
+        self.next_reading = None;
+        let Some(sbx) = self.sbx.path() else { return };
+        if self.view != View::Sandboxes
+            || !self.window_visible
+            || self.reading_sandboxes
+            || self.stopping_sandboxes
+        {
+            return;
+        }
+        self.reading_sandboxes = true;
+        self.run_sbx(
+            sbx,
+            |_| Ok(()),
+            |this, _| this.reading_sandboxes = false,
+            cx,
+        );
+    }
+
+    /// Stops or deletes a sandbox.
+    pub fn run_sandbox(&mut self, name: String, action: PendingAction, cx: &mut Context<Self>) {
+        let Some(sbx) = self.sbx.path() else { return };
+        if self.stopping_sandboxes || self.sandbox_actions.contains_key(&name) {
+            return;
+        }
+        self.sandbox_actions.insert(name.clone(), action);
+        self.error = None;
+        cx.notify();
+        let target = name.clone();
+        self.run_sbx(
+            sbx,
+            move |sbx| {
+                if action == PendingAction::Removing {
+                    sandbox::delete(sbx, &target)
+                } else {
+                    sandbox::stop(sbx, &target)
+                }
+            },
+            move |this, result| {
+                this.sandbox_actions.remove(&name);
+                if let Err(error) = result {
+                    this.error = Some(strings::detail(&name, error));
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Stops the service that is still in memory after the last sandbox.
+    pub fn free_memory(&mut self, cx: &mut Context<Self>) {
+        self.stop_sandboxes(sandbox::free_memory, cx);
+    }
+
+    fn stop_sandboxes(&mut self, stop: fn(&Path) -> io::Result<()>, cx: &mut Context<Self>) {
+        let Some(sbx) = self.sbx.path() else { return };
+        if self.stopping_sandboxes {
+            return;
+        }
         self.stopping_sandboxes = true;
         self.error = None;
+        cx.notify();
+        self.run_sbx(
+            sbx,
+            stop,
+            |this, result| {
+                this.stopping_sandboxes = false;
+                if let Err(error) = result {
+                    this.error = Some(strings::stop_sandboxes_error(error));
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Does `work` with `sbx` in the background and shows how it left the sandboxes.
+    fn run_sbx(
+        &mut self,
+        sbx: PathBuf,
+        work: impl FnOnce(&Path) -> io::Result<()> + Send + 'static,
+        done: impl FnOnce(&mut Self, io::Result<()>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let task = cx
             .background_executor()
-            .spawn(async move { sandbox::stop(&sbx) });
+            .spawn(async move { (work(&sbx), sandbox::read(&sbx)) });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let (result, sandboxes) = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.stopping_sandboxes = false;
-                match result {
-                    Ok(()) => this.show_notice(strings::SANDBOXES_STOPPED.into(), cx),
-                    Err(error) => this.error = Some(strings::stop_sandboxes_error(error)),
-                }
+                done(this, result);
+                this.sandboxes = Some(sandboxes);
+                this.next_reading = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(SANDBOXES_PERIOD).await;
+                    let _ = this.update(cx, |this, cx| this.read_sandboxes(cx));
+                }));
                 cx.notify();
             });
         })
