@@ -6,11 +6,13 @@ mod docker;
 mod instance;
 mod linux;
 mod requests;
+mod run;
 mod sandbox;
 mod state;
 mod strings;
 mod theme;
 mod timestamp;
+mod transfer;
 mod ui;
 mod update;
 

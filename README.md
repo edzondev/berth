@@ -24,9 +24,11 @@
 - Reach the servers that run on Windows from any container at `host.docker.internal`.
 - Group containers by Compose project and start, stop, or restart the entire group.
 - Start, stop, restart, or remove containers. Open exposed ports in your browser or launch an external shell.
-- Follow the logs of a whole project, or combine containers with Ctrl+click. Pause the view and filter by text or log level.
+- Pull an image and see its progress. Run it with a name, ports, variables and one folder or volume.
+- Follow the logs of a whole project, or combine containers with Ctrl+click. Pause the view, filter by text or log level, and copy what you see.
 - Check each container’s CPU and RAM usage, ports, environment variables, and mounts.
 - See how much disk space images and volumes use and remove the ones you no longer need.
+- Export a volume to a file and import it back as a new one.
 - Clear the build cache and give the freed space back to Windows.
 - Open Claude Code, Codex, Copilot, Cursor, Devin, Grok, Kiro, or OpenCode on a folder inside a [Docker Sandbox](https://docs.docker.com/ai/sandboxes/), a virtual machine of its own. Add your own agents, or the same ones with another model.
 - Choose a dark or a light theme.

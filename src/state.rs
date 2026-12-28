@@ -20,6 +20,8 @@ use crate::docker::{
 };
 use crate::sandbox::{self, OwnAgent, Sandboxes};
 use crate::theme::{self, SERIES};
+use crate::transfer::{Progress, Transfer};
+use crate::ui::forms::Form;
 use crate::{linux, strings, timestamp, update};
 
 const LIMIT: usize = 5000;
@@ -77,6 +79,7 @@ pub enum Dialog {
     Prune,
     ClearBuildCache,
     StopSandboxes,
+    Export(String),
 }
 
 #[derive(PartialEq, Eq)]
@@ -85,6 +88,13 @@ pub enum DiskJob {
     Remove(View, String),
     Prune(View),
     ClearBuildCache,
+}
+
+/// An image or a volume on its way.
+pub struct Moving {
+    pub job: Transfer,
+    pub progress: Progress,
+    pub cancelling: bool,
 }
 
 pub fn is_secret(key: &str, value: &str) -> bool {
@@ -172,6 +182,21 @@ impl Logs {
     }
     pub fn has_lines(&self) -> bool {
         !self.lines.is_empty()
+    }
+    /// The lines on screen, as text.
+    fn text(&self, names: bool) -> String {
+        let mut text = String::new();
+        for line in (0..self.len()).filter_map(|i| self.at(i)) {
+            text.push_str(&line.time);
+            text.push(' ');
+            if names {
+                text.push_str(&line.name);
+                text.push(' ');
+            }
+            text.push_str(&line.message);
+            text.push('\n');
+        }
+        text
     }
     pub fn count(&self, level: Level) -> usize {
         self.lines.iter().filter(|l| l.level == level).count()
@@ -371,6 +396,10 @@ pub struct State {
     /// Bytes in use and bytes no container uses, unless the engine cannot tell.
     pub disk_usage: Option<(u64, u64)>,
     pub disk_job: Option<DiskJob>,
+    pub transfer: Option<Moving>,
+    pub form: Option<Form>,
+    /// The container to show as soon as it is in the list.
+    opening: Option<String>,
     /// What the disk of Berth's engine takes, for Settings.
     pub disk_space: Option<DiskSpace>,
     measuring_disk: Option<Task<()>>,
@@ -417,6 +446,8 @@ pub struct State {
     pub logs: Logs,
     pub log_input: Entity<InputState>,
     pub wrap_logs: bool,
+    /// How many lines were just copied, and what forgets it.
+    pub copied: Option<(usize, Task<()>)>,
     pub search: Entity<InputState>,
     pub query: String,
     pub error: Option<String>,
@@ -507,6 +538,9 @@ impl State {
             disk_indices: Vec::new(),
             disk_usage: None,
             disk_job: None,
+            transfer: None,
+            form: None,
+            opening: None,
             disk_space: None,
             measuring_disk: None,
             distributions: Vec::new(),
@@ -548,6 +582,7 @@ impl State {
             logs: Logs::default(),
             log_input,
             wrap_logs: false,
+            copied: None,
             query: String::new(),
             error: None,
         };
@@ -718,7 +753,7 @@ impl State {
     }
 
     fn run_engine(&mut self, command: Command, cx: &mut Context<Self>) {
-        if self.engine_busy || self.distro.is_none() {
+        if self.engine_busy || self.distro.is_none() || self.transfer.is_some() {
             return;
         }
         if self.commands.try_send(command).is_ok() {
@@ -794,6 +829,7 @@ impl State {
         self.query.clear();
         self.filter_disk();
         self.dialog = None;
+        self.form = None;
         self.refreshing = None;
         let hint = match view {
             View::Images => strings::SEARCH_IMAGES,
@@ -976,10 +1012,21 @@ impl State {
     }
 
     pub fn is_asking(&self) -> bool {
-        self.dialog.is_some() || matches!(self.updater, UpdateState::Confirm(_))
+        self.dialog.is_some()
+            || self.form.is_some()
+            || matches!(self.updater, UpdateState::Confirm(_))
     }
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
+        if let Some(form) = &self.form {
+            if form.is_running() {
+                return;
+            }
+            if form.is_pulling() {
+                self.cancel_transfer(cx);
+            }
+            self.form = None;
+        }
         self.dialog = None;
         self.updater = match std::mem::replace(&mut self.updater, UpdateState::Idle) {
             UpdateState::Confirm(Some(file)) => UpdateState::Ready(file),
@@ -1006,6 +1053,7 @@ impl State {
                 self.run_disk(Command::ClearBuildCache, DiskJob::ClearBuildCache, cx);
             }
             Some(Dialog::StopSandboxes) => self.stop_sandboxes(sandbox::stop_all, cx),
+            Some(Dialog::Export(volume)) => self.choose_file(volume, true, cx),
             None => self.confirm_update(cx),
         }
         cx.notify();
@@ -1041,6 +1089,127 @@ impl State {
         } else {
             self.error = Some(strings::ACTION_FAILED.into());
         }
+        cx.notify();
+    }
+
+    pub fn start_transfer(&mut self, job: Transfer, cx: &mut Context<Self>) {
+        if self.engine_busy || self.transfer.is_some() {
+            return;
+        }
+        self.notice = None;
+        self.error = None;
+        if self
+            .commands
+            .try_send(Command::Transfer(job.clone()))
+            .is_ok()
+        {
+            self.transfer = Some(Moving {
+                job,
+                progress: Progress::default(),
+                cancelling: false,
+            });
+        } else {
+            self.error = Some(strings::ACTION_FAILED.into());
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_transfer(&mut self, cx: &mut Context<Self>) {
+        if let Some(moving) = &mut self.transfer {
+            moving.cancelling = true;
+            let _ = self.commands.try_send(Command::CancelTransfer);
+            cx.notify();
+        }
+    }
+
+    /// The running containers that use a volume.
+    pub fn volume_users(&self, volume: &str) -> Vec<&str> {
+        let volume = self.volumes.iter().find(|v| v.name == volume);
+        let names = volume.map_or("", |v| v.used_by.as_str());
+        self.containers
+            .iter()
+            .filter(|c| c.running && names.split(", ").any(|name| name == c.name))
+            .map(Container::label)
+            .collect()
+    }
+
+    pub fn export(&mut self, volume: String, cx: &mut Context<Self>) {
+        if self.volume_users(&volume).is_empty() {
+            self.choose_file(volume, false, cx);
+        } else {
+            self.ask(Dialog::Export(volume), cx);
+        }
+    }
+
+    /// Asks where to save a volume and exports it there.
+    fn choose_file(&mut self, volume: String, stop: bool, cx: &mut Context<Self>) {
+        let size = self
+            .volumes
+            .iter()
+            .find(|v| v.name == volume)
+            .and_then(|v| v.size);
+        let name = format!("{volume}.tar.gz");
+        let picked = cx.prompt_for_new_path(&downloads(), Some(&name));
+        cx.spawn(async move |this, cx| {
+            let Ok(picked) = picked.await else { return };
+            let _ = this.update(cx, |this, cx| match picked {
+                Ok(Some(path)) => {
+                    let job = Transfer::Export {
+                        volume,
+                        size,
+                        path,
+                        stop,
+                    };
+                    this.start_transfer(job, cx);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    this.error = Some(error.to_string());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn finish_transfer(&mut self, result: Result<bool, String>, cx: &mut Context<Self>) {
+        let Some(moving) = self.transfer.take() else {
+            return;
+        };
+        let form = self.form.take_if(|form| form.is_pulling());
+        match (result, form) {
+            (Err(message), Some(form)) => self.form = Some(form.missing(message)),
+            (Err(message), None) => self.error = Some(message),
+            (Ok(true), _) => self.show_notice(strings::moved(&moving.job), cx),
+            (Ok(false), _) => {}
+        }
+        if self.view.is_disk() && matches!(self.disk_job, None | Some(DiskJob::Load)) {
+            self.disk_job = Some(DiskJob::Load);
+            let _ = self.commands.try_send(Command::LoadDisk);
+        }
+    }
+
+    /// Shows the logs of a container that was just created.
+    pub fn open_container(&mut self, id: String, cx: &mut Context<Self>) {
+        self.details = false;
+        if self.containers.iter().any(|c| c.id == id) {
+            self.select(&id, false, cx);
+        } else {
+            self.opening = Some(id);
+        }
+    }
+
+    pub fn copy_logs(&mut self, cx: &mut Context<Self>) {
+        let text = self.logs.text(self.single().is_none());
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let forget = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.copied = None;
+                cx.notify();
+            });
+        });
+        self.copied = Some((self.logs.len(), forget));
         cx.notify();
     }
 
@@ -1513,6 +1682,9 @@ impl State {
                     self.pending_actions.clear();
                     self.failures.clear();
                     self.dialog = None;
+                    self.form = None;
+                    self.transfer = None;
+                    self.opening = None;
                 } else if self.view.is_disk() {
                     self.refresh(cx);
                 }
@@ -1580,6 +1752,10 @@ impl State {
                 self.containers = items;
                 for id in joined {
                     self.toggle_logs(&id);
+                }
+                let listed = |id: &mut String| self.containers.iter().any(|c| c.id == *id);
+                if let Some(id) = self.opening.take_if(listed) {
+                    self.select(&id, false, cx);
                 }
                 self.sync_inspection();
                 // Ports exist only while the container runs.
@@ -1660,6 +1836,16 @@ impl State {
                 self.metrics = metrics;
                 return self.window_visible && self.view == View::Containers;
             }
+            Event::TransferProgress(progress) => {
+                let Some(moving) = &mut self.transfer else {
+                    return false;
+                };
+                moving.progress = progress;
+                // Docker found the image, so there is nothing left to correct.
+                self.form.take_if(|form| form.is_pulling());
+                return self.window_visible && self.view.is_disk();
+            }
+            Event::TransferEnded(result) => self.finish_transfer(result, cx),
             Event::ActionError(id, message) => {
                 if let Some(action) = self.pending_actions.remove(&id) {
                     self.failures.insert(id, (action, message));
@@ -1701,6 +1887,14 @@ fn shell_args(id: &str, distro: Option<&str>) -> io::Result<Vec<OsString>> {
 }
 
 /// Opens a folder, or a file in the program that Windows uses for it.
+/// Where Windows keeps what the user downloads, or nowhere if it is not there.
+fn downloads() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .map(|home| PathBuf::from(home).join("Downloads"))
+        .filter(|folder| folder.is_dir())
+        .unwrap_or_default()
+}
+
 fn explore(path: PathBuf) -> io::Result<()> {
     let windows = system32()
         .parent()
@@ -1944,6 +2138,19 @@ mod tests {
             timestamp_ns: None,
             message: message.into(),
         }
+    }
+
+    #[test]
+    fn copies_only_the_lines_on_screen() {
+        let mut logs = Logs::default();
+        logs.append([
+            line("api", Level::Info, "ready"),
+            line("db", Level::Error, "failed"),
+        ]);
+        assert_eq!(logs.text(true), " api ready\n db failed\n");
+        logs.filter = Some(Level::Error);
+        logs.refilter();
+        assert_eq!(logs.text(false), " failed\n");
     }
 
     #[test]

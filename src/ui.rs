@@ -1,3 +1,5 @@
+pub mod forms;
+
 use std::{path::PathBuf, time::Duration};
 
 use gpui_kit::{
@@ -22,11 +24,12 @@ use crate::{
     docker::{Container, GroupAction, Level},
     sandbox::{AGENTS, Sandbox, Sandboxes},
     state::{
-        self, Dialog, DiskJob, DockerState, LOG_ROW, PAUSE_LIMIT, PendingAction, Sbx, State,
-        UpdateState, View,
+        self, Dialog, DiskJob, DockerState, LOG_ROW, Moving, PAUSE_LIMIT, PendingAction, Sbx,
+        State, UpdateState, View,
     },
     strings,
     theme::{MONO, Palette, REM, SANS, palette},
+    transfer::Transfer,
 };
 
 const SIDEBAR: f32 = 188.;
@@ -47,8 +50,8 @@ struct ListDrag;
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
-        Bot, CircleStop, Container, Download, Eraser, KeyRound, Layers, Pencil, Plus, Power,
-        Terminal, TextWrap, Trash, X
+        Bot, CircleStop, Container, Download, Eraser, KeyRound, Layers, Package, Pencil, Plus,
+        Power, Terminal, TextWrap, Trash, Upload, X
     ]
 );
 
@@ -483,7 +486,7 @@ impl State {
                 d.child(
                     icon_button("engine-power", action, glyph(IconName::Power))
                         .loading(self.engine_busy)
-                        .disabled(self.engine_busy)
+                        .disabled(self.engine_busy || self.transfer.is_some())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if online && state::running(&this.containers) > 0 {
                                 this.ask(Dialog::StopEngine, cx);
@@ -1405,6 +1408,7 @@ impl State {
                                 cx.notify();
                             })),
                     )
+                    .child(self.copy_logs_button(cx))
                     .child(tool("pause", label, Icon::new(icon)).on_click(cx.listener(
                         |this, _, _, cx| {
                             this.logs.toggle_pause();
@@ -1430,6 +1434,47 @@ impl State {
                         .child(strings::paused(self.logs.waiting(), PAUSE_LIMIT)),
                 )
             })
+    }
+
+    fn copy_logs_button(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette();
+        let icon = if self.copied.is_some() {
+            Icon::new(IconName::Check).text_color(rgb(p.blue))
+        } else {
+            Icon::new(IconName::Copy)
+        };
+        div()
+            .relative()
+            .flex_none()
+            .child(
+                Button::new("copy-logs")
+                    .secondary()
+                    .size(px(32.))
+                    .px_0()
+                    .accessibility_label(strings::COPY_LOGS)
+                    .tooltip(strings::COPY_LOGS)
+                    .icon(icon.size(px(14.)))
+                    .disabled(self.logs.len() == 0)
+                    .on_click(cx.listener(|this, _, _, cx| this.copy_logs(cx))),
+            )
+            .children(self.copied.as_ref().map(|(lines, _)| {
+                // Above the log lines, which are drawn later.
+                deferred(
+                    div()
+                        .absolute()
+                        .top(px(38.))
+                        .right_0()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(p.edge))
+                        .bg(rgb(p.raise))
+                        .text_size(px(12.))
+                        .whitespace_nowrap()
+                        .child(strings::copied(*lines)),
+                )
+            }))
     }
 
     fn log_list(&self, cx: &Context<Self>) -> Div {
@@ -1689,11 +1734,90 @@ impl State {
             div().w(relative(0.42)).min_w_0().pl_5().pr_2(),
             grow().pr_2(),
             cell(100.).text_right(),
-            cell(60.).flex().justify_center(),
+            cell(84.).flex().justify_end().gap(px(2.)).pr_2(),
         ]
     }
 
-    fn disk_row(&self, index: usize, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+    /// What is on its way to or from the list on screen.
+    fn moving(&self) -> Option<&Moving> {
+        // While its dialog is open, Docker is still looking for the image.
+        self.transfer.as_ref().filter(|moving| {
+            let image = matches!(moving.job, Transfer::Pull(_));
+            self.form.is_none() && image == (self.view == View::Images)
+        })
+    }
+
+    fn is_moving(&self, index: usize) -> bool {
+        self.moving().is_some_and(|moving| {
+            let name = moving.job.name();
+            if self.view == View::Images {
+                let image = self.images.get(index);
+                image.is_some_and(|image| image.tags.iter().any(|tag| tag == name))
+            } else {
+                self.volumes.get(index).is_some_and(|v| v.name == name)
+            }
+        })
+    }
+
+    /// The row of something that is on its way, in place of its own.
+    fn moving_row(&self, moving: &Moving, cx: &Context<Self>) -> Stateful<Div> {
+        let p = self.palette();
+        let progress = moving.progress;
+        let doing = match moving.job {
+            _ if moving.cancelling => strings::CANCELLING,
+            Transfer::Pull(_) if progress.is_full() => strings::UNPACKING,
+            Transfer::Pull(_) => strings::DOWNLOADING,
+            Transfer::Export { .. } => strings::EXPORTING,
+            Transfer::Import { .. } => strings::IMPORTING,
+        };
+        let [name, user, size, action] = Self::disk_columns();
+        row()
+            .id("moving")
+            .h(px(48.))
+            .w_full()
+            .flex_none()
+            .border_b_1()
+            .border_color(rgb(p.line))
+            .child(
+                name.child(
+                    row().gap(px(11.)).child(slot(p, Slot::Busy, 10.)).child(
+                        grow()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(moving.job.name().to_owned()),
+                    ),
+                ),
+            )
+            .child(
+                user.child(
+                    row()
+                        .gap_3()
+                        .pr_4()
+                        .child(div().flex_none().child(doing))
+                        .child(
+                            grow()
+                                .h(px(6.))
+                                .rounded(px(3.))
+                                .overflow_hidden()
+                                .bg(rgb(p.edge))
+                                .child(div().h_full().w(relative(progress.share)).bg(rgb(p.blue))),
+                        ),
+                ),
+            )
+            .child(size.child(strings::size_of(progress.done, progress.total)))
+            .child(
+                action.child(
+                    icon_button("cancel-transfer", strings::CANCEL, glyph(IconName::X))
+                        .disabled(moving.cancelling)
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_transfer(cx))),
+                ),
+            )
+    }
+
+    fn disk_row(&self, index: usize, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        if let Some(moving) = self.moving().filter(|_| self.is_moving(index)) {
+            return Some(self.moving_row(moving, cx));
+        }
         let p = self.palette();
         let item = self.disk_row_data(index)?;
         let id = item.id.to_owned();
@@ -1710,6 +1834,26 @@ impl State {
         }
         .to_owned();
         let label = SharedString::from(item.label);
+        let main = if self.view == View::Images {
+            let id = id.clone();
+            Some(
+                icon_button("run", strings::run(&label), IconName::Play)
+                    .disabled(self.engine_busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_run(&id, window, cx);
+                    })),
+            )
+        } else if self.distro.is_some() {
+            let id = id.clone();
+            Some(
+                icon_button("export", strings::export(&label), glyph(IconName::Download))
+                    .disabled(self.engine_busy || self.transfer.is_some())
+                    .on_click(cx.listener(move |this, _, _, cx| this.export(id.clone(), cx))),
+            )
+        } else {
+            // Berth can only read the files of an engine that runs in WSL.
+            None
+        };
         let [name, user, size, action] = Self::disk_columns();
         Some(
             row()
@@ -1742,21 +1886,30 @@ impl State {
                     ),
                 )
                 .child(size.child(size_label(item.size)))
-                .child(action.when(!item.in_use, |d| {
-                    d.child(if removing {
-                        Spinner::new()
-                            .small()
-                            .color(rgb(p.red).into())
-                            .into_any_element()
-                    } else {
-                        icon_button("delete", strings::delete(&label), glyph(IconName::Trash))
-                            .disabled(self.engine_busy || self.disk_job.is_some())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.ask(Dialog::Delete(id.clone()), cx);
-                            }))
-                            .into_any_element()
-                    })
-                })),
+                .child(
+                    action
+                        .when(!item.in_use, |d| {
+                            d.child(if removing {
+                                cell(28.)
+                                    .flex()
+                                    .justify_center()
+                                    .child(Spinner::new().small().color(rgb(p.red).into()))
+                                    .into_any_element()
+                            } else {
+                                icon_button(
+                                    "delete",
+                                    strings::delete(&label),
+                                    glyph(IconName::Trash),
+                                )
+                                .disabled(self.engine_busy || self.disk_job.is_some())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.ask(Dialog::Delete(id.clone()), cx);
+                                }))
+                                .into_any_element()
+                            })
+                        })
+                        .children(main.filter(|_| !removing)),
+                ),
         )
     }
 
@@ -1803,10 +1956,30 @@ impl State {
                     .icon(glyph(IconName::Trash).size(px(14.)))
                     .loading(pruning)
                     .disabled(
-                        self.engine_busy || self.disk_job.is_some() || self.prunable().is_empty(),
+                        self.engine_busy
+                            || self.disk_job.is_some()
+                            || self.transfer.is_some()
+                            || self.prunable().is_empty(),
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.ask(Dialog::Prune, cx))),
-            );
+            )
+            .when(images, |d| {
+                d.child(
+                    button("pull", strings::PULL_IMAGE)
+                        .icon(glyph(IconName::Download).size(px(14.)))
+                        .primary()
+                        .disabled(self.engine_busy || self.transfer.is_some())
+                        .on_click(cx.listener(|this, _, window, cx| this.open_pull(window, cx))),
+                )
+            })
+            .when(!images && self.distro.is_some(), |d| {
+                d.child(
+                    button("import", strings::IMPORT)
+                        .icon(glyph(IconName::Upload).size(px(14.)))
+                        .disabled(self.engine_busy || self.transfer.is_some())
+                        .on_click(cx.listener(|this, _, window, cx| this.open_import(window, cx))),
+                )
+            });
         let tools = row()
             .flex_none()
             .gap_6()
@@ -1881,6 +2054,12 @@ impl State {
             .child(header)
             .child(tools)
             .child(columns)
+            // What is new has no row in the list yet.
+            .children(
+                self.moving()
+                    .filter(|_| !self.disk_indices.iter().any(|&i| self.is_moving(i)))
+                    .map(|moving| self.moving_row(moving, cx)),
+            )
             .child(div().flex_1().min_h_0().child(list))
     }
 
@@ -2422,6 +2601,7 @@ impl State {
                                 .disabled(
                                     self.engine_busy
                                         || self.disk_job.is_some()
+                                        || self.transfer.is_some()
                                         || self.connection.is_err(),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2527,6 +2707,7 @@ impl State {
                         .disabled(
                             self.engine_busy
                                 || self.disk_job.is_some()
+                                || self.transfer.is_some()
                                 || self.changing_linux.is_some()
                                 || self.connection.is_err(),
                         )
@@ -2613,7 +2794,8 @@ impl State {
             .icon(glyph(icon).size(px(14.)))
             .when(primary, |b| b.primary())
             .loading(busy)
-            .disabled(busy)
+            // Installing restarts Berth, which would cut off what is on its way.
+            .disabled(busy || primary && self.transfer.is_some())
             .on_click(cx.listener(move |this, _, _, cx| {
                 if primary {
                     this.confirm_update(cx);
@@ -2626,10 +2808,14 @@ impl State {
     // Dialogs
 
     fn dialog(&self, cx: &Context<Self>) -> Option<Div> {
+        if let Some(form) = &self.form {
+            return Some(self.form_dialog(form, cx));
+        }
         if !self.is_asking() {
             return None;
         }
         let p = self.palette();
+        let mut detail = None;
         let images = self.view == View::Images;
         let line = |label: String, value: String| {
             row()
@@ -2750,64 +2936,80 @@ impl State {
                     strings::delete_count(items.len()),
                 )
             }
+            Some(Dialog::Export(volume)) => {
+                detail = Some(strings::export_stops(&self.volume_users(volume)));
+                (
+                    strings::export_ask(volume),
+                    "",
+                    strings::EXPORT_STOPS.into(),
+                )
+            }
         };
         let danger = !matches!(
             self.dialog,
-            Some(Dialog::StopSandboxes | Dialog::ShrinkDisk | Dialog::UpdateDocker)
+            Some(
+                Dialog::StopSandboxes
+                    | Dialog::ShrinkDisk
+                    | Dialog::UpdateDocker
+                    | Dialog::Export(_)
+            )
         );
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_5()
-                .bg(rgba(p.shade))
-                .occlude()
+        let text = detail.unwrap_or_else(|| text.to_owned());
+        Some(self.modal(heading, 440., |sheet| {
+            sheet
+                .child(div().text_color(rgb(p.muted)).child(text))
+                .when(!items.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .id("dialog-items")
+                            .max_h(px(220.))
+                            .overflow_y_scroll()
+                            .rounded_md()
+                            .bg(rgb(p.raise))
+                            .child(column().px_3().py(px(6.)).children(items)),
+                    )
+                })
                 .child(
-                    column()
-                        .id("dialog")
-                        .role(Role::AlertDialog)
-                        .aria_label(heading.clone())
-                        .w(px(440.))
-                        .gap(px(14.))
-                        .p(px(22.))
-                        .rounded(px(10.))
-                        .bg(rgb(p.panel))
-                        .border_1()
-                        .border_color(rgb(p.edge))
-                        .child(title(heading))
-                        .child(div().text_color(rgb(p.muted)).child(text))
-                        .when(!items.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .id("dialog-items")
-                                    .max_h(px(220.))
-                                    .overflow_y_scroll()
-                                    .rounded_md()
-                                    .bg(rgb(p.raise))
-                                    .child(column().px_3().py(px(6.)).children(items)),
-                            )
-                        })
-                        .child(
-                            row()
-                                .justify_end()
-                                .gap_2()
-                                .mt(px(6.))
-                                .child(
-                                    button("cancel", strings::CANCEL)
-                                        .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-                                )
-                                .child(
-                                    button("confirm", confirm)
-                                        .map(|b| if danger { b.danger() } else { b.primary() })
-                                        .on_click(cx.listener(|this, _, _, cx| this.confirm(cx))),
-                                ),
-                        )
-                        .focus_trap("dialog-trap", &self.dialog_focus),
-                ),
-        )
+                    self.foot(None, cx).child(
+                        button("confirm", confirm)
+                            .map(|b| if danger { b.danger() } else { b.primary() })
+                            .on_click(cx.listener(|this, _, _, cx| this.confirm(cx))),
+                    ),
+                )
+        }))
+    }
+
+    /// A dialog that blocks the window. `fill` adds what goes under its title.
+    fn modal(
+        &self,
+        heading: String,
+        width: f32,
+        fill: impl FnOnce(Stateful<Div>) -> Stateful<Div>,
+    ) -> Div {
+        let p = self.palette();
+        let sheet = column()
+            .id("dialog")
+            .role(Role::AlertDialog)
+            .aria_label(heading.clone())
+            .w(px(width))
+            .max_h_full()
+            .gap(px(14.))
+            .p(px(22.))
+            .rounded(px(10.))
+            .bg(rgb(p.panel))
+            .border_1()
+            .border_color(rgb(p.edge))
+            .child(title(heading));
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_5()
+            .bg(rgba(p.shade))
+            .occlude()
+            .child(fill(sheet).focus_trap("dialog-trap", &self.dialog_focus))
     }
 }
 
@@ -2817,10 +3019,10 @@ impl gpui_kit::Render for State {
         // Keep the keyboard inside an open dialog, and give it back on close.
         let asking = self.is_asking();
         if asking != self.dialog_focus.contains_focused(window, cx) {
-            let target = if asking {
-                &self.dialog_focus
-            } else {
-                &self.focus
+            let target = match &self.form {
+                Some(form) => form.first(cx),
+                None if asking => self.dialog_focus.clone(),
+                None => self.focus.clone(),
             };
             target.focus(window, cx);
         }

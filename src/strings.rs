@@ -1,6 +1,6 @@
 use std::fmt::Display;
 
-use crate::{docker::GroupAction, state::PendingAction};
+use crate::{docker::GroupAction, state::PendingAction, transfer::Transfer};
 
 pub const APP: &str = "Berth";
 pub const UNKNOWN: &str = "—";
@@ -34,15 +34,20 @@ pub const EXPAND: &str = "Expand";
 pub const COLLAPSE: &str = "Collapse";
 pub const NO_PROJECT: &str = "No project";
 pub const NO_CONTAINERS: &str =
-    "No containers yet. Start one with \"docker run\" or \"docker compose up\".";
+    "No containers yet. Run one from Images, or use \"docker compose up\".";
 pub const NO_MATCHES: &str = "Nothing matches.";
-pub const NO_IMAGES: &str = "No images yet. They appear here when you pull or build one.";
+pub const NO_IMAGES: &str = "No images yet. Pull one, or build it from a terminal.";
 pub const NO_VOLUMES: &str = "No volumes yet.";
 pub const NOTHING: &str = "Nothing";
 pub const IN_USE: &str = "In use";
 pub const LOADING: &str = "Loading…";
 pub const PRUNE_IMAGES: &str = "Delete untagged";
 pub const PRUNE_VOLUMES: &str = "Delete unused";
+pub const PULL_IMAGE: &str = "Pull image";
+pub const EXPORTING: &str = "Exporting…";
+pub const IMPORTING: &str = "Importing…";
+pub const UNPACKING: &str = "Unpacking…";
+pub const CANCELLING: &str = "Cancelling…";
 
 // Containers
 pub const RUNNING: &str = "Running";
@@ -149,6 +154,7 @@ pub const WRAP_LINES: &str = "Wrap lines";
 pub const PAUSE: &str = "Pause";
 pub const RESUME: &str = "Resume";
 pub const CLEAR: &str = "Clear";
+pub const COPY_LOGS: &str = "Copy logs";
 pub const NO_LOGS: &str = "No log lines yet. New ones appear here.";
 pub const LOG_WARN: &str = "WARN";
 pub const LOG_ERROR: &str = "ERROR";
@@ -189,6 +195,52 @@ pub const DELETE_VOLUME_HINT: &str = "Its data cannot be recovered.";
 pub const PRUNE_IMAGES_HINT: &str = "No container uses them and they have no tag.";
 pub const PRUNE_VOLUMES_HINT: &str =
     "No container uses them, but they may hold data. This cannot be undone.";
+
+pub const EXPORT_STOPS: &str = "Stop and export";
+
+// Forms
+pub const PULL_ASK: &str = "Pull an image";
+pub const PULL: &str = "Pull";
+pub const IMAGE_EXAMPLE: &str = "postgres:18";
+pub const PULL_HINT: &str =
+    "From Docker Hub. For another registry, write the full address, like ghcr.io/owner/app.";
+pub const IMPORT_ASK: &str = "Import a volume";
+pub const IMPORT: &str = "Import";
+pub const CHANGE: &str = "Change";
+pub const NEW_VOLUME: &str = "Name of the new volume";
+pub const IMPORT_HINT: &str = "The volumes you already have don't change.";
+pub const RUN: &str = "Run";
+pub const NAME_HINT: &str = "Docker picks one if it's empty";
+pub const HOST_PORT: &str = "Port on your PC";
+pub const INNER_PORT: &str = "Port in the container";
+pub const ON_PC: &str = "on your PC";
+pub const IN_CONTAINER: &str = "in the container";
+pub const ADD_PORT: &str = "Add port";
+pub const REMOVE_PORT: &str = "Remove port";
+pub const VARIABLES: &str = "Variables";
+pub const VARIABLE_NAME: &str = "Variable name";
+pub const VARIABLE_VALUE: &str = "Variable value";
+pub const NAME_EXAMPLE: &str = "NAME";
+pub const VALUE_EXAMPLE: &str = "value";
+pub const ADD_VARIABLE: &str = "Add variable";
+pub const REMOVE_VARIABLE: &str = "Remove variable";
+pub const FILES: &str = "Files";
+pub const NO_FILES: &str = "None";
+pub const FOLDER: &str = "Folder";
+pub const VOLUME: &str = "Volume";
+pub const FOLDER_HINT: &str = "The container reads and writes in this folder.";
+pub const VOLUME_HINT: &str = "Your data stays here if you delete the container.";
+pub const INNER_FOLDER: &str = "Folder in the container";
+pub const FOLDER_EXAMPLE: &str = r"C:\code";
+pub const INNER_EXAMPLE: &str = "/data";
+pub const USE_COMPOSE: &str = "Need more? Use a Compose file.";
+pub const NAME_RULE: &str = "Use at least two letters, numbers, dots, dashes or underscores. Start with a letter or a number.";
+pub const PORT_RULE: &str = "Write both ports, from 1 to 65535.";
+pub const VARIABLE_RULE: &str = "Give each variable a name, without spaces.";
+pub const FOLDER_RULE: &str = "Choose a folder on your PC.";
+pub const TARGET_RULE: &str = "Write a folder in the container that starts with /, like /data.";
+pub const VOLUME_ELSEWHERE: &str =
+    "This volume keeps its data somewhere else, so Berth can't copy it.";
 
 // Settings
 pub const APPEARANCE: &str = "Appearance";
@@ -381,6 +433,96 @@ pub fn reveal(action: &str, key: &str) -> String {
 
 pub fn delete(name: impl Display) -> String {
     format!("Delete {name}")
+}
+
+pub fn run(name: impl Display) -> String {
+    format!("Run {name}")
+}
+
+pub fn export(name: impl Display) -> String {
+    format!("Export {name}")
+}
+
+pub fn export_ask(name: &str) -> String {
+    format!("Export {name}?")
+}
+
+pub fn export_stops(users: &[&str]) -> String {
+    let (verb, them) = if users.len() == 1 {
+        ("is", "it")
+    } else {
+        ("are", "them")
+    };
+    format!(
+        "{} {verb} using it. Berth stops {them} to make a clean copy, and starts {them} again when it finishes.",
+        users.join(", ")
+    )
+}
+
+/// What to say when an image or a volume arrives.
+pub fn moved(job: &Transfer) -> String {
+    match job {
+        Transfer::Export { volume, path, .. } => {
+            let file = path.file_name().unwrap_or_default().to_string_lossy();
+            format!("{volume} is in {file}")
+        }
+        Transfer::Pull(name) | Transfer::Import { volume: name, .. } => format!("{name} is ready"),
+    }
+}
+
+pub fn size_of(done: u64, total: Option<u64>) -> String {
+    match total {
+        None => size_text(done),
+        Some(total) if total >= 1_000_000_000 => {
+            let gb = |bytes| bytes as f64 / 1_000_000_000.;
+            format!("{:.1} of {:.1} GB", gb(done), gb(total))
+        }
+        Some(total) => format!("{} of {} MB", done / 1_000_000, total / 1_000_000),
+    }
+}
+
+/// `registry` is none for Docker Hub.
+pub fn image_missing(registry: Option<&str>) -> String {
+    let registry = registry.unwrap_or("Docker Hub");
+    format!(
+        "{registry} has no public image with that name. Check the spelling. If it's private, pull it from a terminal."
+    )
+}
+
+pub fn port_taken(port: u16) -> String {
+    format!("Another program is using port {port}. Pick a different one.")
+}
+
+pub fn name_taken(name: &str) -> String {
+    format!("There is already a container called {name}.")
+}
+
+pub fn volume_taken(name: &str) -> String {
+    format!("There is already a volume called {name}.")
+}
+
+pub fn deleted_on_stop(name: &str) -> String {
+    format!("Docker deletes {name} when it stops, so Berth can't stop it to make a copy.")
+}
+
+pub fn not_started_again(error: impl Display) -> String {
+    format!("Could not start the container again · {error}")
+}
+
+pub fn export_error(error: impl Display) -> String {
+    format!("Could not export the volume · {error}")
+}
+
+pub fn import_error(error: impl Display) -> String {
+    format!("Could not import the volume · {error}")
+}
+
+pub fn file_in(size: impl Display, folder: impl Display) -> String {
+    format!("{size}, in {folder}")
+}
+
+pub fn copied(lines: usize) -> String {
+    format!("Copied {}", count_of(lines, "line"))
 }
 
 pub fn delete_ask(name: &str) -> String {

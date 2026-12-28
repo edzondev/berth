@@ -17,9 +17,11 @@ English version: [README.md](README.md)
 - Llega desde cualquier contenedor a los servidores que corren en Windows con `host.docker.internal`.
 - Agrupa los contenedores por proyecto Compose e inicia, detén o reinicia todo el grupo.
 - Inicia, detén, reinicia o elimina contenedores. Abre puertos en el navegador o lanza una shell externa.
-- Sigue los logs de un proyecto entero o combina contenedores con Ctrl+clic. Pausa la vista y filtra por texto o nivel.
+- Descarga una imagen y mira su progreso. Ejecútala con nombre, puertos, variables y una carpeta o un volumen.
+- Sigue los logs de un proyecto entero o combina contenedores con Ctrl+clic. Pausa la vista, filtra por texto o nivel y copia lo que ves.
 - Consulta CPU, RAM, puertos, variables de entorno y montajes de cada contenedor.
 - Revisa cuánto espacio ocupan las imágenes y los volúmenes y elimina los que ya no usas.
+- Exporta un volumen a un archivo e impórtalo como uno nuevo.
 - Borra la caché de build y devuelve a Windows el espacio liberado.
 - Abre Claude Code, Codex, Copilot, Cursor, Devin, Grok, Kiro u OpenCode en una carpeta dentro de un [Docker Sandbox](https://docs.docker.com/ai/sandboxes/), una máquina virtual propia. Añade tus propios agentes, o los mismos con otro modelo.
 - Elige tema oscuro o claro.

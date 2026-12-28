@@ -12,7 +12,9 @@ use crate::consts::{
     ENGINE_HOST, ENGINE_POOL_SIZE, ENGINE_TIMEOUT_SECS, INITIAL_RETRY, MAX_RETRY, NS_PER_MS,
     PIPE_BUSY_RETRY, STANDALONE,
 };
+use crate::run::{self, Defaults, NewContainer, Rejected};
 use crate::strings::{self, WSL_REQUIRED};
+use crate::transfer::{self, Progress, Transfer};
 use crate::{strings::UNTRUSTED_PIPE, timestamp};
 use async_channel::{Receiver, Sender};
 use bollard::{
@@ -37,6 +39,7 @@ use hyper_util::{
 };
 use tokio::{
     net::windows::named_pipe::{ClientOptions, NamedPipeClient},
+    sync::oneshot,
     task::{AbortHandle, JoinSet},
     time::{self, timeout},
 };
@@ -111,6 +114,11 @@ pub enum Command {
         name: String,
     },
     UnsubscribeLogs(String),
+    Transfer(Transfer),
+    CancelTransfer,
+    /// What to fill the form with before running an image.
+    ImageDefaults(String, oneshot::Sender<Defaults>),
+    Run(NewContainer, oneshot::Sender<Result<String, Rejected>>),
 }
 
 pub enum Event {
@@ -142,6 +150,9 @@ pub enum Event {
     LogsBatch(Vec<RawLogLine>),
     StatsUpdated(HashMap<String, Metrics>),
     ActionError(String, String),
+    TransferProgress(Progress),
+    /// Whether it got to its end, or was cancelled.
+    TransferEnded(Result<bool, String>),
 }
 
 impl Event {
@@ -783,7 +794,7 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
         let mut command = None;
         if let Ok(Some((client, _, distro))) = connected {
             retry = INITIAL_RETRY;
-            command = session(client, commands, events).await;
+            command = session(client, distro.as_deref(), commands, events).await;
             if command.is_none() {
                 let _ = events
                     .send(Event::offline(strings::ENGINE_TIMEOUT, distro))
@@ -1044,6 +1055,7 @@ impl Drop for Streams {
 
 async fn session(
     client: Docker,
+    distro: Option<&str>,
     commands: &Receiver<Command>,
     events: &Sender<Event>,
 ) -> Option<Command> {
@@ -1081,6 +1093,8 @@ async fn session(
     let mut relist_at = None;
     let mut manual_refresh = false;
     let mut finished = Vec::new();
+    // Dropping it cancels the transfer, which then cleans up on its own.
+    let mut cancel_transfer = None;
     loop {
         if disk_requested && listed {
             disk_requested = false;
@@ -1161,6 +1175,21 @@ async fn session(
                     for id in ids {
                         actions.spawn(act(client.clone(), action.command(id)));
                     }
+                }
+                Ok(Command::Transfer(job)) => {
+                    let (cancel, cancelled) = oneshot::channel();
+                    cancel_transfer = Some(cancel);
+                    let distro = distro.map(str::to_owned);
+                    tokio::spawn(transfer::run(client.clone(), distro, job, cancelled, events.clone()));
+                }
+                Ok(Command::CancelTransfer) => drop(cancel_transfer.take()),
+                Ok(Command::ImageDefaults(image, reply)) => {
+                    let defaults = run::defaults(client.clone(), image);
+                    tokio::spawn(async move { reply.send(defaults.await) });
+                }
+                Ok(Command::Run(container, reply)) => {
+                    let created = container.run(client.clone(), distro.is_some());
+                    tokio::spawn(async move { reply.send(created.await) });
                 }
                 Ok(command) => { actions.spawn(act(client.clone(), command)); }
             },
@@ -1534,7 +1563,7 @@ mod tests {
         });
         let (tx, commands) = async_channel::unbounded();
         let (events, rx) = async_channel::unbounded();
-        tokio::spawn(async move { session(client, &commands, &events).await });
+        tokio::spawn(async move { session(client, None, &commands, &events).await });
         let changes = timeout(POLL, streams.recv()).await.unwrap().unwrap();
         assert_eq!(timeout(POLL, calls.recv()).await.unwrap().unwrap(), "list");
         assert!(matches!(
