@@ -12,7 +12,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::bridge::{self, DiskSpace, ENGINE, system32};
+use crate::bridge::{self, DiskSpace, ENGINE, Tool, system32};
 use crate::consts::{SANDBOXES_PERIOD, STANDALONE};
 use crate::docker::{
     Command, Container, Event, GroupAction, ImageRow, Inspection, Level, Metrics,
@@ -72,6 +72,7 @@ impl Sbx {
 pub enum Dialog {
     StopEngine,
     ShrinkDisk,
+    UpdateDocker,
     Delete(String),
     Prune,
     ClearBuildCache,
@@ -324,9 +325,41 @@ pub enum UpdateState {
     Message(String),
 }
 
+/// What Berth knows about the versions of Docker.
+pub enum DockerState {
+    /// Berth has not looked at them since it started.
+    Idle,
+    /// Berth looks at them as soon as the engine is on.
+    Due,
+    Checking,
+    Tools(Vec<Tool>),
+    Message(String),
+}
+
+impl DockerState {
+    /// The parts of Docker that can be updated.
+    pub fn outdated(&self) -> impl Iterator<Item = &Tool> {
+        let tools = match self {
+            Self::Tools(tools) => tools.as_slice(),
+            _ => &[],
+        };
+        tools.iter().filter(|tool| tool.outdated())
+    }
+
+    pub fn is_outdated(&self) -> bool {
+        self.outdated().next().is_some()
+    }
+
+    /// Whether updating Docker stops the containers.
+    pub fn needs_restart(&self) -> bool {
+        self.outdated().any(|tool| tool.engine)
+    }
+}
+
 pub struct State {
     pub settings: update::Settings,
     pub updater: UpdateState,
+    pub docker: DockerState,
     pub has_previous: bool,
     pub view: View,
     window_visible: bool,
@@ -464,6 +497,7 @@ impl State {
         let mut state = Self {
             settings,
             updater: UpdateState::Idle,
+            docker: DockerState::Idle,
             has_previous: update::has_previous(),
             view: View::default(),
             window_visible: window.is_visible(),
@@ -570,7 +604,46 @@ impl State {
             });
         })
         .detach();
+        if !matches!(self.docker, DockerState::Checking) {
+            self.docker = DockerState::Due;
+            self.check_docker(cx);
+        }
         cx.notify();
+    }
+
+    /// Looks for new versions of Docker if it is time to and the engine is on.
+    fn check_docker(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.docker, DockerState::Due)
+            || !self.own_engine()
+            || self.connection.is_err()
+        {
+            return;
+        }
+        self.docker = DockerState::Checking;
+        let task = cx
+            .background_executor()
+            .spawn(async { linux::wait(bridge::docker_tools()) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.docker = match result {
+                    Ok(tools) => DockerState::Tools(tools),
+                    Err(error) => DockerState::Message(error.to_string()),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn update_docker(&mut self, cx: &mut Context<Self>) {
+        let command = Command::UpdateDocker {
+            engine: self.docker.needs_restart(),
+            cli: self.docker.outdated().any(|tool| !tool.engine),
+        };
+        // Whatever happens, the versions on screen are the ones that Berth finds afterwards.
+        self.docker = DockerState::Due;
+        self.run_engine(command, cx);
     }
 
     fn download_update(&mut self, release: update::Release, cx: &mut Context<Self>) {
@@ -920,6 +993,7 @@ impl State {
         match self.dialog.take() {
             Some(Dialog::StopEngine) => self.set_engine_power(false, cx),
             Some(Dialog::ShrinkDisk) => self.run_engine(Command::ShrinkDisk, cx),
+            Some(Dialog::UpdateDocker) => self.update_docker(cx),
             Some(Dialog::Delete(id)) if self.view == View::Containers => {
                 self.run_one(&id, PendingAction::Removing, cx);
             }
@@ -1443,6 +1517,7 @@ impl State {
                     self.refresh(cx);
                 }
                 self.measure_disk(cx);
+                self.check_docker(cx);
                 if self.distributions.is_empty() {
                     self.list_distributions(cx);
                 }

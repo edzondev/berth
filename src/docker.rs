@@ -84,6 +84,11 @@ pub enum Command {
     StartEngine,
     StopEngine,
     ShrinkDisk,
+    /// Whether to update the engine, and whether to update the programs that talk to it.
+    UpdateDocker {
+        engine: bool,
+        cli: bool,
+    },
     StatsVisible(bool),
     Refresh,
     LoadDisk,
@@ -798,7 +803,7 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
                     continue;
                 }
                 result = commands.recv() => match result {
-                    Ok(command @ (Command::StartEngine | Command::StopEngine | Command::ShrinkDisk | Command::InstallEngine)) => command,
+                    Ok(command @ (Command::StartEngine | Command::StopEngine | Command::ShrinkDisk | Command::UpdateDocker { .. } | Command::InstallEngine)) => command,
                     Ok(Command::Refresh) => {
                         retry = INITIAL_RETRY;
                         if let Err(error) = bridge.discover().await {
@@ -839,6 +844,15 @@ async fn worker(bridge: &mut Bridge, commands: &Receiver<Command>, events: &Send
             if let Ok(reclaimed) = result {
                 let _ = events.send(Event::DiskFreed { reclaimed }).await;
             }
+            powered_off = false;
+            power_result = Some(Event::EngineFinished(result.err()));
+            continue;
+        }
+        if let Command::UpdateDocker { engine, cli } = command {
+            let _ = events
+                .send(Event::offline(strings::UPDATING_DOCKER, bridge.distro()))
+                .await;
+            let result = bridge.update_docker(engine, cli).await;
             powered_off = false;
             power_result = Some(Event::EngineFinished(result.err()));
             continue;
@@ -1120,7 +1134,7 @@ async fn session(
             }
             command = commands.recv() => match command {
                 Err(_) => return None,
-                Ok(command @ (Command::StartEngine | Command::StopEngine | Command::ShrinkDisk)) => return Some(command),
+                Ok(command @ (Command::StartEngine | Command::StopEngine | Command::ShrinkDisk | Command::UpdateDocker { .. })) => return Some(command),
                 Ok(Command::InstallEngine) => {
                     let _ = events.send(Event::EngineFinished(Some(strings::CONNECTED.into()))).await;
                 }

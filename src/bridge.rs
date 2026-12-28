@@ -36,12 +36,14 @@ use crate::consts::{
 use crate::{
     linux, requests,
     strings::{self, WSL_REQUIRED},
-    update::Settings,
+    update::{Settings, version},
 };
 
 pub const PIPE: &str = r"\\.\pipe\docker_engine";
 pub const ENGINE: &str = "berth-engine";
 const BUILDX: &str = "docker-buildx.exe";
+// Without a network, the second command alone would say that everything is up to date.
+const ENGINE_VERSIONS: &str = "apk update -q && apk version docker-engine containerd runc";
 const ALPINE_PATH: &str =
     "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin;";
 const PROBE: &str = "grep -qi wsl2 /proc/sys/kernel/osrelease && command -v dockerd && (command -v socat || command -v python3)";
@@ -360,15 +362,164 @@ fn plugins() -> io::Result<PathBuf> {
     Ok(folder("USERPROFILE")?.join(r".docker\cli-plugins"))
 }
 
+/// A part of Docker, with the version it has and the one it can have.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Tool {
+    pub name: &'static str,
+    pub have: String,
+    pub new: String,
+    /// Whether it is part of the engine, which has to start again to use the new version.
+    pub engine: bool,
+}
+
+impl Tool {
+    pub fn outdated(&self) -> bool {
+        self.have != self.new
+    }
+}
+
+/// Reads what `ENGINE_VERSIONS` prints, such as `runc-1.4.5-r0 < 1.6.1-r0`.
+fn engine_tools(listing: &str) -> Vec<Tool> {
+    // Alpine can fix a package and only change its revision, which is the part after "-r".
+    let short = |version: &str| version.rsplit_once("-r").map_or(version, |(v, _)| v).to_owned();
+    [
+        ("docker-engine-", strings::DOCKER_ENGINE),
+        ("containerd-", "containerd"),
+        ("runc-", "runc"),
+    ]
+    .into_iter()
+    .filter_map(|(package, name)| {
+        let line = listing.lines().find_map(|line| line.strip_prefix(package))?;
+        let mut words = line.split_whitespace();
+        let have = words.next()?;
+        let new = match (words.next()?, words.next()?) {
+            ("<", new) => new,
+            _ => have,
+        };
+        let same = have != new && short(have) == short(new);
+        let text = |version: &str| if same { version.to_owned() } else { short(version) };
+        Some(Tool {
+            name,
+            have: text(have),
+            new: text(new),
+            engine: true,
+        })
+    })
+    .collect()
+}
+
+/// The first version in a text, such as a link or what a program says about itself.
+fn find_version(text: &str) -> Option<[u64; 3]> {
+    text.split(|c: char| !c.is_ascii_digit() && c != '.')
+        .find_map(|word| version(word.trim_matches('.')))
+}
+
+/// A program that Berth downloads for Windows.
+struct CliFile {
+    name: &'static str,
+    path: PathBuf,
+    /// What makes it say its version.
+    ask: &'static str,
+    url: &'static str,
+    sha: &'static str,
+}
+
+impl CliFile {
+    async fn version(&self) -> Option<[u64; 3]> {
+        if !self.path.is_file() {
+            return None;
+        }
+        find_version(&checked(silent(&self.path).arg(self.ask)).await.ok()?)
+    }
+
+    /// Its version, and the newer one of this Berth. The user may have put an even newer one.
+    async fn versions(&self) -> Option<([u64; 3], [u64; 3])> {
+        let have = self.version().await?;
+        Some((have, find_version(self.url)?.max(have)))
+    }
+}
+
+fn cli_files(root: &Path) -> io::Result<[CliFile; 3]> {
+    let plugins = plugins()?;
+    Ok([
+        CliFile {
+            name: strings::DOCKER_CLI,
+            path: root.join("bin/docker.exe"),
+            ask: "--version",
+            url: DOCKER_URL,
+            sha: DOCKER_SHA,
+        },
+        CliFile {
+            name: strings::COMPOSE,
+            path: plugins.join("docker-compose.exe"),
+            ask: "version",
+            url: COMPOSE_URL,
+            sha: COMPOSE_SHA,
+        },
+        CliFile {
+            name: strings::BUILDX,
+            path: plugins.join(BUILDX),
+            ask: "version",
+            url: BUILDX_URL,
+            sha: BUILDX_SHA,
+        },
+    ])
+}
+
+/// Looks for new versions of Docker. The engine has to be on, or this would turn it on.
+pub async fn docker_tools() -> io::Result<Vec<Tool>> {
+    let mut tools = engine_tools(&checked(&mut shell(ENGINE, ENGINE_VERSIONS)).await?);
+    for file in cli_files(&home()?)? {
+        if let Some((have, new)) = file.versions().await {
+            tools.push(Tool {
+                name: file.name,
+                have: have.map(|n| n.to_string()).join("."),
+                new: new.map(|n| n.to_string()).join("."),
+                engine: false,
+            });
+        }
+    }
+    Ok(tools)
+}
+
+/// Puts a program in its place. Windows cannot replace one that is running, only rename it.
+fn replace(new: &Path, path: &Path) -> io::Result<()> {
+    let old = path.with_added_extension("old");
+    let _ = fs::remove_file(&old);
+    let replaced = path.is_file();
+    if replaced {
+        fs::rename(path, &old)?;
+    }
+    if let Err(error) = fs::rename(new, path) {
+        if replaced {
+            fs::rename(&old, path)?;
+        }
+        return Err(error);
+    }
+    let _ = fs::remove_file(old);
+    Ok(())
+}
+
+/// Installs the programs that are missing and updates the ones that are old.
 async fn install_cli(root: &Path) -> io::Result<()> {
     let bin = root.join("bin");
     let cache = root.join("cache");
-    let plugins = plugins()?;
     fs::create_dir_all(&bin)?;
-    fs::create_dir_all(&plugins)?;
-    if !bin.join("docker.exe").is_file() {
+    fs::create_dir_all(&cache)?;
+    fs::create_dir_all(plugins()?)?;
+    for file in cli_files(root)? {
+        let current = file.versions().await.is_none_or(|(have, new)| have == new);
+        if file.path.is_file() && current {
+            continue;
+        }
+        if file.url != DOCKER_URL {
+            let new = file.path.with_added_extension("new");
+            download(file.url, file.sha, &new).await?;
+            replace(&new, &file.path)?;
+            continue;
+        }
         let zip = cache.join(DOCKER_URL.rsplit_once('/').map_or(DOCKER_URL, |(_, name)| name));
-        download(DOCKER_URL, DOCKER_SHA, &zip).await?;
+        download(file.url, file.sha, &zip).await?;
         checked(
             silent(system32().join("tar.exe"))
                 .arg("-xf")
@@ -378,16 +529,7 @@ async fn install_cli(root: &Path) -> io::Result<()> {
                 .args(["--strip-components", "1", "bin/docker.exe"]),
         )
         .await?;
-        fs::rename(cache.join("docker.exe"), bin.join("docker.exe"))?;
-    }
-    for (name, url, sha) in [
-        ("docker-compose.exe", COMPOSE_URL, COMPOSE_SHA),
-        (BUILDX, BUILDX_URL, BUILDX_SHA),
-    ] {
-        let plugin = plugins.join(name);
-        if !plugin.is_file() {
-            download(url, sha, &plugin).await?;
-        }
+        replace(&cache.join("docker.exe"), &file.path)?;
     }
     add_to_path(&bin).await
 }
@@ -976,6 +1118,30 @@ impl Bridge {
         Ok(before.saturating_sub(disk_size().unwrap_or(before)))
     }
 
+    /// Updates the engine, the programs for Windows, or both. Containers only stop at the end,
+    /// so they keep running if a download fails.
+    pub async fn update_docker(&mut self, engine: bool, cli: bool) -> Result<(), String> {
+        let update = async {
+            if cli {
+                // Berth looks at the versions in Windows, so those change last.
+                if let Some(name) = Settings::load().linux {
+                    linux::install(&name).await?;
+                }
+                install_cli(&home()?).await?;
+            }
+            if engine {
+                checked(&mut shell(ENGINE, "apk upgrade --no-cache")).await?;
+            }
+            io::Result::Ok(())
+        };
+        update.await.map_err(strings::docker_update_failed)?;
+        if engine {
+            self.power(false).await?;
+            self.power(true).await?;
+        }
+        Ok(())
+    }
+
     pub async fn power(&mut self, start: bool) -> Result<(), String> {
         let name = self.distro().ok_or(strings::WSL_ENGINE_MISSING)?;
         if !start {
@@ -1016,6 +1182,62 @@ mod tests {
         assert_eq!(space(Some(8)).empty(), Some(4));
         assert_eq!(space(Some(13)).empty(), Some(0));
         assert_eq!(space(None).empty(), None);
+    }
+
+    #[test]
+    fn reads_the_versions_of_the_engine() {
+        let tool = |name, have: &str, new: &str| Tool {
+            name,
+            have: have.into(),
+            new: new.into(),
+            engine: true,
+        };
+        let listing = "Installed:                                Available:\n\
+                       containerd-2.4.4-r0                     < 2.4.4-r1 \n\
+                       docker-engine-29.4.0-r2                 < 29.10.2-r0 \n\
+                       runc-1.6.1-r0                           = 1.6.1-r0 \n";
+        let tools = engine_tools(listing);
+        assert_eq!(
+            tools,
+            [
+                tool(strings::DOCKER_ENGINE, "29.4.0", "29.10.2"),
+                tool("containerd", "2.4.4-r0", "2.4.4-r1"),
+                tool("runc", "1.6.1", "1.6.1"),
+            ]
+        );
+        assert_eq!(tools.iter().filter(|tool| tool.outdated()).count(), 2);
+        assert!(engine_tools("").is_empty());
+    }
+
+    #[test]
+    fn finds_the_version_of_each_program() {
+        for (text, expected) in [
+            ("Docker version 29.10.2, build 1a2b3c4", [29, 10, 2]),
+            ("Docker Compose version v5.8.1", [5, 8, 1]),
+            ("github.com/docker/buildx v0.39.1 334b63fe2bb0f0e8", [0, 39, 1]),
+        ] {
+            assert_eq!(find_version(text), Some(expected));
+        }
+        for url in [DOCKER_URL, COMPOSE_URL, BUILDX_URL] {
+            assert!(find_version(url).is_some(), "{url}");
+        }
+        assert_eq!(find_version("x86_64"), None);
+    }
+
+    #[test]
+    fn replaces_a_program_that_is_there_or_not() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("berth-replace-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let (new, path) = (dir.join("a.exe.new"), dir.join("a.exe"));
+        for text in ["first", "second"] {
+            fs::write(&new, text)?;
+            replace(&new, &path)?;
+            assert_eq!(fs::read_to_string(&path)?, text);
+        }
+        assert!(replace(&new, &path).is_err());
+        assert_eq!(fs::read_to_string(&path)?, "second");
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        fs::remove_dir_all(dir)
     }
 
     #[tokio::test]

@@ -17,12 +17,13 @@ use gpui_kit::{
 };
 
 use crate::{
-    bridge::DiskSpace,
+    bridge::{DiskSpace, Tool},
     consts::{STANDALONE, WORTH_SHRINKING},
     docker::{Container, GroupAction, Level},
     sandbox::{AGENTS, Sandbox, Sandboxes},
     state::{
-        self, Dialog, DiskJob, LOG_ROW, PAUSE_LIMIT, PendingAction, Sbx, State, UpdateState, View,
+        self, Dialog, DiskJob, DockerState, LOG_ROW, PAUSE_LIMIT, PendingAction, Sbx, State,
+        UpdateState, View,
     },
     strings,
     theme::{MONO, Palette, REM, SANS, palette},
@@ -326,7 +327,8 @@ impl State {
         let p = self.palette();
         let active = self.view == view;
         let news = view == View::Settings
-            && matches!(self.updater, UpdateState::Minor(_) | UpdateState::Ready(_));
+            && (matches!(self.updater, UpdateState::Minor(_) | UpdateState::Ready(_))
+                || self.docker.is_outdated());
         pressable(row().id(label), p)
             .aria_label(label)
             .aria_selected(active)
@@ -437,12 +439,13 @@ impl State {
             (true, false) if self.connection == Err(strings::SHRINKING) => {
                 (Slot::Busy, strings::ENGINE_IS_OFF)
             }
+            (true, false) if self.updating_docker() => (Slot::Busy, strings::UPDATING),
             (true, false) => (Slot::Busy, strings::STARTING),
             (false, true) => (Slot::Running, strings::ENGINE_ON),
             (false, false) => (Slot::Empty, strings::ENGINE_IS_OFF),
         };
         let detail = match (self.connection, &self.distro) {
-            (Err(reason), _) if reason != strings::ENGINE_OFF => reason,
+            (Err(reason), _) if reason != strings::ENGINE_OFF && !self.updating_docker() => reason,
             (_, Some(distro)) => distro.as_str(),
             (Ok(text) | Err(text), None) => text,
         }
@@ -621,7 +624,7 @@ impl State {
             (strings::INSTALL_ENGINE, strings::INSTALL_HINT)
         } else if self.distro.is_some() {
             let heading = match self.connection {
-                Err(strings::SHRINKING) => strings::SHRINKING,
+                Err(text @ (strings::SHRINKING | strings::UPDATING_DOCKER)) => text,
                 _ if self.engine_busy => strings::STARTING_ENGINE,
                 Ok(text) | Err(text) => text,
             };
@@ -2469,6 +2472,7 @@ impl State {
                     .child(about(p, heading, note))
                     .child(self.update_button(cx)),
             )
+            .children(self.own_engine().then(|| self.docker_row(cx)))
             .child(
                 option(strings::AUTO_UPDATE).child(
                     Switch::new("auto-update")
@@ -2490,6 +2494,86 @@ impl State {
                     ),
                 )
             })
+    }
+
+    fn updating_docker(&self) -> bool {
+        self.connection == Err(strings::UPDATING_DOCKER)
+    }
+
+    fn docker_row(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette();
+        let updating = self.updating_docker();
+        let found = self.docker.is_outdated();
+        let (heading, note) = self.docker_text();
+        row()
+            .min_h(px(68.))
+            .gap(px(14.))
+            .pl(px(14.))
+            .pr(px(12.))
+            .py_2()
+            .border_t_1()
+            .border_color(rgb(p.line))
+            .when(found, |d| d.bg(rgb(p.selected)))
+            .child(
+                tile(p, true, glyph(IconName::Container).size(px(20.)))
+                    .children(updating.then(|| badge(p, Slot::Busy))),
+            )
+            .child(about(p, heading, note))
+            .when(found, |d| {
+                d.child(
+                    button("update-docker", strings::UPDATE)
+                        .icon(glyph(IconName::Download).size(px(14.)))
+                        .primary()
+                        .disabled(
+                            self.engine_busy
+                                || self.disk_job.is_some()
+                                || self.changing_linux.is_some()
+                                || self.connection.is_err(),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.ask(Dialog::UpdateDocker, cx);
+                        })),
+                )
+            })
+    }
+
+    fn docker_text(&self) -> (String, String) {
+        if self.updating_docker() {
+            return (
+                strings::UPDATING_DOCKER.into(),
+                strings::UPDATING_DOCKER_HINT.into(),
+            );
+        }
+        let now = |note: &str| (strings::DOCKER.to_owned(), note.to_owned());
+        match &self.docker {
+            DockerState::Idle => now(strings::DOCKER_HINT),
+            DockerState::Due => now(strings::DOCKER_WAITING),
+            DockerState::Checking => now(strings::CHECKING),
+            DockerState::Message(text) => now(text),
+            DockerState::Tools(tools) if !self.docker.is_outdated() => {
+                let parts = tools
+                    .iter()
+                    .filter(|tool| strings::DOCKER_PARTS.contains(&tool.name))
+                    .map(|tool| format!("{} {}", tool.name, tool.have))
+                    .collect::<Vec<_>>();
+                (strings::DOCKER_UP_TO_DATE.into(), parts.join(", "))
+            }
+            DockerState::Tools(_) => {
+                let effect = if self.docker.needs_restart() {
+                    strings::DOCKER_STOPS
+                } else {
+                    strings::DOCKER_KEEPS_RUNNING
+                };
+                let engine = |tool: &&Tool| tool.name == strings::DOCKER_ENGINE;
+                match self.docker.outdated().find(engine) {
+                    Some(tool) => (
+                        strings::docker_ready(&tool.new),
+                        strings::you_have(&tool.have, effect),
+                    ),
+                    None => (strings::DOCKER_READY.into(), effect.into()),
+                }
+            }
+        }
     }
 
     fn update_text(&self) -> (String, String) {
@@ -2547,19 +2631,15 @@ impl State {
         }
         let p = self.palette();
         let images = self.view == View::Images;
-        let disk_item = |item: DiskRow| {
+        let line = |label: String, value: String| {
             row()
                 .flex_none()
                 .gap_4()
                 .py(px(5.))
-                .child(grow().truncate().child(item.label))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(rgb(p.muted))
-                        .child(size_label(item.size)),
-                )
+                .child(grow().truncate().child(label))
+                .child(div().flex_none().text_color(rgb(p.muted)).child(value))
         };
+        let disk_item = |item: DiskRow| line(item.label, size_label(item.size));
         let sandbox_item = |item: &Sandbox| {
             let (agent, logo) = item.agent(self.own_agents.as_deref().unwrap_or_default());
             row()
@@ -2587,6 +2667,22 @@ impl State {
                 strings::SHRINK_WARNING,
                 strings::SHRINK.into(),
             ),
+            Some(Dialog::UpdateDocker) => {
+                items = self
+                    .docker
+                    .outdated()
+                    .map(|tool| line(tool.name.into(), strings::change(&tool.have, &tool.new)))
+                    .collect();
+                (
+                    strings::UPDATE_DOCKER_ASK.into(),
+                    if self.docker.needs_restart() {
+                        strings::UPDATE_DOCKER_WARNING
+                    } else {
+                        strings::DOCKER_KEEPS_RUNNING
+                    },
+                    strings::UPDATE.into(),
+                )
+            }
             Some(Dialog::ClearBuildCache) => (
                 strings::CLEAR_CACHE_ASK.into(),
                 strings::CLEAR_CACHE_HINT,
@@ -2657,7 +2753,7 @@ impl State {
         };
         let danger = !matches!(
             self.dialog,
-            Some(Dialog::StopSandboxes | Dialog::ShrinkDisk)
+            Some(Dialog::StopSandboxes | Dialog::ShrinkDisk | Dialog::UpdateDocker)
         );
         Some(
             div()

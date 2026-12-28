@@ -210,6 +210,25 @@ pub const DOWNLOAD: &str = "Download";
 pub const RESTART_ASK: &str = "Restart Berth?";
 pub const RESTART: &str = "Restart Berth";
 pub const RESTART_WARNING: &str = "Restarting Berth stops the engine and its containers.";
+pub const DOCKER: &str = "Docker";
+pub const DOCKER_HINT: &str = "Engine, Compose and Buildx";
+pub const DOCKER_WAITING: &str = "Berth checks it when the engine is on";
+pub const DOCKER_UP_TO_DATE: &str = "Docker is up to date";
+pub const DOCKER_READY: &str = "A Docker update is ready";
+pub const DOCKER_STOPS: &str = "Updating stops the containers.";
+pub const DOCKER_KEEPS_RUNNING: &str = "Your containers keep running.";
+pub const UPDATE: &str = "Update";
+pub const UPDATE_DOCKER_ASK: &str = "Update Docker?";
+pub const UPDATE_DOCKER_WARNING: &str = "Running containers will stop. The engine starts again when it finishes, in a few minutes. Your images and volumes stay as they are.";
+pub const UPDATING: &str = "Updating…";
+pub const UPDATING_DOCKER: &str = "Updating Docker…";
+pub const UPDATING_DOCKER_HINT: &str = "You can keep using your PC. Don't turn it off.";
+pub const DOCKER_ENGINE: &str = "Engine";
+pub const DOCKER_CLI: &str = "docker.exe";
+pub const COMPOSE: &str = "Compose";
+pub const BUILDX: &str = "Buildx";
+/// The parts of Docker that people know by name.
+pub const DOCKER_PARTS: [&str; 3] = [DOCKER_ENGINE, COMPOSE, BUILDX];
 pub const DISK_SPACE: &str = "Disk space";
 pub const DISK_HINT: &str = "Images, volumes and containers";
 pub const LINUX: &str = "Docker in Linux";
@@ -461,6 +480,22 @@ pub fn update_ready(tag: &str) -> String {
 
 pub fn before_installing() -> String {
     format!("You have {NUMBER}. Installing restarts Berth and stops the containers.")
+}
+
+pub fn docker_ready(version: &str) -> String {
+    format!("Docker {version} is ready")
+}
+
+pub fn you_have(version: &str, effect: &str) -> String {
+    format!("You have {version}. {effect}")
+}
+
+pub fn change(old: &str, new: &str) -> String {
+    format!("{old} → {new}")
+}
+
+pub fn docker_update_failed(detail: impl Display) -> String {
+    format!("Could not update Docker · {detail}")
 }
 
 pub fn localhost(port: u16) -> String {
