@@ -1,31 +1,57 @@
-English version: [README.md](README.md)
-
 <p align="center">
   <img src="docs/icon.png" width="128" alt="Berth" />
 </p>
 
 <h1 align="center">Berth</h1>
 
-<p align="center">Berth: cliente nativo y ligero para Docker Engine en Windows, sin Docker Desktop.</p>
+<p align="center">
+  <strong>Usa contenedores en Windows sin Docker Desktop.</strong><br>
+  Una app nativa y pequeña con su propio motor de Docker, escrita en Rust.
+</p>
 
-## Features
+<p align="center">
+  <a href="https://github.com/edzondev/berth/releases">Descargar para Windows</a> ·
+  <a href="#compilar-desde-el-código">Compilar desde el código</a> ·
+  <a href="README.md">Read in English</a>
+</p>
 
-- Instala tu propio motor Docker en `berth-engine`, una distribución mínima de Alpine Linux para WSL2.
+Sigue escribiendo `docker` y `docker compose` en cualquier terminal, y mira tus contenedores, logs, imágenes y volúmenes en una sola ventana. En reposo, Berth usa [cerca de la mitad de memoria](#rendimiento) que Docker Desktop. Es gratis y de código abierto, sin crear ninguna cuenta de Berth.
+
+## Funciones
+
+### Tus comandos de Docker, sin cambios
+
 - Usa `docker` y `docker compose` desde Windows por `\\.\pipe\docker_engine`, sin abrir puertos TCP.
 - Monta tus carpetas de Windows como siempre, con `-v C:\codigo:/app` o `./src:/app` en Compose.
 - Construye imágenes con BuildKit, incluidos los montajes de caché y los secretos.
 - Llega desde cualquier contenedor a los servidores que corren en Windows con `host.docker.internal`.
-- Agrupa los contenedores por proyecto Compose e inicia, detén o reinicia todo el grupo.
-- Inicia, detén, reinicia o elimina contenedores. Abre puertos en el navegador o lanza una shell externa.
-- Descarga una imagen y mira su progreso. Ejecútala con nombre, puertos, variables y una carpeta o un volumen.
+- Usa el mismo motor desde Ubuntu u otra distribución de WSL.
+
+### Todo en una ventana
+
+- Inicia, detén o reinicia un contenedor o un proyecto Compose entero, y elimina los contenedores que ya no usas. Abre sus puertos en el navegador, o una shell en una terminal.
 - Sigue los logs de un proyecto entero o combina contenedores con Ctrl+clic. Pausa la vista, filtra por texto o nivel y copia lo que ves.
 - Consulta CPU, RAM, puertos, variables de entorno y montajes de cada contenedor.
-- Revisa cuánto espacio ocupan las imágenes y los volúmenes y elimina los que ya no usas.
+- Descarga una imagen y mira su progreso. Ejecútala con nombre, puertos, variables y una carpeta o un volumen.
 - Exporta un volumen a un archivo e impórtalo como uno nuevo.
-- Prueba tu app en un clúster pequeño de Kubernetes sin usar la terminal: despliega una imagen con un formulario, sigue sus logs, elige cuántas copias corren y ábrela en el navegador.
-- Borra la caché de build y devuelve a Windows el espacio liberado.
-- Abre Claude Code, Codex, Copilot, Cursor, Devin, Grok, Kiro u OpenCode en una carpeta dentro de un [Docker Sandbox](https://docs.docker.com/ai/sandboxes/), una máquina virtual propia. Añade tus propios agentes, o los mismos con otro modelo.
 - Elige tema oscuro o claro.
+
+### Kubernetes, sin la terminal
+
+- Enciende un clúster pequeño en **Settings**. Hasta entonces está apagado y no usa memoria.
+- Despliega una imagen con un formulario, incluidas las que acabas de construir. Elige cuántas copias corren, sigue sus logs y abre la app en el navegador.
+- Cuando una app no arranca, Berth te dice por qué.
+
+### Agentes de código en un sandbox
+
+- Abre Claude Code, Codex, Copilot, Cursor, Devin, Grok, Kiro u OpenCode en una carpeta dentro de un [Docker Sandbox](https://docs.docker.com/ai/sandboxes/), una máquina virtual propia.
+- Añade tus propios agentes, o los mismos con otro modelo.
+
+### Un motor que no estorba
+
+- Corre en `berth-engine`, un Alpine Linux mínimo para WSL2, aparte de tus otras distribuciones.
+- Actualiza Docker desde **Settings**.
+- Revisa cuánto disco ocupan las imágenes, los volúmenes y la caché de build, elimina lo que ya no usas y devuelve el espacio a Windows.
 - Si Docker Desktop ya ofrece el canal de Docker, Berth usa su motor sin arrancar otro.
 
 ## Rendimiento
@@ -34,13 +60,13 @@ Windows 11, i9-14900KF, 64 GB. Mediana de 3×60 s tras reinicio limpio. RAM y CP
 
 | Herramienta    | RAM en reposo | RAM con 3 contenedores | CPU en reposo | CPU con 3 contenedores | Motor listo | Programa en disco |
 | -------------- | ------------- | ---------------------- | ------------- | ---------------------- | ----------- | ----------------- |
-| **Berth**      | **1481 MB**   | **1781 MB**            | **0,10 %**    | **0,36 %**             | **2,3 s**¹  | **64 MB**         |
+| **Berth**      | **1481 MB**   | **1781 MB**            | **0,10 %**    | **0,36 %**             | **2,3 s**¹  | **164 MB**        |
 | Docker Desktop | 2779 MB       | 3075 MB                | 1,22 %        | 1,09 %                 | 3,9 s       | 3299 MB           |
 | Podman Desktop | 2057 MB       | 2248 MB                | 4,44 %        | 3,80 %                 | 8,2 s       | 632 MB            |
 
 - RAM = memoria privada del proceso más la VM de WSL2.
-- Instalación limpia de Berth (programa + motor): 410 MB.
-- Los dos tamaños son de la versión 0.1.2. El cliente de BuildKit, incluido desde la 0.1.3, suma 70 MB.
+- El tamaño del programa de Berth es de la versión 0.3.1: `berth.exe`, `docker`, Compose y el cliente de BuildKit. Kubernetes suma `kubectl`, 60 MB, si no lo tienes.
+- Una instalación limpia de la versión 0.1.2 (programa + motor) ocupaba 410 MB. El cliente de BuildKit, incluido desde la 0.1.3, suma 67 MB.
 - ¹ Incluye el clic manual en "Start engine".
 
 ## Instalación
@@ -57,7 +83,9 @@ Abre una nueva ventana de PowerShell y prueba:
 docker run --rm hello-world
 ```
 
-Para compilar desde el código necesitas Rust estable y MSVC Build Tools.
+### Compilar desde el código
+
+Necesitas Rust estable y MSVC Build Tools.
 
 ```powershell
 git clone https://github.com/edzondev/berth.git

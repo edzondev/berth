@@ -16,6 +16,8 @@
   <symbol id="mark" viewBox="0 0 162 112"><g fill="currentColor"><path d="M48 0h41v12H60v88h29v12H48zM120 0h41v112h-41v-12h29V12h-29z"/><path d="M0 26h10v7H0zM5 33h10v7H5zM11 40h10v8H11zM17 48h10v8H17zM17 56h10v8H17zM11 64h10v8H11zM5 72h10v7H5zM0 79h10v7H0z"/><path d="M81 32h48v48H81z"/></g></symbol>
   <symbol id="github" viewBox="0 0 16 16"><path fill="currentColor" d="M8 0a8 8 0 0 0-2.53 15.59c.4.07.55-.17.55-.38l-.01-1.49c-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48l-.01 2.2c0 .21.15.46.55.38A8 8 0 0 0 8 0"/></symbol>
   <symbol id="i-box" viewBox="0 0 16 16"><path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" d="M8 1.7 14 5v6l-6 3.3L2 11V5zM2 5l6 3.3L14 5M8 8.3v6"/></symbol>
+  <symbol id="i-wheel" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M12 2v7.5"/><path d="m19 5-5.23 5.23"/><path d="M22 12h-7.5"/><path d="m19 19-5.23-5.23"/><path d="M12 14.5V22"/><path d="M10.23 13.77 5 19"/><path d="M9.5 12H2"/><path d="M10.23 10.23 5 5"/><circle cx="12" cy="12" r="2.5"/></g></symbol>
+  <symbol id="i-plus" viewBox="0 0 16 16"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M8 3v10M3 8h10"/></symbol>
   <symbol id="i-bot" viewBox="0 0 16 16"><path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" d="M3 6h10v7H3zM8 6V3H5.5M1 9.500v1.500M15 9.500v1.500M6 9v1M10 9v1"/></symbol>
   <symbol id="i-layers" viewBox="0 0 16 16"><path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" d="m8 2 6 3-6 3-6-3zM2 8l6 3 6-3M2 11l6 3 6-3"/></symbol>
   <symbol id="i-disk" viewBox="0 0 16 16"><path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" d="M1.500 9h13v4h-13zM1.500 9 4 3h8l2.500 6M4.500 11h.5M7 11h.5"/></symbol>
@@ -74,14 +76,19 @@
   <div class="wrap">
     <div class="split-head">
       <h2 id="window-h">The same containers, in a native window</h2>
-      <p>Grouped by Compose project, with every log in one place. Stop a container here and it empties in the dock above.</p>
+      <p id="window-note">Grouped by Compose project, with every log in one place. Stop a container here and it empties in the dock above.</p>
+    </div>
+    <div class="seg page-seg" id="app-view" role="group" aria-label="Page of the sample window">
+      <button type="button" data-view="containers">Containers</button>
+      <button type="button" data-view="kubernetes">Kubernetes</button>
     </div>
     <div class="app-tilt">
       <div class="app" id="app" data-mode="dark">
         <div class="side">
           <div class="app-brand"><svg viewBox="48 0 113 112" aria-hidden="true"><path class="m-b" d="M48 0h41v12H60v88h29v12H48zM120 0h41v112h-41v-12h29V12h-29z"/><path class="m-s" d="M81 32h48v48H81z"/></svg>Berth</div>
           <p>Workloads</p>
-          <span class="on"><svg aria-hidden="true"><use href="#i-box"/></svg>Containers</span>
+          <button type="button" data-view="containers"><svg aria-hidden="true"><use href="#i-box"/></svg>Containers</button>
+          <button type="button" data-view="kubernetes"><svg aria-hidden="true"><use href="#i-wheel"/></svg>Kubernetes</button>
           <span><svg aria-hidden="true"><use href="#i-bot"/></svg>Sandboxes</span>
           <p>Storage</p>
           <span><svg aria-hidden="true"><use href="#i-layers"/></svg>Images</span>
@@ -90,16 +97,22 @@
           <div class="engine"><i class="slot running"></i><div>Engine on<small>berth-engine</small></div></div>
         </div>
         <div class="list">
-          <div class="list-head"><strong>Containers</strong><span id="app-count"></span></div>
-          <div class="cols" aria-hidden="true"><span>Name</span><span>Port</span><span>CPU</span><span>RAM</span><span></span></div>
+          <div class="list-head"><strong id="app-title"></strong><span id="app-count"></span><button type="button" class="main" id="kube-deploy"><svg aria-hidden="true"><use href="#i-plus"/></svg>Deploy</button></div>
+          <div class="cols" id="app-cols" aria-hidden="true"></div>
           <div id="app-list"></div>
         </div>
         <div class="detail">
           <div class="detail-head">
-            <div><strong>shop</strong><span id="app-status"></span></div>
+            <div><strong id="app-name"></strong><span id="app-status"></span></div>
             <div class="acts" id="app-acts"></div>
           </div>
-          <div class="chips" id="app-chips" role="group" aria-label="Containers in the log"></div>
+          <div class="trouble" id="kube-trouble" hidden></div>
+          <div class="tabs" id="kube-tabs" role="group" aria-label="What to show about the app">
+            <button type="button" data-tab="logs">Logs</button>
+            <button type="button" data-tab="details">Details</button>
+          </div>
+          <div class="facts" id="kube-facts"></div>
+          <div class="chips" id="app-chips" role="group" aria-label="Sources of the log"></div>
           <div class="logbar">
             <label class="sr" for="log-q">Search logs</label>
             <input id="log-q" type="search" placeholder="Search logs" autocomplete="off">
@@ -107,12 +120,24 @@
             <button type="button" id="log-pause"></button>
           </div>
           <p class="paused" id="log-paused" hidden></p>
-          <div class="logs" id="logs" tabindex="0" role="region" aria-label="Container logs"></div>
+          <div class="logs" id="logs" tabindex="0" role="region" aria-label="Logs"></div>
         </div>
+        <dialog id="kube-form" aria-labelledby="kube-form-h">
+          <form method="dialog">
+            <h3 id="kube-form-h"></h3>
+            <label for="kube-image">Image</label>
+            <input id="kube-image" required maxlength="80" pattern="[a-z0-9][a-z0-9._:\/\-]*" title="Write the name of an image, like nginx:alpine." autocomplete="off" spellcheck="false">
+            <small>One of yours, or any from Docker Hub.</small>
+            <label for="kube-port">Port</label>
+            <input id="kube-port" type="number" min="1" max="65535" required>
+            <small>Where your app listens.</small>
+            <div class="acts"><button type="button" id="kube-cancel">Cancel</button><button class="main" id="kube-save"></button></div>
+          </form>
+        </dialog>
       </div>
     </div>
     <div class="under">
-      <p>A working sample with made-up containers. The real app has these same two themes.</p>
+      <p id="window-fine">A working sample with made-up containers. The real app has these same two themes.</p>
       <div class="seg page-seg" role="group" aria-label="Theme of the sample window" id="app-theme">
         <button type="button" data-mode="dark" aria-pressed="true">Dark</button>
         <button type="button" data-mode="light" aria-pressed="false">Light</button>
@@ -132,7 +157,7 @@
       <canvas id="yard" aria-hidden="true"></canvas>
       <dl id="yard-labels" aria-live="polite"></dl>
     </div>
-    <p class="fine">Windows 11, i9-14900KF, 64 GB. Median of three 60-second runs after a clean reboot. CPU is a share of one core. Berth’s start time includes clicking Start engine. App sizes are from version 0.1.2; BuildKit’s client has added 70 MB since then. <a href="https://github.com/edzondev/berth#light-by-design">Full table in the README</a></p>
+    <p class="fine">Windows 11, i9-14900KF, 64 GB. Median of three 60-second runs after a clean reboot. CPU is a share of one core. Berth’s start time includes clicking Start engine. Berth’s app size is from version 0.3.1, with docker, Compose and BuildKit. Kubernetes adds 60 MB if you don’t have kubectl. <a href="https://github.com/edzondev/berth#light-by-design">Full table in the README</a></p>
   </div>
 </section>
 

@@ -5,8 +5,8 @@
 <h1 align="center">Berth</h1>
 
 <p align="center">
-  <strong>Berth: run containers on Windows without Docker Desktop. Native, light on your PC.</strong><br>
-  A native Docker Desktop alternative for Docker Engine, written in Rust.
+  <strong>Run containers on Windows without Docker Desktop.</strong><br>
+  A small native app with its own Docker Engine, written in Rust.
 </p>
 
 <p align="center">
@@ -15,24 +15,43 @@
   <a href="README.es.md">Leer en español</a>
 </p>
 
+Keep typing `docker` and `docker compose` in any terminal, and see your containers, logs, images and volumes in one window. At rest, Berth uses [about half the memory](#light-by-design) of Docker Desktop. It’s free and open source, with no Berth account to create.
+
 ## Features
 
-- Install your own Docker Engine in `berth-engine`, a minimal Alpine Linux distribution for WSL2.
-- Use `docker` and `docker compose` from Windows through `\\.\pipe\docker_engine` without opening TCP ports.
+### Your Docker commands, unchanged
+
+- Use `docker` and `docker compose` from Windows through `\\.\pipe\docker_engine`, without opening TCP ports.
 - Mount your Windows folders as you always have, with `-v C:\code:/app` or `./src:/app` in Compose.
 - Build images with BuildKit, including cache mounts and secrets.
 - Reach the servers that run on Windows from any container at `host.docker.internal`.
-- Group containers by Compose project and start, stop, or restart the entire group.
-- Start, stop, restart, or remove containers. Open exposed ports in your browser or launch an external shell.
-- Pull an image and see its progress. Run it with a name, ports, variables and one folder or volume.
+- Use the same engine from Ubuntu or another WSL distribution.
+
+### Everything in one window
+
+- Start, stop, or restart a container or a whole Compose project, and remove the containers you no longer need. Open their ports in your browser, or a shell in a terminal.
 - Follow the logs of a whole project, or combine containers with Ctrl+click. Pause the view, filter by text or log level, and copy what you see.
 - Check each container’s CPU and RAM usage, ports, environment variables, and mounts.
-- See how much disk space images and volumes use and remove the ones you no longer need.
+- Pull an image and see its progress. Run it with a name, ports, variables and one folder or volume.
 - Export a volume to a file and import it back as a new one.
-- Try your app in a small Kubernetes cluster without a terminal: deploy an image with a form, follow its logs, choose how many copies run, and open it in your browser.
-- Clear the build cache and give the freed space back to Windows.
-- Open Claude Code, Codex, Copilot, Cursor, Devin, Grok, Kiro, or OpenCode on a folder inside a [Docker Sandbox](https://docs.docker.com/ai/sandboxes/), a virtual machine of its own. Add your own agents, or the same ones with another model.
 - Choose a dark or a light theme.
+
+### Kubernetes, without a terminal
+
+- Turn on a small cluster in **Settings**. It stays off, and uses no memory, until you do.
+- Deploy an image with a form, including the ones you just built. Choose how many copies run, follow their logs, and open the app in your browser.
+- When an app doesn’t start, Berth says why.
+
+### Coding agents in a sandbox
+
+- Open Claude Code, Codex, Copilot, Cursor, Devin, Grok, Kiro, or OpenCode on a folder inside a [Docker Sandbox](https://docs.docker.com/ai/sandboxes/), a virtual machine of its own.
+- Add your own agents, or the same ones with another model.
+
+### An engine that stays out of the way
+
+- It runs in `berth-engine`, a minimal Alpine Linux for WSL2, apart from your other distributions.
+- Update Docker from **Settings**.
+- See how much disk space images, volumes and the build cache use, remove what you no longer need, and give the space back to Windows.
 - If Docker Desktop already provides the Docker named pipe, Berth uses its engine without starting another one.
 
 ## Light by design
@@ -41,13 +60,13 @@ Windows 11, i9-14900KF, 64 GB. Median of three 60-second runs after a clean rebo
 
 | Tool           | Idle RAM      | RAM with 3 containers  | Idle CPU      | CPU with 3 containers  | Engine ready | App size on disk  |
 | -------------- | ------------- | ---------------------- | ------------- | ---------------------- | ------------ | ----------------- |
-| **Berth**      | **1481 MB**   | **1781 MB**            | **0.10 %**    | **0.36 %**             | **2.3 s**¹  | **64 MB**         |
+| **Berth**      | **1481 MB**   | **1781 MB**            | **0.10 %**    | **0.36 %**             | **2.3 s**¹  | **164 MB**        |
 | Docker Desktop | 2779 MB       | 3075 MB                | 1.22 %        | 1.09 %                 | 3.9 s       | 3299 MB           |
 | Podman Desktop | 2057 MB       | 2248 MB                | 4.44 %        | 3.80 %                 | 8.2 s       | 632 MB            |
 
 - RAM includes the process’s private memory and the WSL2 VM.
-- A clean Berth installation (app + engine) takes up 410 MB.
-- Both sizes are from version 0.1.2. BuildKit’s client, included since 0.1.3, adds 70 MB.
+- Berth’s app size is from version 0.3.1: `berth.exe`, `docker`, Compose and BuildKit’s client. Kubernetes adds `kubectl`, 60 MB, if you don’t have it.
+- A clean installation of version 0.1.2 (app + engine) took up 410 MB. BuildKit’s client, included since 0.1.3, adds 67 MB.
 - ¹ Includes the time it takes to click “Start engine” manually.
 
 ## Installation
