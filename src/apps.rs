@@ -332,11 +332,19 @@ fn pod(item: &Value) -> Pod {
 
 fn problem(status: &Value) -> Option<Problem> {
     let container = &status["containerStatuses"][0];
+    let ended = &container["state"]["terminated"];
+    // Between two attempts, Kubernetes may say that it waits or only how the last one ended.
+    if !ended.is_null() && container["restartCount"].as_u64() > Some(0) {
+        return Some(Problem {
+            trouble: why_ended(ended),
+            reason: text(&ended["reason"]),
+            message: text(&ended["message"]),
+        });
+    }
     let waiting = &container["state"]["waiting"];
     if let Some(reason) = waiting["reason"].as_str() {
         let message = text(&waiting["message"]);
         let says = |parts: &[&str]| parts.iter().any(|part| message.contains(part));
-        let last = &container["lastState"]["terminated"];
         let trouble = match reason {
             "ContainerCreating" | "PodInitializing" => return None,
             "ErrImagePull" | "ImagePullBackOff" if says(&["dial tcp", "timeout"]) => {
@@ -347,9 +355,7 @@ fn problem(status: &Value) -> Option<Problem> {
             "ErrImagePull" | "ImagePullBackOff" | "ErrImageNeverPull" | "InvalidImageName" => {
                 Trouble::Missing
             }
-            "CrashLoopBackOff" if last["reason"] == "OOMKilled" => Trouble::Memory,
-            "CrashLoopBackOff" if last["exitCode"].as_i64() == Some(0) => Trouble::Finished,
-            "CrashLoopBackOff" => Trouble::Closing,
+            "CrashLoopBackOff" => why_ended(&container["lastState"]["terminated"]),
             _ => Trouble::Other,
         };
         return Some(Problem {
@@ -370,6 +376,16 @@ fn problem(status: &Value) -> Option<Problem> {
         reason: text(&full["reason"]),
         message: text(&full["message"]),
     })
+}
+
+fn why_ended(ended: &Value) -> Trouble {
+    if ended["reason"] == "OOMKilled" {
+        Trouble::Memory
+    } else if ended["exitCode"].as_i64() == Some(0) {
+        Trouble::Finished
+    } else {
+        Trouble::Closing
+    }
 }
 
 /// Whether a selector of Kubernetes finds something with these labels.
@@ -752,6 +768,16 @@ mod tests {
         finished["containerStatuses"][0]["lastState"] =
             json!({ "terminated": { "reason": "Completed", "exitCode": 0 } });
         assert_eq!(trouble(finished), Some(Trouble::Finished));
+        let ended = |restarts: u32, code: i32| {
+            json!({ "containerStatuses": [{
+                "restartCount": restarts,
+                "state": { "terminated": { "reason": "Any", "exitCode": code } },
+            }] })
+        };
+        assert_eq!(trouble(ended(1, 0)), Some(Trouble::Finished));
+        assert_eq!(trouble(ended(1, 1)), Some(Trouble::Closing));
+        // It may only need another try.
+        assert_eq!(trouble(ended(0, 1)), None);
         let pending = |message: &str| {
             json!({ "conditions": [{
                 "type": "PodScheduled", "status": "False",
