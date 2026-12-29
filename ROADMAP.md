@@ -4,14 +4,16 @@ What comes next, in order. Each version ships on its own, and the order can chan
 
 Every feature follows one rule: **what you don't use costs nothing**. No threads, timers or processes stay behind when a feature is off.
 
-## 0.2.6 · Keep Docker up to date
+## 0.3.0 · Everyday work without a terminal
+
+### Keep Docker up to date
 
 Berth installs Docker once and never updates it, so an old installation gets no security patches.
 
 - Update Docker Engine, Compose and Buildx from Settings.
 - Say what stops before it happens. Containers, images and volumes stay.
 
-## 0.3.0 · Everyday work without a terminal
+### Images, volumes and logs
 
 - Pull an image and see its progress.
 - Run an image with a name, ports, variables and one folder or volume. Anything more complex belongs in a Compose file.
@@ -20,7 +22,7 @@ Berth installs Docker once and never updates it, so an old installation gets no 
 
 Not included: build history (`docker buildx history ls` shows it) and browsing the files of a volume.
 
-## 0.4.0 · Kubernetes
+### Kubernetes
 
 - One switch in Settings starts a small cluster: a single `k3s` container.
 - `kubectl` is downloaded the first time you turn it on, if you don't have it.
@@ -34,7 +36,15 @@ Not included: Ingress, LoadBalancer, Helm, a web dashboard and more than one nod
 
 The first condition was a limit of 500 MB, and the cluster doesn't meet it. Measured on Windows, it adds 795 MB while idle, and 3 MB two minutes after it's turned off. We changed the limit because Berth with the cluster would use about 2276 MB (1481 + 795, a sum and not a measurement), and Docker Desktop without Kubernetes uses 2779 MB.
 
-## 0.5.0 · Easy to install, easy to trust
+## 0.3.1 · Kubernetes without a terminal
+
+- See your apps and their logs.
+- Deploy an image with a form.
+- Open an app in the browser.
+
+The design comes first, and it can change this list.
+
+## 0.4.0 · Easy to install, easy to trust
 
 - Install with `winget`.
 - Sign the `.exe` and the `.msi`, so that Windows recognizes who made them. Still to decide: a certificate may cost money.
