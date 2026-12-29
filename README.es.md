@@ -11,8 +11,14 @@
 
 <p align="center">
   <a href="https://github.com/edzondev/berth/releases">Descargar para Windows</a> ·
+  <a href="https://berth.coolsubdomain.workers.dev">Web</a> ·
   <a href="#compilar-desde-el-código">Compilar desde el código</a> ·
   <a href="README.md">Read in English</a>
+</p>
+
+<p align="center">
+  <img src="docs/demo.gif" width="1120" alt="Berth muestra los contenedores de un proyecto Compose y sus logs. Después, en Kubernetes, una app no arranca porque su imagen está mal escrita. Berth dice por qué y, al corregirla, corre con tres copias." /><br>
+  <sub>La ventana de muestra de la web, con contenedores inventados.</sub>
 </p>
 
 Sigue escribiendo `docker` y `docker compose` en cualquier terminal, y mira tus contenedores, logs, imágenes y volúmenes en una sola ventana. En reposo, Berth usa [cerca de la mitad de memoria](#rendimiento) que Docker Desktop. Es gratis y de código abierto, sin crear ninguna cuenta de Berth.

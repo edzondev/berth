@@ -11,8 +11,14 @@
 
 <p align="center">
   <a href="https://github.com/edzondev/berth/releases">Download for Windows</a> ·
+  <a href="https://berth.coolsubdomain.workers.dev">Website</a> ·
   <a href="#build-from-source">Build from source</a> ·
   <a href="README.es.md">Leer en español</a>
+</p>
+
+<p align="center">
+  <img src="docs/demo.gif" width="1120" alt="Berth showing the containers of a Compose project and their logs. Then, in Kubernetes, an app doesn’t start because its image is misspelled. Berth says why, and after the fix it runs with three copies." /><br>
+  <sub>The sample window of the website, with made-up containers.</sub>
 </p>
 
 Keep typing `docker` and `docker compose` in any terminal, and see your containers, logs, images and volumes in one window. At rest, Berth uses [about half the memory](#light-by-design) of Docker Desktop. It’s free and open source, with no Berth account to create.
