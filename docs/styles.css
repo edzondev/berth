@@ -173,7 +173,7 @@ button.row { width: 100%; padding-block: 0; font-size: inherit; color: inherit }
 .app :focus-visible { outline-color: var(--blue); outline-offset: 1px }
 @media (hover: hover) and (pointer: fine) {
   .row:hover { background: var(--raise) } .row button:hover { background: var(--edge); color: var(--text) }
-  .acts button:hover, #log-pause:hover, .chips button:hover { background: var(--rule) } .seg button:hover { color: var(--text) }
+  .acts button:not(.main):hover, #log-pause:hover, .chips button:hover { background: var(--rule) } .seg button:hover { color: var(--text) }
 }
 .under { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 18px; color: var(--soft); font-size: 15px }
 .page-seg { --raise: var(--tile); --panel: var(--bg); --edge: var(--line); --text: var(--ink); --muted: var(--soft); padding: 3px; border-radius: 10px }
