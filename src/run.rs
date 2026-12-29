@@ -254,7 +254,7 @@ impl NewContainer {
 
 /// Whether a program on Windows has the port. Without listening on it, Windows does not ask
 /// the user about the firewall.
-fn is_port_taken(port: u16) -> bool {
+pub fn is_port_taken(port: u16) -> bool {
     [Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED]
         .into_iter()
         .any(|ip| {

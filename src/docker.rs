@@ -8,6 +8,7 @@ use std::{
 };
 
 use crate::bridge::{Bridge, PIPE, handle_owner_trusted};
+use crate::cluster;
 use crate::consts::{
     ENGINE_HOST, ENGINE_POOL_SIZE, ENGINE_TIMEOUT_SECS, INITIAL_RETRY, MAX_RETRY, NS_PER_MS,
     PIPE_BUSY_RETRY, STANDALONE,
@@ -116,6 +117,7 @@ pub enum Command {
     UnsubscribeLogs(String),
     Transfer(Transfer),
     CancelTransfer,
+    Cluster(cluster::Job),
     /// What to fill the form with before running an image.
     ImageDefaults(String, oneshot::Sender<Defaults>),
     Run(NewContainer, oneshot::Sender<Result<String, Rejected>>),
@@ -153,6 +155,7 @@ pub enum Event {
     TransferProgress(Progress),
     /// Whether it got to its end, or was cancelled.
     TransferEnded(Result<bool, String>),
+    ClusterEnded(Result<(), String>),
 }
 
 impl Event {
@@ -1183,6 +1186,13 @@ async fn session(
                     tokio::spawn(transfer::run(client.clone(), distro, job, cancelled, events.clone()));
                 }
                 Ok(Command::CancelTransfer) => drop(cancel_transfer.take()),
+                Ok(Command::Cluster(job)) => {
+                    let (client, events) = (client.clone(), events.clone());
+                    tokio::spawn(async move {
+                        let result = cluster::run(&client, job).await;
+                        let _ = events.send(Event::ClusterEnded(result)).await;
+                    });
+                }
                 Ok(Command::ImageDefaults(image, reply)) => {
                     let defaults = run::defaults(client.clone(), image);
                     tokio::spawn(async move { reply.send(defaults.await) });

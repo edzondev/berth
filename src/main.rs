@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod bridge;
+mod cluster;
 mod consts;
 mod docker;
 mod instance;

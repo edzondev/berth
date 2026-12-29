@@ -13,6 +13,7 @@ use gpui_kit::{
 };
 
 use crate::bridge::{self, DiskSpace, ENGINE, Tool, system32};
+use crate::cluster;
 use crate::consts::{SANDBOXES_PERIOD, STANDALONE};
 use crate::docker::{
     Command, Container, Event, GroupAction, ImageRow, Inspection, Level, Metrics,
@@ -80,6 +81,7 @@ pub enum Dialog {
     ClearBuildCache,
     StopSandboxes,
     Export(String),
+    DeleteCluster,
 }
 
 #[derive(PartialEq, Eq)]
@@ -397,6 +399,10 @@ pub struct State {
     pub disk_usage: Option<(u64, u64)>,
     pub disk_job: Option<DiskJob>,
     pub transfer: Option<Moving>,
+    pub cluster_job: Option<cluster::Job>,
+    /// The image that just got to the cluster and needs a change in the user's manifest, until
+    /// they close its notice.
+    pub loaded: Option<String>,
     pub form: Option<Form>,
     /// The container to show as soon as it is in the list.
     opening: Option<String>,
@@ -546,6 +552,8 @@ impl State {
             distributions: Vec::new(),
             refused: HashMap::new(),
             changing_linux: None,
+            cluster_job: None,
+            loaded: None,
             notice: None,
             inspecting: None,
             inspection: None,
@@ -753,7 +761,7 @@ impl State {
     }
 
     fn run_engine(&mut self, command: Command, cx: &mut Context<Self>) {
-        if self.engine_busy || self.distro.is_none() || self.transfer.is_some() {
+        if self.engine_busy || self.distro.is_none() || self.is_occupied() {
             return;
         }
         if self.commands.try_send(command).is_ok() {
@@ -858,6 +866,44 @@ impl State {
         self.distro
             .as_ref()
             .is_some_and(|distro| distro.eq_ignore_ascii_case(ENGINE))
+    }
+
+    /// Whether the engine has work that turning it off would cut.
+    pub fn is_occupied(&self) -> bool {
+        self.transfer.is_some() || self.cluster_job.is_some()
+    }
+
+    /// The container of the cluster, which only Berth's engine has.
+    pub fn cluster(&self) -> Option<&Container> {
+        self.containers
+            .iter()
+            .find(|c| c.name == cluster::NAME && self.own_engine())
+    }
+
+    pub fn is_cluster_ready(&self) -> bool {
+        self.cluster_job.is_none() && self.cluster().is_some_and(|c| c.running)
+    }
+
+    pub fn toggle_cluster(&mut self, cx: &mut Context<Self>) {
+        let running = self.cluster().filter(|c| c.running);
+        if let Some(id) = running.map(|c| c.id.clone()) {
+            self.run_one(&id, PendingAction::Stopping, cx);
+        } else {
+            self.run_cluster(cluster::Job::Start, cx);
+        }
+    }
+
+    fn run_cluster(&mut self, job: cluster::Job, cx: &mut Context<Self>) {
+        if self.engine_busy || self.is_occupied() || self.connection.is_err() {
+            return;
+        }
+        self.error = None;
+        if self.commands.try_send(Command::Cluster(job)).is_ok() {
+            self.cluster_job = Some(job);
+        } else {
+            self.error = Some(strings::ACTION_FAILED.into());
+        }
+        cx.notify();
     }
 
     /// Measures the disk of the engine while it is on screen.
@@ -1054,6 +1100,7 @@ impl State {
             }
             Some(Dialog::StopSandboxes) => self.stop_sandboxes(sandbox::stop_all, cx),
             Some(Dialog::Export(volume)) => self.choose_file(volume, true, cx),
+            Some(Dialog::DeleteCluster) => self.run_cluster(cluster::Job::Delete, cx),
             None => self.confirm_update(cx),
         }
         cx.notify();
@@ -1096,6 +1143,7 @@ impl State {
         if self.engine_busy || self.transfer.is_some() {
             return;
         }
+        self.loaded = None;
         self.notice = None;
         self.error = None;
         if self
@@ -1180,7 +1228,10 @@ impl State {
         match (result, form) {
             (Err(message), Some(form)) => self.form = Some(form.missing(message)),
             (Err(message), None) => self.error = Some(message),
-            (Ok(true), _) => self.show_notice(strings::moved(&moving.job), cx),
+            (Ok(true), _) => match moving.job {
+                Transfer::Load(image) if image.ends_with(":latest") => self.loaded = Some(image),
+                job => self.show_notice(strings::moved(&job), cx),
+            },
             (Ok(false), _) => {}
         }
         if self.view.is_disk() && matches!(self.disk_job, None | Some(DiskJob::Load)) {
@@ -1684,6 +1735,8 @@ impl State {
                     self.dialog = None;
                     self.form = None;
                     self.transfer = None;
+                    self.cluster_job = None;
+                    self.loaded = None;
                     self.opening = None;
                 } else if self.view.is_disk() {
                     self.refresh(cx);
@@ -1846,6 +1899,14 @@ impl State {
                 return self.window_visible && self.view.is_disk();
             }
             Event::TransferEnded(result) => self.finish_transfer(result, cx),
+            Event::ClusterEnded(result) => {
+                // The engine may have stopped in the meantime.
+                if self.cluster_job.take().is_some()
+                    && let Err(message) = result
+                {
+                    self.error = Some(message);
+                }
+            }
             Event::ActionError(id, message) => {
                 if let Some(action) = self.pending_actions.remove(&id) {
                     self.failures.insert(id, (action, message));

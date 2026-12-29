@@ -97,7 +97,7 @@ pub(crate) fn system32() -> &'static Path {
     })
 }
 
-fn silent(program: impl AsRef<std::ffi::OsStr>) -> Command {
+pub(crate) fn silent(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut cmd = Command::new(program);
     cmd.creation_flags(CREATE_NO_WINDOW)
         .kill_on_drop(true)

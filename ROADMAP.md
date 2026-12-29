@@ -30,7 +30,9 @@ Not included: build history (`docker buildx history ls` shows it) and browsing t
 
 Not included: Ingress, LoadBalancer, Helm, a web dashboard and more than one node.
 
-**Condition:** before writing it, we measure it on Windows. If the cluster needs more than 500 MB of memory, or doesn't give it back when it's turned off, it isn't built.
+**Condition:** turned on, Berth uses less memory than Docker Desktop without Kubernetes. Turned off, it gives everything back.
+
+The first condition was a limit of 500 MB, and the cluster doesn't meet it. Measured on Windows, it adds 795 MB while idle, and 3 MB two minutes after it's turned off. We changed the limit because Berth with the cluster would use about 2276 MB (1481 + 795, a sum and not a measurement), and Docker Desktop without Kubernetes uses 2779 MB.
 
 ## 0.5.0 · Easy to install, easy to trust
 

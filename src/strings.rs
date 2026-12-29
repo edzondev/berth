@@ -48,6 +48,7 @@ pub const EXPORTING: &str = "Exporting…";
 pub const IMPORTING: &str = "Importing…";
 pub const UNPACKING: &str = "Unpacking…";
 pub const CANCELLING: &str = "Cancelling…";
+pub const LOADING_IMAGE: &str = "Copying to Kubernetes…";
 
 // Containers
 pub const RUNNING: &str = "Running";
@@ -292,6 +293,25 @@ pub const LINUX_READY: &str = "docker and docker compose work in its terminal";
 pub const LINUX_WAITING: &str = "docker works in its terminal while the engine is on";
 pub const LINUX_OTHER: &str = "It has its own Docker, so Berth leaves it alone";
 pub const LINUX_SYSTEMD: &str = "Berth needs systemd, which is off in this distribution";
+pub const KUBERNETES: &str = "Kubernetes";
+/// The one of `K3S_IMAGE`.
+pub const KUBERNETES_VERSION: &str = "Kubernetes 1.37";
+pub const KUBERNETES_HINT: &str =
+    "A small cluster on your PC, to try your app before you deploy it.";
+pub const CLUSTER_NONE: &str = "Downloads about 200 MB. Uses about 800 MB of memory while it's on.";
+pub const CLUSTER_OFF: &str = "Off. Your cluster is saved and uses no memory.";
+pub const CLUSTER_WAITING: &str = "Start the engine to use it";
+pub const CLUSTER_DOWNLOADING: &str = "Downloading Kubernetes…";
+pub const CLUSTER_PORT: &str = "Another program is using port 6443. Close it and try again.";
+pub const CLUSTER_NOT_READY: &str =
+    "It didn't start in time. The logs of berth-kubernetes, in Containers, may say why.";
+pub const TRY_CLUSTER: &str = "Try it in a terminal";
+pub const CLUSTER_COMMAND: &str = "kubectl --context berth get nodes";
+pub const START_OVER: &str = "Want to start over?";
+pub const DELETE_CLUSTER: &str = "Delete cluster";
+pub const DELETE_CLUSTER_ASK: &str = "Delete the cluster?";
+pub const DELETE_CLUSTER_HINT: &str = "Everything you deployed in it is lost, with its data. Your images, containers and volumes stay.";
+pub const PULL_POLICY: &str = "imagePullPolicy: Never";
 pub const OPEN_FOLDER: &str = "Open folder";
 pub const SPACE_UNKNOWN: &str =
     "Volume deleted. The engine does not report how much space it freed.";
@@ -467,6 +487,9 @@ pub fn moved(job: &Transfer) -> String {
             format!("{volume} is in {file}")
         }
         Transfer::Pull(name) | Transfer::Import { volume: name, .. } => format!("{name} is ready"),
+        Transfer::Load(name) => {
+            format!("{name} is ready in Kubernetes. Use that name in your manifest.")
+        }
     }
 }
 
@@ -515,6 +538,25 @@ pub fn export_error(error: impl Display) -> String {
 
 pub fn import_error(error: impl Display) -> String {
     format!("Could not import the volume · {error}")
+}
+
+pub fn load_error(name: &str, error: impl Display) -> String {
+    format!("Could not copy {name} to Kubernetes · {error}")
+}
+
+/// Kubernetes looks for the latest version of an image on the internet unless it is told not to.
+pub fn loaded_latest(name: &str) -> String {
+    format!(
+        "{name} is ready in Kubernetes. Add this to your manifest, or it downloads the image again:"
+    )
+}
+
+pub fn use_in_kubernetes(name: impl Display) -> String {
+    format!("Use {name} in Kubernetes")
+}
+
+pub fn cluster_error(error: impl Display) -> String {
+    format!("Kubernetes: {error}")
 }
 
 pub fn file_in(size: impl Display, folder: impl Display) -> String {

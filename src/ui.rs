@@ -20,7 +20,8 @@ use gpui_kit::{
 
 use crate::{
     bridge::{DiskSpace, Tool},
-    consts::{STANDALONE, WORTH_SHRINKING},
+    cluster::Job,
+    consts::{K3S_IMAGE, STANDALONE, WORTH_SHRINKING},
     docker::{Container, GroupAction, Level},
     sandbox::{AGENTS, Sandbox, Sandboxes},
     state::{
@@ -73,6 +74,11 @@ fn glyph(icon: IconName) -> Icon {
         glyph = glyph.data(&svg);
     }
     glyph
+}
+
+/// The logo of Kubernetes, which the set of icons does not have.
+fn ship_wheel() -> Icon {
+    Icon::default().data(include_bytes!("../assets/ship-wheel.svg"))
 }
 
 fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
@@ -218,11 +224,31 @@ fn section(heading: &'static str) -> Div {
     column().flex_none().gap(px(14.)).child(subtitle(heading))
 }
 
+/// A section that says what it is for.
+fn explained(p: &Palette, heading: &'static str, hint: &'static str) -> Div {
+    let heading = column()
+        .child(subtitle(heading))
+        .child(div().text_color(rgb(p.muted)).child(hint));
+    column().flex_none().gap(px(14.)).child(heading)
+}
+
 fn panel(p: &Palette) -> Div {
     column()
         .rounded(px(12.))
         .border_1()
         .border_color(rgb(p.line))
+}
+
+/// A line under the first one of a panel, for a switch or a button.
+fn option(p: &Palette, text: &'static str) -> Div {
+    row()
+        .min_h(px(48.))
+        .gap(px(14.))
+        .pl(px(14.))
+        .pr(px(12.))
+        .border_t_1()
+        .border_color(rgb(p.line))
+        .child(grow().child(text))
 }
 
 /// A square for an icon, which is lit while what it stands for is on.
@@ -486,7 +512,7 @@ impl State {
                 d.child(
                     icon_button("engine-power", action, glyph(IconName::Power))
                         .loading(self.engine_busy)
-                        .disabled(self.engine_busy || self.transfer.is_some())
+                        .disabled(self.engine_busy || self.is_occupied())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if online && state::running(&this.containers) > 0 {
                                 this.ask(Dialog::StopEngine, cx);
@@ -517,18 +543,44 @@ impl State {
                         .child(text.chars().take(180).collect::<String>()),
                 )
         };
+        let dismiss = |clear: fn(&mut Self)| {
+            icon_button("dismiss", strings::DISMISS, glyph(IconName::X)).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    clear(this);
+                    cx.notify();
+                },
+            ))
+        };
         if let Some(error) = &self.error {
-            return Some(strip(error, p.red_bg, p.red).child(
-                icon_button("dismiss", strings::DISMISS, glyph(IconName::X)).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.error = None;
-                        cx.notify();
-                    },
-                )),
-            ));
+            let strip = strip(error, p.red_bg, p.red);
+            return Some(strip.child(dismiss(|this| this.error = None)));
         }
-        let (notice, _) = self.notice.as_ref()?;
-        Some(strip(notice, p.selected, p.text))
+        if let Some((notice, _)) = &self.notice {
+            return Some(strip(notice, p.selected, p.text));
+        }
+        let text = strings::loaded_latest(self.loaded.as_ref()?);
+        Some(
+            strip(&text, p.selected, p.text)
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(MONO)
+                        .text_size(px(12.))
+                        .child(strings::PULL_POLICY),
+                )
+                .child(self.copy_button(strings::PULL_POLICY, cx))
+                .child(dismiss(|this| this.loaded = None)),
+        )
+    }
+
+    fn copy_button(&self, text: &'static str, cx: &Context<Self>) -> Button {
+        icon_button(text, strings::COPY, IconName::Copy).on_click(cx.listener(
+            move |this, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
+                this.show_notice(strings::COPIED.into(), cx);
+                cx.notify();
+            },
+        ))
     }
 
     fn find(&self, input: &Entity<InputState>) -> Input {
@@ -1734,7 +1786,7 @@ impl State {
             div().w(relative(0.42)).min_w_0().pl_5().pr_2(),
             grow().pr_2(),
             cell(100.).text_right(),
-            cell(84.).flex().justify_end().gap(px(2.)).pr_2(),
+            cell(100.).flex().justify_end().gap(px(2.)).pr_2(),
         ]
     }
 
@@ -1742,7 +1794,7 @@ impl State {
     fn moving(&self) -> Option<&Moving> {
         // While its dialog is open, Docker is still looking for the image.
         self.transfer.as_ref().filter(|moving| {
-            let image = matches!(moving.job, Transfer::Pull(_));
+            let image = matches!(moving.job, Transfer::Pull(_) | Transfer::Load(_));
             self.form.is_none() && image == (self.view == View::Images)
         })
     }
@@ -1767,9 +1819,12 @@ impl State {
             _ if moving.cancelling => strings::CANCELLING,
             Transfer::Pull(_) if progress.is_full() => strings::UNPACKING,
             Transfer::Pull(_) => strings::DOWNLOADING,
+            Transfer::Load(_) => strings::LOADING_IMAGE,
             Transfer::Export { .. } => strings::EXPORTING,
             Transfer::Import { .. } => strings::IMPORTING,
         };
+        // It never leaves Linux, which does not say how far it is.
+        let measured = !matches!(moving.job, Transfer::Load(_));
         let [name, user, size, action] = Self::disk_columns();
         row()
             .id("moving")
@@ -1794,17 +1849,23 @@ impl State {
                         .gap_3()
                         .pr_4()
                         .child(div().flex_none().child(doing))
-                        .child(
-                            grow()
-                                .h(px(6.))
-                                .rounded(px(3.))
-                                .overflow_hidden()
-                                .bg(rgb(p.edge))
-                                .child(div().h_full().w(relative(progress.share)).bg(rgb(p.blue))),
-                        ),
+                        .when(measured, |d| {
+                            d.child(
+                                grow()
+                                    .h(px(6.))
+                                    .rounded(px(3.))
+                                    .overflow_hidden()
+                                    .bg(rgb(p.edge))
+                                    .child(
+                                        div().h_full().w(relative(progress.share)).bg(rgb(p.blue)),
+                                    ),
+                            )
+                        }),
                 ),
             )
-            .child(size.child(strings::size_of(progress.done, progress.total)))
+            .child(size.when(measured, |d| {
+                d.child(strings::size_of(progress.done, progress.total))
+            }))
             .child(
                 action.child(
                     icon_button("cancel-transfer", strings::CANCEL, glyph(IconName::X))
@@ -1854,6 +1915,16 @@ impl State {
             // Berth can only read the files of an engine that runs in WSL.
             None
         };
+        let image = self
+            .images
+            .get(index)
+            .filter(|_| self.view == View::Images && self.is_cluster_ready());
+        let load = image.and_then(|image| image.tags.first()).map(|tag| {
+            let job = Transfer::Load(tag.clone());
+            icon_button("load", strings::use_in_kubernetes(tag), ship_wheel())
+                .disabled(self.engine_busy || self.transfer.is_some())
+                .on_click(cx.listener(move |this, _, _, cx| this.start_transfer(job.clone(), cx)))
+        });
         let [name, user, size, action] = Self::disk_columns();
         Some(
             row()
@@ -1908,6 +1979,7 @@ impl State {
                                 .into_any_element()
                             })
                         })
+                        .children(load.filter(|_| !removing))
                         .children(main.filter(|_| !removing)),
                 ),
         )
@@ -2115,15 +2187,7 @@ impl State {
                                 .child(command),
                         ),
                     )
-                    .child(
-                        icon_button(command, strings::COPY, IconName::Copy).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(command.into()));
-                                this.show_notice(strings::COPIED.into(), cx);
-                                cx.notify();
-                            },
-                        )),
-                    )
+                    .child(self.copy_button(command, cx))
             }))
             .child(
                 row().child(
@@ -2404,6 +2468,7 @@ impl State {
         let content = column()
             .child(section(strings::APPEARANCE).child(themes))
             .children(self.linux_section(cx))
+            .children(self.own_engine().then(|| self.cluster_section(cx)))
             .children(
                 self.own_engine()
                     .then(|| section(strings::DISK_SPACE).child(self.disk_panel(cx))),
@@ -2484,14 +2549,8 @@ impl State {
         }
         let p = self.palette();
         let rows = self.distributions.iter().enumerate();
-        let heading = column()
-            .child(subtitle(strings::LINUX))
-            .child(div().text_color(rgb(p.muted)).child(strings::LINUX_HINT));
         Some(
-            column()
-                .flex_none()
-                .gap(px(14.))
-                .child(heading)
+            explained(p, strings::LINUX, strings::LINUX_HINT)
                 .child(panel(p).children(rows.map(|(i, name)| self.linux_row(i, name, cx)))),
         )
     }
@@ -2542,6 +2601,96 @@ impl State {
                         })),
                 )
             })
+    }
+
+    fn cluster_section(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette();
+        let cluster = self.cluster();
+        let running = cluster.is_some_and(|c| c.running);
+        let pending = cluster.and_then(|c| self.pending_actions.get(&c.id).copied());
+        let busy = self.cluster_job.is_some() || pending.is_some();
+        let on = match (self.cluster_job, pending) {
+            (Some(job), _) => job == Job::Start,
+            (None, Some(action)) => {
+                matches!(action, PendingAction::Starting | PendingAction::Restarting)
+            }
+            (None, None) => running,
+        };
+        let kind = match cluster {
+            _ if busy => Some(Slot::Busy),
+            _ if running => Some(Slot::Running),
+            cluster => cluster.map(|_| Slot::Empty),
+        };
+        let blocked = self.engine_busy || self.is_occupied() || pending.is_some();
+        let power = row()
+            .min_h(px(68.))
+            .gap(px(14.))
+            .pl(px(14.))
+            .pr(px(12.))
+            .py_2()
+            .child(
+                tile(p, on, ship_wheel().size(px(20.))).children(kind.map(|kind| badge(p, kind))),
+            )
+            .child(about(
+                p,
+                strings::KUBERNETES_VERSION,
+                self.cluster_note().to_owned(),
+            ))
+            .child(
+                Switch::new("kubernetes")
+                    .checked(on)
+                    .disabled(blocked || self.connection.is_err())
+                    .accessibility_label(strings::KUBERNETES)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_cluster(cx))),
+            );
+        let command = option(p, strings::TRY_CLUSTER)
+            .child(
+                div()
+                    .font_family(MONO)
+                    .text_size(px(12.))
+                    .text_color(rgb(p.muted))
+                    .child(strings::CLUSTER_COMMAND),
+            )
+            .child(self.copy_button(strings::CLUSTER_COMMAND, cx));
+        let delete = option(p, strings::START_OVER).child(
+            button("delete-cluster", strings::DELETE_CLUSTER)
+                .icon(glyph(IconName::Trash).size(px(14.)))
+                .disabled(blocked)
+                .on_click(cx.listener(|this, _, _, cx| this.ask(Dialog::DeleteCluster, cx))),
+        );
+        explained(p, strings::KUBERNETES, strings::KUBERNETES_HINT).child(
+            panel(p)
+                .child(power)
+                .when(running && !busy, |d| d.child(command))
+                .when(cluster.is_some(), |d| d.child(delete)),
+        )
+    }
+
+    fn cluster_note(&self) -> &str {
+        match self.cluster_job {
+            Some(Job::Start) if self.cluster().is_some_and(|c| c.image == K3S_IMAGE) => {
+                return strings::STARTING;
+            }
+            Some(Job::Start) => return strings::CLUSTER_DOWNLOADING,
+            Some(Job::Delete) => return strings::doing(PendingAction::Removing),
+            None => {}
+        }
+        let Some(cluster) = self.cluster() else {
+            return if self.connection.is_ok() {
+                strings::CLUSTER_NONE
+            } else {
+                strings::CLUSTER_WAITING
+            };
+        };
+        if let Some(action) = self.pending_actions.get(&cluster.id) {
+            strings::doing(*action)
+        } else if let Some((_, message)) = self.failures.get(&cluster.id) {
+            message
+        } else if cluster.running {
+            strings::RUNNING
+        } else {
+            strings::CLUSTER_OFF
+        }
     }
 
     fn disk_panel(&self, cx: &Context<Self>) -> Div {
@@ -2601,7 +2750,7 @@ impl State {
                                 .disabled(
                                     self.engine_busy
                                         || self.disk_job.is_some()
-                                        || self.transfer.is_some()
+                                        || self.is_occupied()
                                         || self.connection.is_err(),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2628,16 +2777,6 @@ impl State {
             self.updater,
             UpdateState::Minor(_) | UpdateState::Ready(_) | UpdateState::Confirm(Some(_))
         );
-        let option = |text: &'static str| {
-            row()
-                .min_h(px(48.))
-                .gap(px(14.))
-                .pl(px(14.))
-                .pr(px(12.))
-                .border_t_1()
-                .border_color(rgb(p.line))
-                .child(grow().child(text))
-        };
         panel(p)
             .child(
                 row()
@@ -2654,7 +2793,7 @@ impl State {
             )
             .children(self.own_engine().then(|| self.docker_row(cx)))
             .child(
-                option(strings::AUTO_UPDATE).child(
+                option(p, strings::AUTO_UPDATE).child(
                     Switch::new("auto-update")
                         .checked(self.settings.auto_update)
                         .accessibility_label(strings::AUTO_UPDATE)
@@ -2663,7 +2802,7 @@ impl State {
             )
             .when(self.has_previous, |d| {
                 d.child(
-                    option(strings::PREVIOUS_VERSION).child(
+                    option(p, strings::PREVIOUS_VERSION).child(
                         button("restore", strings::RESTORE)
                             .icon(Icon::new(IconName::Undo2).size(px(14.)))
                             .disabled(!self.can_check_updates())
@@ -2707,7 +2846,7 @@ impl State {
                         .disabled(
                             self.engine_busy
                                 || self.disk_job.is_some()
-                                || self.transfer.is_some()
+                                || self.is_occupied()
                                 || self.changing_linux.is_some()
                                 || self.connection.is_err(),
                         )
@@ -2795,7 +2934,7 @@ impl State {
             .when(primary, |b| b.primary())
             .loading(busy)
             // Installing restarts Berth, which would cut off what is on its way.
-            .disabled(busy || primary && self.transfer.is_some())
+            .disabled(busy || primary && self.is_occupied())
             .on_click(cx.listener(move |this, _, _, cx| {
                 if primary {
                     this.confirm_update(cx);
@@ -2944,6 +3083,11 @@ impl State {
                     strings::EXPORT_STOPS.into(),
                 )
             }
+            Some(Dialog::DeleteCluster) => (
+                strings::DELETE_CLUSTER_ASK.into(),
+                strings::DELETE_CLUSTER_HINT,
+                strings::DELETE_CLUSTER.into(),
+            ),
         };
         let danger = !matches!(
             self.dialog,

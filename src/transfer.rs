@@ -27,7 +27,7 @@ use tokio::{
     task, time,
 };
 
-use crate::{bridge::shell, docker::Event, strings};
+use crate::{bridge::shell, cluster, docker::Event, strings};
 
 const CHUNK: usize = 256 * 1024;
 /// How many chunks wait between the engine and the file.
@@ -39,6 +39,8 @@ const GZIP: [u8; 2] = [0x1f, 0x8b];
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Transfer {
     Pull(String),
+    /// An image that goes to the cluster.
+    Load(String),
     Export {
         volume: String,
         size: Option<u64>,
@@ -56,7 +58,7 @@ impl Transfer {
     /// The image or the volume it is about.
     pub fn name(&self) -> &str {
         match self {
-            Self::Pull(name) => name,
+            Self::Pull(name) | Self::Load(name) => name,
             Self::Export { volume, .. } | Self::Import { volume, .. } => volume,
         }
     }
@@ -112,13 +114,17 @@ pub async fn run(
     cancel: oneshot::Receiver<()>,
     events: Sender<Event>,
 ) {
-    let report = Report {
+    let mut report = Report {
         events: events.clone(),
         last: None,
     };
     let distro = distro.as_deref();
     let result = match &transfer {
-        Transfer::Pull(name) => until(cancel, pull(&client, name, report)).await,
+        Transfer::Pull(name) => {
+            let pull = pull(&client, name, |progress| report.send(progress));
+            until(cancel, pull).await
+        }
+        Transfer::Load(name) => until(cancel, cluster::load(name)).await,
         Transfer::Export {
             volume,
             size,
@@ -252,7 +258,11 @@ impl Layers {
     }
 }
 
-async fn pull(client: &Docker, name: &str, mut report: Report) -> Result<(), String> {
+pub async fn pull(
+    client: &Docker,
+    name: &str,
+    mut report: impl FnMut(Progress),
+) -> Result<(), String> {
     let options = CreateImageOptions {
         from_image: Some(name.to_owned()),
         ..Default::default()
@@ -268,7 +278,7 @@ async fn pull(client: &Docker, name: &str, mut report: Report) -> Result<(), Str
             }
         })?;
         if let Some(progress) = layers.update(info) {
-            report.send(progress);
+            report(progress);
         }
     }
     Ok(())
