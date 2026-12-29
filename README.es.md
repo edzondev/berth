@@ -34,13 +34,13 @@ Windows 11, i9-14900KF, 64 GB. Mediana de 3×60 s tras reinicio limpio. RAM y CP
 
 | Herramienta    | RAM en reposo | RAM con 3 contenedores | CPU en reposo | CPU con 3 contenedores | Motor listo | Programa en disco |
 | -------------- | ------------- | ---------------------- | ------------- | ---------------------- | ----------- | ----------------- |
-| **Berth**      | **1481 MB**   | **1781 MB**            | **0,10 %**    | **0,36 %**             | **2,3 s**¹  | **64 MB**         |
+| **Berth**      | **1481 MB**   | **1781 MB**            | **0,10 %**    | **0,36 %**             | **2,3 s**¹  | **164 MB**        |
 | Docker Desktop | 2779 MB       | 3075 MB                | 1,22 %        | 1,09 %                 | 3,9 s       | 3299 MB           |
 | Podman Desktop | 2057 MB       | 2248 MB                | 4,44 %        | 3,80 %                 | 8,2 s       | 632 MB            |
 
 - RAM = memoria privada del proceso más la VM de WSL2.
-- Instalación limpia de Berth (programa + motor): 410 MB.
-- Los dos tamaños son de la versión 0.1.2. El cliente de BuildKit, incluido desde la 0.1.3, suma 70 MB.
+- El tamaño del programa de Berth es de la versión 0.3.1: `berth.exe`, `docker`, Compose y el cliente de BuildKit. Kubernetes suma `kubectl`, 60 MB, si no lo tienes.
+- Una instalación limpia de la versión 0.1.2 (programa + motor) ocupaba 410 MB. El cliente de BuildKit, incluido desde la 0.1.3, suma 67 MB.
 - ¹ Incluye el clic manual en "Start engine".
 
 ## Instalación
