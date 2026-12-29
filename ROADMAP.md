@@ -23,7 +23,7 @@ Not included: build history (`docker buildx history ls` shows it) and browsing t
 ## 0.4.0 · Kubernetes
 
 - One switch in Settings starts a small cluster: a single `k3s` container.
-- `kubectl` is downloaded the first time you turn it on.
+- `kubectl` is downloaded the first time you turn it on, if you don't have it.
 - A `berth` context is added. Your current context never changes.
 - Use a local image in the cluster.
 - Delete the cluster and everything in it.

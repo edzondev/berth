@@ -6,6 +6,7 @@ use std::{
     collections::HashMap,
     env,
     error::Error,
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -32,6 +33,7 @@ use crate::{
 
 pub const NAME: &str = "berth-kubernetes";
 const PORT: u16 = 6443;
+const KUBECTL: &str = "kubectl.exe";
 /// The cluster, its user and its context, as kubectl knows them.
 const CONTEXT: &str = "berth";
 /// What the cluster has, and who its node is. Without the second, a new container could not
@@ -220,13 +222,29 @@ pub async fn load(image: &str) -> Result<(), String> {
 
 // kubectl
 
+/// The one that the user has, or where Berth keeps its own.
 fn kubectl_path(root: &Path) -> PathBuf {
-    root.join(r"bin\kubectl.exe")
+    let bin = root.join("bin");
+    let path = env::var_os("PATH").unwrap_or_default();
+    find_kubectl(&path, &bin).unwrap_or_else(|| bin.join(KUBECTL))
 }
 
+/// Looks for a kubectl that is not in `bin`, the folder of Berth.
+fn find_kubectl(path: &OsStr, bin: &Path) -> Option<PathBuf> {
+    env::split_paths(path)
+        .filter(|folder| folder.is_absolute() && folder != bin)
+        .map(|folder| folder.join(KUBECTL))
+        .find(|file| file.is_file())
+}
+
+/// Downloads kubectl for the users who don't have it.
 async fn fetch_kubectl(root: &Path) -> Outcome {
-    fs::create_dir_all(root.join("bin"))?;
-    download(KUBECTL_URL, KUBECTL_SHA, &kubectl_path(root)).await?;
+    let bin = root.join("bin");
+    let kubectl = kubectl_path(root);
+    if kubectl.starts_with(&bin) {
+        fs::create_dir_all(&bin)?;
+        download(KUBECTL_URL, KUBECTL_SHA, &kubectl).await?;
+    }
     Ok(())
 }
 
@@ -330,6 +348,21 @@ mod tests {
     fn settings_show_the_version_that_runs() {
         let shown = strings::KUBERNETES_VERSION.replace("Kubernetes ", ":v");
         assert!(K3S_IMAGE.contains(&format!("{shown}.")));
+    }
+
+    #[test]
+    fn uses_the_kubectl_of_the_user() -> std::io::Result<()> {
+        let root = env::temp_dir().join(format!("berth-kubectl-{}", std::process::id()));
+        let [bin, tools] = ["bin", "tools"].map(|name| root.join(name));
+        for folder in [&bin, &tools] {
+            fs::create_dir_all(folder)?;
+        }
+        let path = env::join_paths([&bin, &tools]).expect("a valid PATH");
+        fs::write(bin.join(KUBECTL), "")?;
+        assert_eq!(find_kubectl(&path, &bin), None);
+        fs::write(tools.join(KUBECTL), "")?;
+        assert_eq!(find_kubectl(&path, &bin), Some(tools.join(KUBECTL)));
+        fs::remove_dir_all(root)
     }
 
     #[test]

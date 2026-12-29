@@ -298,13 +298,16 @@ pub const KUBERNETES: &str = "Kubernetes";
 pub const KUBERNETES_VERSION: &str = "Kubernetes 1.37";
 pub const KUBERNETES_HINT: &str =
     "A small cluster on your PC, to try your app before you deploy it.";
-pub const CLUSTER_NONE: &str = "Downloads about 200 MB. Uses about 800 MB of memory while it's on.";
+pub const CLUSTER_NONE: &str = "Downloads up to 200 MB. Uses about 800 MB of memory while it's on.";
 pub const CLUSTER_OFF: &str = "Off. Your cluster is saved and uses no memory.";
 pub const CLUSTER_WAITING: &str = "Start the engine to use it";
 pub const CLUSTER_DOWNLOADING: &str = "Downloading Kubernetes…";
 pub const CLUSTER_PORT: &str = "Another program is using port 6443. Close it and try again.";
 pub const CLUSTER_NOT_READY: &str =
     "It didn't start in time. The logs of berth-kubernetes, in Containers, may say why.";
+pub const START_CLUSTER_ASK: &str = "Turn on Kubernetes?";
+pub const START_CLUSTER_HINT: &str = "It downloads up to 200 MB and uses about 800 MB of memory while it's on. Turning it off gives the memory back.";
+pub const START_CLUSTER: &str = "Download and turn on";
 pub const TRY_CLUSTER: &str = "Try it in a terminal";
 pub const CLUSTER_COMMAND: &str = "kubectl --context berth get nodes";
 pub const START_OVER: &str = "Want to start over?";

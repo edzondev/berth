@@ -14,7 +14,7 @@ use gpui_kit::{
 
 use crate::bridge::{self, DiskSpace, ENGINE, Tool, system32};
 use crate::cluster;
-use crate::consts::{SANDBOXES_PERIOD, STANDALONE};
+use crate::consts::{K3S_IMAGE, SANDBOXES_PERIOD, STANDALONE};
 use crate::docker::{
     Command, Container, Event, GroupAction, ImageRow, Inspection, Level, Metrics,
     RawLogLine as LogEntry, VolumeRow,
@@ -81,6 +81,7 @@ pub enum Dialog {
     ClearBuildCache,
     StopSandboxes,
     Export(String),
+    StartCluster,
     DeleteCluster,
 }
 
@@ -888,9 +889,16 @@ impl State {
         let running = self.cluster().filter(|c| c.running);
         if let Some(id) = running.map(|c| c.id.clone()) {
             self.run_one(&id, PendingAction::Stopping, cx);
-        } else {
+        } else if self.is_cluster_current() {
             self.run_cluster(cluster::Job::Start, cx);
+        } else {
+            self.ask(Dialog::StartCluster, cx);
         }
+    }
+
+    /// Whether the cluster has the version of this Berth, so there is nothing to download.
+    pub fn is_cluster_current(&self) -> bool {
+        self.cluster().is_some_and(|c| c.image == K3S_IMAGE)
     }
 
     fn run_cluster(&mut self, job: cluster::Job, cx: &mut Context<Self>) {
@@ -1100,6 +1108,7 @@ impl State {
             }
             Some(Dialog::StopSandboxes) => self.stop_sandboxes(sandbox::stop_all, cx),
             Some(Dialog::Export(volume)) => self.choose_file(volume, true, cx),
+            Some(Dialog::StartCluster) => self.run_cluster(cluster::Job::Start, cx),
             Some(Dialog::DeleteCluster) => self.run_cluster(cluster::Job::Delete, cx),
             None => self.confirm_update(cx),
         }

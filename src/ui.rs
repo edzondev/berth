@@ -21,7 +21,7 @@ use gpui_kit::{
 use crate::{
     bridge::{DiskSpace, Tool},
     cluster::Job,
-    consts::{K3S_IMAGE, STANDALONE, WORTH_SHRINKING},
+    consts::{STANDALONE, WORTH_SHRINKING},
     docker::{Container, GroupAction, Level},
     sandbox::{AGENTS, Sandbox, Sandboxes},
     state::{
@@ -2668,9 +2668,7 @@ impl State {
 
     fn cluster_note(&self) -> &str {
         match self.cluster_job {
-            Some(Job::Start) if self.cluster().is_some_and(|c| c.image == K3S_IMAGE) => {
-                return strings::STARTING;
-            }
+            Some(Job::Start) if self.is_cluster_current() => return strings::STARTING,
             Some(Job::Start) => return strings::CLUSTER_DOWNLOADING,
             Some(Job::Delete) => return strings::doing(PendingAction::Removing),
             None => {}
@@ -3083,6 +3081,11 @@ impl State {
                     strings::EXPORT_STOPS.into(),
                 )
             }
+            Some(Dialog::StartCluster) => (
+                strings::START_CLUSTER_ASK.into(),
+                strings::START_CLUSTER_HINT,
+                strings::START_CLUSTER.into(),
+            ),
             Some(Dialog::DeleteCluster) => (
                 strings::DELETE_CLUSTER_ASK.into(),
                 strings::DELETE_CLUSTER_HINT,
@@ -3095,6 +3098,7 @@ impl State {
                 Dialog::StopSandboxes
                     | Dialog::ShrinkDisk
                     | Dialog::UpdateDocker
+                    | Dialog::StartCluster
                     | Dialog::Export(_)
             )
         );
