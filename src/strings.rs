@@ -1,6 +1,6 @@
 use std::fmt::Display;
 
-use crate::{docker::GroupAction, state::PendingAction, transfer::Transfer};
+use crate::{apps::Trouble, docker::GroupAction, state::PendingAction, transfer::Transfer};
 
 pub const APP: &str = "Berth";
 pub const UNKNOWN: &str = "—";
@@ -80,6 +80,42 @@ pub const SHOW: &str = "Show";
 pub const HIDE: &str = "Hide";
 pub const OPEN: &str = "Open";
 pub const INSPECT_FAILED: &str = "Could not read the container details";
+
+// Kubernetes
+pub const DEPLOY: &str = "Deploy";
+pub const COPIES: &str = "Copies";
+pub const EDIT: &str = "Edit";
+pub const RESTART_APP: &str = "Restart with your latest build";
+pub const CLUSTER_READY: &str = "Your cluster is ready";
+pub const CLUSTER_READY_HINT: &str = "Deploy an app to see how it runs in Kubernetes. If a copy closes, another one takes its place.";
+pub const DEPLOY_APP: &str = "Deploy an app";
+pub const CLUSTER_IS_OFF: &str = "Kubernetes is off";
+pub const APPS_SAVED: &str = "Your apps are saved and use no memory.";
+pub const TURN_ON: &str = "Turn on";
+pub const STARTING_CLUSTER: &str = "Starting Kubernetes…";
+pub const APP_NO_LOGS: &str = "No logs yet. The app hasn't started.";
+pub const APPLYING: &str = "Applying your changes…";
+pub const OLD_VERSION: &str = "Old version";
+pub const NOT_RUNNING: &str = "Not running";
+pub const NO_COPIES: &str = "Off, with no copies";
+pub const COPIES_HINT: &str = "If one closes, Kubernetes starts another.";
+pub const ONE_COPY_HINT: &str = "It keeps data, so only one copy can write it.";
+pub const ONE_LESS: &str = "One less";
+pub const ONE_MORE: &str = "One more";
+pub const ADDRESSES: &str = "Addresses";
+pub const ON_YOUR_PC: &str = "On your PC";
+pub const OPEN_ON_PC: &str = "Open on your PC";
+pub const NOT_ON_PC: &str = "Off. Only the cluster can reach it.";
+pub const OPENING: &str = "Opening…";
+pub const FOR_OTHER_APPS: &str = "For your other apps";
+pub const NO_ADDRESSES: &str = "It has no port, so nothing can reach it.";
+pub const SETUP: &str = "Setup";
+pub const KEPT_FOLDER: &str = "Folder it keeps";
+pub const DEPLOY_IT: &str = "Deploy it…";
+pub const ONLY_COPY: &str = "Only copy it";
+pub const DELETE_APP: &str = "Delete…";
+pub const DELETE_APP_HINT: &str = "It stops, and its copies are gone. The image stays on your PC.";
+pub const NO_APPS: &str = "Could not read your apps";
 
 // Sandboxes
 pub const SET_UP_SANDBOXES: &str = "Set up Docker Sandboxes";
@@ -234,7 +270,26 @@ pub const VOLUME_HINT: &str = "Your data stays here if you delete the container.
 pub const INNER_FOLDER: &str = "Folder in the container";
 pub const FOLDER_EXAMPLE: &str = r"C:\code";
 pub const INNER_EXAMPLE: &str = "/data";
-pub const USE_COMPOSE: &str = "Need more? Use a Compose file.";
+pub const NEED_MORE: &str = "Need more?";
+pub const USE_COMPOSE: &str = "Use a Compose file";
+pub const YOUR_IMAGES: &str = "Choose one of your images";
+pub const APP_IMAGE_HINT: &str = "One of yours, or any from Docker Hub.";
+pub const LOCAL_IMAGE_HINT: &str = "It's on your PC. Berth copies it to the cluster.";
+pub const APP_NAME_HINT: &str = "The one of the image if it's empty";
+pub const APP_LISTENS: &str = "where your app listens";
+pub const DATA: &str = "Data";
+pub const NO_DATA: &str = "Nothing to keep";
+pub const KEEP_FOLDER: &str = "Keep a folder";
+pub const NO_DATA_HINT: &str = "What the app writes is lost when it restarts.";
+pub const KEEP_HINT: &str = "It's still there after a restart. Deleting the app deletes it.";
+pub const IN_APP: &str = "in the app";
+pub const ONE_WRITER: &str = "Only one can write the data.";
+pub const USE_KUBECTL: &str = "Use kubectl";
+pub const SAVE: &str = "Save";
+pub const IMAGE_RULE: &str = "Write the name of an image, like nginx:alpine.";
+pub const APP_NAME_RULE: &str =
+    "Use lowercase letters, numbers and dashes, up to 50. Start with a letter.";
+pub const APP_PORT_RULE: &str = "Write a port from 1 to 65535.";
 pub const NAME_RULE: &str = "Use at least two letters, numbers, dots, dashes or underscores. Start with a letter or a number.";
 pub const PORT_RULE: &str = "Write both ports, from 1 to 65535.";
 pub const VARIABLE_RULE: &str = "Give each variable a name, without spaces.";
@@ -418,6 +473,100 @@ pub fn running(count: usize) -> String {
 
 pub fn running_of(running: usize, total: usize) -> String {
     format!("{running} of {total} running")
+}
+
+pub fn apps(count: usize) -> String {
+    count_of(count, "app")
+}
+
+/// How many copies of an app are ready.
+pub fn copies_of(ready: u32, copies: u32) -> String {
+    format!("{ready} of {copies}")
+}
+
+pub fn copies_running(copies: u32) -> String {
+    if copies == 1 {
+        RUNNING.into()
+    } else {
+        format!("{copies} copies running")
+    }
+}
+
+pub fn copies_starting(ready: u32, copies: u32) -> String {
+    let noun = if copies == 1 { "copy" } else { "copies" };
+    format!("Starting, {} {noun} ready", copies_of(ready, copies))
+}
+
+pub fn always(copies: u32) -> String {
+    match copies {
+        0 => NO_COPIES.into(),
+        1 => "Always 1 copy".into(),
+        _ => format!("Always {copies} copies"),
+    }
+}
+
+/// How long a copy has been running.
+pub fn up(seconds: u64) -> String {
+    let (count, noun) = match seconds {
+        ..60 => return "Up less than a minute".into(),
+        60..3_600 => (seconds / 60, "minute"),
+        3_600..86_400 => (seconds / 3_600, "hour"),
+        _ => (seconds / 86_400, "day"),
+    };
+    format!("Up {}", count_of(count as usize, noun))
+}
+
+/// What stops an app, and what to do about it.
+pub fn trouble(trouble: Trouble, image: &str) -> (String, &'static str) {
+    match trouble {
+        Trouble::Missing => (
+            format!("Can't find {image}"),
+            "It isn't on your PC, and no registry has a public image with that name. Check the spelling.",
+        ),
+        Trouble::Offline => (
+            format!("Can't download {image}"),
+            "The cluster can't reach the internet. It keeps trying.",
+        ),
+        Trouble::Closing => (
+            "It keeps closing".into(),
+            "It fails soon after it starts, and Kubernetes tries again. Its logs say why.",
+        ),
+        Trouble::Finished => (
+            "It ends right after it starts".into(),
+            "Kubernetes is for apps that stay on, like a website. This one has nothing left to do and closes.",
+        ),
+        Trouble::Memory => (
+            "It runs out of memory".into(),
+            "Kubernetes closes it each time. Free some memory on your PC, or make the app use less.",
+        ),
+        Trouble::NoRoom => (
+            "There is no room for another copy".into(),
+            "The cluster needs more memory or CPU. Try with fewer copies, or delete an app.",
+        ),
+        Trouble::Other => ("Kubernetes can't start it".into(), ""),
+    }
+}
+
+pub fn edit(name: impl Display) -> String {
+    format!("Edit {name}")
+}
+
+pub fn downloads_from(registry: Option<&str>) -> String {
+    let registry = registry.unwrap_or("Docker Hub");
+    format!("The cluster downloads it from {registry}.")
+}
+
+pub fn app_taken(name: &str) -> String {
+    format!("There is already an app called {name}.")
+}
+
+pub fn deletes_data(folder: &str) -> String {
+    format!("It stops, and the data it keeps in {folder} is lost. The image stays on your PC.")
+}
+
+/// The address of an app on the PC, or the one that other apps use.
+pub fn address(host: &str, port: u16) -> String {
+    format!("{host}:{port}")
 }
 
 pub fn containers(count: usize) -> String {

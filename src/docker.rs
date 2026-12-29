@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use crate::apps;
 use crate::bridge::{Bridge, PIPE, handle_owner_trusted};
 use crate::cluster;
 use crate::consts::{
@@ -39,6 +40,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 use tokio::{
+    io::{AsyncBufReadExt, BufReader},
     net::windows::named_pipe::{ClientOptions, NamedPipeClient},
     sync::oneshot,
     task::{AbortHandle, JoinSet},
@@ -58,7 +60,7 @@ const LISTED_EVENTS: [&str; 8] = [
     "create", "start", "stop", "die", "pause", "unpause", "rename", "destroy",
 ];
 
-fn next_retry(delay: Duration) -> Duration {
+pub fn next_retry(delay: Duration) -> Duration {
     (delay * 2).min(MAX_RETRY)
 }
 
@@ -113,8 +115,17 @@ pub enum Command {
     SubscribeLogs {
         id: String,
         name: String,
+        /// Whether it is a copy of an app in the cluster and not a container.
+        pod: bool,
     },
     UnsubscribeLogs(String),
+    /// Opens an app of the cluster on the PC.
+    Forward {
+        app: String,
+        target: String,
+        port: u16,
+    },
+    StopForward(String),
     Transfer(Transfer),
     CancelTransfer,
     Cluster(cluster::Job),
@@ -156,6 +167,8 @@ pub enum Event {
     /// Whether it got to its end, or was cancelled.
     TransferEnded(Result<bool, String>),
     ClusterEnded(Result<(), String>),
+    /// An app of the cluster is open on this port of the PC.
+    Forwarded(String, u16),
 }
 
 impl Event {
@@ -1018,10 +1031,46 @@ async fn follow(
     }
 }
 
+/// Follows the logs of a copy of an app. kubectl stops each time the copy does.
+async fn follow_pod(id: Arc<str>, name: Arc<str>, sender: Sender<RawLogLine>) {
+    let mut resume = None;
+    let mut retry = INITIAL_RETRY;
+    loop {
+        let tail = if resume.is_some() { "50" } else { "200" };
+        let mut last = resume;
+        if let Ok(mut child) = apps::logs(&id, tail).and_then(|mut cmd| cmd.spawn())
+            && let Some(out) = child.stdout.take()
+        {
+            let mut lines = BufReader::new(out).split(b'\n');
+            while let Ok(Some(line)) = lines.next_segment().await {
+                let line = String::from_utf8_lossy(&line);
+                let entry = parse_line(&id, &name, line.trim_end_matches('\r'));
+                if resume.is_some() && entry.timestamp_ns <= resume {
+                    continue;
+                }
+                last = last.max(entry.timestamp_ns);
+                retry = INITIAL_RETRY;
+                if sender.send(entry).await.is_err() {
+                    return;
+                }
+            }
+        }
+        resume = last;
+        time::sleep(retry).await;
+        retry = next_retry(retry);
+    }
+}
+
+/// What goes on until it is cancelled, by the ID of what it is about.
 #[derive(Default)]
 struct Streams(HashMap<String, AbortHandle>);
 
 impl Streams {
+    fn start(&mut self, id: String, task: impl Future<Output = ()> + Send + 'static) {
+        self.cancel(&id);
+        self.0.insert(id, tokio::spawn(task).abort_handle());
+    }
+
     fn subscribe(
         &mut self,
         client: &Docker,
@@ -1030,15 +1079,14 @@ impl Streams {
         tx: &Sender<RawLogLine>,
         resume: Option<i64>,
     ) {
-        self.cancel(&id);
-        let task = tokio::spawn(follow(
+        let task = follow(
             client.clone(),
             Arc::from(id.as_str()),
             Arc::from(name),
             tx.clone(),
             resume,
-        ));
-        self.0.insert(id, task.abort_handle());
+        );
+        self.start(id, task);
     }
 
     fn cancel(&mut self, id: &str) {
@@ -1081,6 +1129,7 @@ async fn session(
     flush.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let (tx, lines) = async_channel::bounded::<RawLogLine>(500);
     let mut streams = Streams::default();
+    let mut forwards = Streams::default();
     let mut latest = HashMap::<Arc<str>, i64>::new();
     let mut stopped = std::collections::HashSet::<String>::new();
     let mut batch = Vec::new();
@@ -1167,7 +1216,15 @@ async fn session(
                 Ok(cmd @ (Command::RemoveImage(_) | Command::RemoveVolume(_) | Command::PruneImages | Command::PruneVolumes | Command::ClearBuildCache | Command::Inspect(_))) => {
                     actions.spawn(resource_action(client.clone(), cmd, totals));
                 }
-                Ok(Command::SubscribeLogs { id, name }) => streams.subscribe(&client, id, name, &tx, None),
+                Ok(Command::SubscribeLogs { id, name, pod: false }) => streams.subscribe(&client, id, name, &tx, None),
+                Ok(Command::SubscribeLogs { id, name, pod: true }) => {
+                    let task = follow_pod(Arc::from(id.as_str()), Arc::from(name), tx.clone());
+                    streams.start(id, task);
+                }
+                Ok(Command::Forward { app, target, port }) => {
+                    forwards.start(app.clone(), apps::forward(app, target, port, events.clone()));
+                }
+                Ok(Command::StopForward(app)) => forwards.cancel(&app),
                 Ok(Command::UnsubscribeLogs(id)) => {
                     streams.cancel(&id);
                     latest.remove(id.as_str());

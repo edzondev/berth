@@ -1,5 +1,5 @@
-//! The dialogs that ask for something: which image to pull, how to run one and how to call a
-//! new volume.
+//! The dialogs that ask for something: which image to pull, how to run one, here or in the
+//! cluster, and how to call a new volume.
 
 use std::{
     fs,
@@ -11,9 +11,12 @@ use tokio::sync::oneshot;
 
 use super::*;
 use crate::{
+    apps::{self, MAX_COPIES},
+    consts::{COMPOSE_DOCS, K3S_IMAGE, KUBECTL_DOCS},
     docker::Command,
+    linux,
     run::{Defaults, Draft, Field, Files, NewContainer, Rejected, free_name, is_name, short_name},
-    transfer::{Transfer, with_tag},
+    transfer::{Transfer, registry, with_tag},
 };
 
 type Pair = (Entity<InputState>, Entity<InputState>);
@@ -33,6 +36,37 @@ enum Kind {
         size: u64,
     },
     Run(Box<Run>),
+    App(Box<AppForm>),
+}
+
+struct AppForm {
+    /// The app that it changes, or nothing if it is a new one.
+    editing: Option<String>,
+    image: Entity<InputState>,
+    name: Entity<InputState>,
+    port: Entity<InputState>,
+    variables: Vec<Pair>,
+    keeps: bool,
+    folder: Entity<InputState>,
+    copies: u32,
+}
+
+impl AppForm {
+    fn draft(&self, cx: &App) -> apps::Draft {
+        apps::Draft {
+            image: value(&self.image, cx),
+            name: value(&self.name, cx),
+            port: value(&self.port, cx),
+            variables: values(&self.variables, cx),
+            folder: self.keeps.then(|| value(&self.folder, cx)),
+            copies: self.copies(),
+        }
+    }
+
+    /// Only one copy can write the data.
+    fn copies(&self) -> u32 {
+        if self.keeps { 1 } else { self.copies }
+    }
 }
 
 struct Run {
@@ -49,15 +83,10 @@ struct Run {
 
 impl Run {
     fn draft(&self, cx: &App) -> Draft {
-        let pairs = |list: &[Pair]| {
-            list.iter()
-                .map(|(a, b)| (value(a, cx), value(b, cx)))
-                .collect()
-        };
         Draft {
             name: value(&self.name, cx),
-            ports: pairs(&self.ports),
-            variables: pairs(&self.variables),
+            ports: values(&self.ports, cx),
+            variables: values(&self.variables, cx),
             files: self.files,
             source: value(self.source(), cx),
             target: value(&self.target, cx),
@@ -86,9 +115,9 @@ impl Form {
         self.busy && matches!(self.kind, Kind::Pull(_))
     }
 
-    /// Whether a container is about to start, which cannot be cancelled.
+    /// Whether a container or an app is about to start, which cannot be cancelled.
     pub fn is_running(&self) -> bool {
-        self.busy && matches!(self.kind, Kind::Run(_))
+        self.busy && matches!(self.kind, Kind::Run(_) | Kind::App(_))
     }
 
     /// Docker did not find the image.
@@ -105,6 +134,7 @@ impl Form {
             Kind::Pull(input) => input,
             Kind::Import { name, .. } => name,
             Kind::Run(run) => &run.name,
+            Kind::App(app) => &app.image,
         }
         .focus_handle(cx)
     }
@@ -114,6 +144,23 @@ impl Form {
         match &mut self.kind {
             Kind::Run(run) => Some(run),
             _ => None,
+        }
+    }
+
+    fn app(&mut self) -> Option<&mut AppForm> {
+        self.error = None;
+        match &mut self.kind {
+            Kind::App(app) => Some(app),
+            _ => None,
+        }
+    }
+
+    fn variables(&mut self) -> Option<&mut Vec<Pair>> {
+        self.error = None;
+        match &mut self.kind {
+            Kind::Run(run) => Some(&mut run.variables),
+            Kind::App(app) => Some(&mut app.variables),
+            Kind::Pull(_) | Kind::Import { .. } => None,
         }
     }
 
@@ -127,6 +174,12 @@ impl Form {
 
 fn value(input: &Entity<InputState>, cx: &App) -> String {
     input.read(cx).value().trim().to_owned()
+}
+
+fn values(list: &[Pair], cx: &App) -> Vec<(String, String)> {
+    list.iter()
+        .map(|(a, b)| (value(a, cx), value(b, cx)))
+        .collect()
 }
 
 fn new_input(
@@ -157,6 +210,30 @@ fn new_input(
     )
     .detach();
     input
+}
+
+fn set_text(
+    input: &Entity<InputState>,
+    text: String,
+    window: &mut Window,
+    cx: &mut Context<State>,
+) {
+    input.update(cx, |input, cx| input.set_value(text, window, cx));
+}
+
+fn variable_inputs(
+    name: &str,
+    content: &str,
+    window: &mut Window,
+    cx: &mut Context<State>,
+) -> Pair {
+    let hidden = state::is_secret(name, content);
+    let name = new_input(name.to_owned(), strings::NAME_EXAMPLE, window, cx);
+    let content = new_input(content.to_owned(), strings::VALUE_EXAMPLE, window, cx);
+    if hidden {
+        content.update(cx, |input, cx| input.set_masked(true, window, cx));
+    }
+    (name, content)
 }
 
 fn port_inputs(inner: &str, window: &mut Window, cx: &mut Context<State>) -> Pair {
@@ -289,6 +366,114 @@ impl State {
         .detach();
     }
 
+    /// Opens the form to deploy an app, filled with an image if there is one.
+    pub(super) fn open_deploy(
+        &mut self,
+        image: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_app_form(None, window, cx);
+        if let Some(image) = image {
+            self.choose_image(image, window, cx);
+        }
+    }
+
+    /// Opens the form to change the app on screen.
+    pub(super) fn open_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let app = self.app().cloned();
+        if app.as_ref().is_some_and(|app| app.editable) {
+            self.open_app_form(app, window, cx);
+        }
+    }
+
+    fn open_app_form(
+        &mut self,
+        app: Option<apps::App>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // To know which images are on the PC.
+        let _ = self.commands.try_send(Command::LoadDisk);
+        let editing = app.as_ref().map(|app| app.name.clone());
+        let app = app.unwrap_or_else(|| apps::App {
+            copies: 1,
+            ..Default::default()
+        });
+        let port = app.port.map(|port| port.to_string()).unwrap_or_default();
+        let variables = app
+            .variables
+            .iter()
+            .map(|(name, content)| variable_inputs(name, content, window, cx))
+            .collect();
+        let form = AppForm {
+            editing,
+            image: new_input(app.image, strings::IMAGE_EXAMPLE, window, cx),
+            name: new_input(app.name, strings::APP_NAME_HINT, window, cx),
+            port: new_input(port, "", window, cx),
+            variables,
+            keeps: app.folder.is_some(),
+            folder: new_input(
+                app.folder.unwrap_or_default(),
+                strings::INNER_EXAMPLE,
+                window,
+                cx,
+            ),
+            copies: app.copies,
+        };
+        self.form = Some(Form::new(Kind::App(Box::new(form))));
+        cx.notify();
+    }
+
+    /// Writes an image of the PC in the form of an app. If the app is new, it also writes what
+    /// the image says about itself.
+    fn choose_image(&mut self, image: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.form.as_mut().and_then(Form::app) else {
+            return;
+        };
+        set_text(&form.image, image.clone(), window, cx);
+        cx.notify();
+        if form.editing.is_some() {
+            return;
+        }
+        let name = apps::app_name(&image, |name| self.apps.is_taken(name));
+        set_text(&form.name, name, window, cx);
+        let (send, reply) = oneshot::channel();
+        // If it cannot be sent, there is no answer and the rest stays empty.
+        let _ = self
+            .commands
+            .try_send(Command::ImageDefaults(image.clone(), send));
+        cx.spawn_in(window, async move |this, cx| {
+            let defaults: Defaults = reply.await.unwrap_or_default();
+            let _ = this.update_in(cx, |this, window, cx| {
+                let form = this.form.as_mut().and_then(Form::app);
+                // The user may have chosen another one in the meantime.
+                let Some(form) = form.filter(|form| value(&form.image, cx) == image) else {
+                    return;
+                };
+                let mut ports = defaults.ports.into_iter();
+                let port = ports.find(|port| !port.contains('/')).unwrap_or_default();
+                form.keeps = defaults.folder.is_some();
+                set_text(&form.port, port, window, cx);
+                set_text(
+                    &form.folder,
+                    defaults.folder.unwrap_or_default(),
+                    window,
+                    cx,
+                );
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_copies(&mut self, copies: u32, cx: &mut Context<Self>) {
+        if let Some(app) = self.form.as_mut().and_then(Form::app) {
+            app.copies = copies;
+        }
+        cx.notify();
+    }
+
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -350,8 +535,48 @@ impl State {
                     self.create(container, window, cx);
                 }
             },
+            Kind::App(app) => match apps::App::new(app.draft(cx)) {
+                Err(rejected) => form.error = Some(rejected),
+                Ok(new) if app.editing.is_none() && self.apps.is_taken(&new.name) => {
+                    form.error = Some((Field::Name, strings::app_taken(&new.name)));
+                }
+                Ok(new) => {
+                    form.error = None;
+                    form.busy = true;
+                    self.deploy(new, window, cx);
+                }
+            },
         }
         cx.notify();
+    }
+
+    fn deploy(&mut self, app: apps::App, window: &mut Window, cx: &mut Context<Self>) {
+        let task = cx.background_executor().spawn({
+            let app = app.clone();
+            async move { linux::wait(apps::deploy(app)) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    // The cluster may have stopped in the meantime.
+                    Ok(()) if this.is_cluster_ready() => {
+                        this.form = None;
+                        this.switch_view(View::Kubernetes, window, cx);
+                        this.show_deployed(app, cx);
+                    }
+                    Ok(()) => this.form = None,
+                    Err(error) => {
+                        if let Some(form) = &mut this.form {
+                            form.busy = false;
+                            form.error = Some((Field::Form, error.to_string()));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn create(&mut self, container: NewContainer, window: &mut Window, cx: &mut Context<Self>) {
@@ -388,6 +613,7 @@ impl State {
             Kind::Pull(image) => self.pull_dialog(form, image, cx),
             Kind::Import { name, path, size } => self.import_dialog(form, name, path, *size, cx),
             Kind::Run(run) => self.run_dialog(form, run, cx),
+            Kind::App(app) => self.app_dialog(form, app, cx),
         }
     }
 
@@ -457,30 +683,31 @@ impl State {
     }
 
     fn run_dialog(&self, form: &Form, run: &Run, cx: &Context<Self>) -> Div {
-        let p = self.palette();
-        let line = |label: &'static str, content: Div| {
-            row()
-                .items_start()
-                .gap_3()
-                .child(
-                    cell(72.)
-                        .line_height(px(34.))
-                        .text_color(rgb(p.muted))
-                        .child(label),
-                )
-                .child(content.flex_1().min_w_0().gap(px(6.)))
-        };
         let name = self.field(form, &run.name, strings::NAME, Field::Name);
+        let name = column().child(name).children(self.error(form, Field::Name));
         let content = column()
             .gap_4()
-            .child(line(
-                strings::NAME,
-                column().child(name).children(self.error(form, Field::Name)),
-            ))
-            .child(line(strings::PORTS, self.ports(form, run, cx)))
-            .child(line(strings::VARIABLES, self.variables(form, run, cx)))
-            .child(line(strings::FILES, self.files(form, run, cx)));
-        self.modal(strings::run(&run.label), 560., |sheet| {
+            .child(self.line(strings::NAME, name))
+            .child(self.line(strings::PORTS, self.ports(form, run, cx)))
+            .child(self.line(strings::VARIABLES, self.variables(form, &run.variables, cx)))
+            .child(self.line(strings::FILES, self.files(form, run, cx)));
+        let submit = button("submit", strings::RUN).icon(glyph(IconName::Play).size(px(14.)));
+        let heading = strings::run(&run.label);
+        let help = (strings::USE_COMPOSE, COMPOSE_DOCS);
+        self.long_dialog(form, heading, content, help, submit, cx)
+    }
+
+    /// A dialog with as many fields as needed, which scroll if they don't fit.
+    fn long_dialog(
+        &self,
+        form: &Form,
+        heading: String,
+        content: Div,
+        help: (&'static str, &'static str),
+        submit: Button,
+        cx: &Context<Self>,
+    ) -> Div {
+        self.modal(heading, 560., |sheet| {
             sheet
                 .gap_5()
                 .child(
@@ -496,9 +723,8 @@ impl State {
                 )
                 .children(self.error(form, Field::Form))
                 .child(
-                    self.foot(Some(strings::USE_COMPOSE), cx).child(
-                        button("submit", strings::RUN)
-                            .icon(glyph(IconName::Play).size(px(14.)))
+                    self.foot(Some(help), cx).child(
+                        submit
                             .primary()
                             .loading(form.busy)
                             .disabled(form.busy)
@@ -508,21 +734,146 @@ impl State {
         })
     }
 
-    fn ports(&self, form: &Form, run: &Run, cx: &Context<Self>) -> Div {
-        let p = self.palette();
-        let place = |text: &'static str| {
-            div()
-                .text_size(px(12.))
-                .text_color(rgb(p.muted))
-                .child(text)
+    /// What a field is called, and the field.
+    fn line(&self, label: &'static str, content: Div) -> Div {
+        row()
+            .items_start()
+            .gap_3()
+            .child(
+                cell(72.)
+                    .line_height(px(34.))
+                    .text_color(rgb(self.palette().muted))
+                    .child(label),
+            )
+            .child(content.flex_1().min_w_0().gap(px(6.)))
+    }
+
+    /// What the text of a field is about, at its end.
+    fn place(&self, text: &'static str) -> Div {
+        div()
+            .text_size(px(12.))
+            .text_color(rgb(self.palette().muted))
+            .child(text)
+    }
+
+    fn app_dialog(&self, form: &Form, app: &AppForm, cx: &Context<Self>) -> Div {
+        let field = |input, label, field| self.field(form, input, label, field);
+        let name = field(&app.name, strings::NAME, Field::Name).disabled(app.editing.is_some());
+        let name = column().child(name).children(self.error(form, Field::Name));
+        let port =
+            field(&app.port, strings::PORT, Field::Ports).suffix(self.place(strings::APP_LISTENS));
+        let port = column()
+            .child(port)
+            .children(self.error(form, Field::Ports));
+        let max = if app.keeps { 1 } else { MAX_COPIES };
+        let copies = row()
+            .gap_3()
+            .child(self.stepper(app.copies(), max, form.busy, Self::set_copies, cx))
+            .when(app.keeps, |d| d.child(self.place(strings::ONE_WRITER)));
+        let content = column()
+            .gap_4()
+            .child(self.line(strings::IMAGE, self.app_image(form, app, cx)))
+            .child(self.line(strings::NAME, name))
+            .child(self.line(strings::PORT, port))
+            .child(self.line(strings::VARIABLES, self.variables(form, &app.variables, cx)))
+            .child(self.line(strings::DATA, self.app_data(form, app, cx)))
+            .child(self.line(strings::COPIES, copies));
+        let (heading, submit) = match &app.editing {
+            Some(name) => (strings::edit(name), strings::SAVE),
+            None => (strings::DEPLOY_APP.into(), strings::DEPLOY),
         };
+        let submit = button("submit", submit);
+        let help = (strings::USE_KUBECTL, KUBECTL_DOCS);
+        self.long_dialog(form, heading, content, help, submit, cx)
+    }
+
+    fn app_image(&self, form: &Form, app: &AppForm, cx: &Context<Self>) -> Div {
+        let mut images: Vec<_> = self
+            .images
+            .iter()
+            .flat_map(|image| &image.tags)
+            .filter(|tag| *tag != K3S_IMAGE)
+            .cloned()
+            .collect();
+        images.sort();
+        let written = value(&app.image, cx);
+        let hint: String = if written.is_empty() {
+            strings::APP_IMAGE_HINT.into()
+        } else if images.contains(&with_tag(&written)) {
+            strings::LOCAL_IMAGE_HINT.into()
+        } else {
+            strings::downloads_from(registry(&written))
+        };
+        let state = cx.weak_entity();
+        let yours = (!images.is_empty()).then(|| {
+            icon_button(
+                "your-images",
+                strings::YOUR_IMAGES,
+                IconName::ChevronsUpDown,
+            )
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let menu = menu.min_w(px(240.)).max_h(px(280.)).scrollable(true);
+                images.iter().fold(menu, |menu, image| {
+                    let (state, image) = (state.clone(), image.clone());
+                    menu.item(
+                        PopupMenuItem::new(image.clone()).on_click(move |_, window, cx| {
+                            let _ = state.update(cx, |this, cx| {
+                                this.choose_image(image.clone(), window, cx);
+                            });
+                        }),
+                    )
+                })
+            })
+        });
+        let image = self
+            .field(form, &app.image, strings::IMAGE, Field::Image)
+            .suffix(row().children(yours));
+        column()
+            .child(image)
+            .child(self.note(form, Field::Image, hint))
+    }
+
+    fn app_data(&self, form: &Form, app: &AppForm, cx: &Context<Self>) -> Div {
+        let kind = |label: &'static str, keeps: bool| {
+            self.segment(
+                label,
+                app.keeps == keeps,
+                move |this, _| {
+                    if let Some(app) = this.form.as_mut().and_then(Form::app) {
+                        app.keeps = keeps;
+                    }
+                },
+                cx,
+            )
+        };
+        let kinds = row().child(
+            segments(self.palette())
+                .child(kind(strings::NO_DATA, false))
+                .child(kind(strings::KEEP_FOLDER, true)),
+        );
+        let folder = app.keeps.then(|| {
+            self.field(form, &app.folder, strings::KEPT_FOLDER, Field::Files)
+                .suffix(self.place(strings::IN_APP))
+        });
+        let hint = if app.keeps {
+            strings::KEEP_HINT
+        } else {
+            strings::NO_DATA_HINT
+        };
+        column()
+            .child(kinds)
+            .children(folder)
+            .child(self.note(form, Field::Files, hint))
+    }
+
+    fn ports(&self, form: &Form, run: &Run, cx: &Context<Self>) -> Div {
         let rows = run.ports.iter().enumerate().map(|(ix, (host, inner))| {
             let host = self
                 .field(form, host, strings::HOST_PORT, Field::Ports)
-                .suffix(place(strings::ON_PC));
+                .suffix(self.place(strings::ON_PC));
             let inner = self
                 .field(form, inner, strings::INNER_PORT, Field::Ports)
-                .suffix(place(strings::IN_CONTAINER));
+                .suffix(self.place(strings::IN_CONTAINER));
             let remove = icon_button(
                 ("remove-port", ix),
                 strings::REMOVE_PORT,
@@ -555,49 +906,44 @@ impl State {
             )
     }
 
-    fn variables(&self, form: &Form, run: &Run, cx: &Context<Self>) -> Div {
+    fn variables(&self, form: &Form, list: &[Pair], cx: &Context<Self>) -> Div {
         let p = self.palette();
-        let rows = run
-            .variables
-            .iter()
-            .enumerate()
-            .map(|(ix, (name, content))| {
-                let name = self
-                    .field(form, name, strings::VARIABLE_NAME, Field::Variables)
-                    .font_family(MONO);
-                let content = self
-                    .field(form, content, strings::VARIABLE_VALUE, Field::Variables)
-                    .font_family(MONO);
-                let remove = icon_button(
-                    ("remove-variable", ix),
-                    strings::REMOVE_VARIABLE,
-                    glyph(IconName::X),
-                );
-                let equals = cell(16.).text_center().text_color(rgb(p.muted)).child("=");
-                self.pair(
-                    name,
-                    equals,
-                    content,
-                    remove.on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(run) = this.form.as_mut().and_then(Form::run) {
-                            run.variables.remove(ix);
-                        }
-                        cx.notify();
-                    })),
-                )
-            });
+        let rows = list.iter().enumerate().map(|(ix, (name, content))| {
+            let hidden = state::is_secret(&value(name, cx), &value(content, cx));
+            let name = self
+                .field(form, name, strings::VARIABLE_NAME, Field::Variables)
+                .font_family(MONO);
+            let content = self
+                .field(form, content, strings::VARIABLE_VALUE, Field::Variables)
+                .font_family(MONO)
+                .when(hidden, |d| d.mask_toggle());
+            let remove = icon_button(
+                ("remove-variable", ix),
+                strings::REMOVE_VARIABLE,
+                glyph(IconName::X),
+            );
+            let equals = cell(16.).text_center().text_color(rgb(p.muted)).child("=");
+            self.pair(
+                name,
+                equals,
+                content,
+                remove.on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(list) = this.form.as_mut().and_then(Form::variables) {
+                        list.remove(ix);
+                    }
+                    cx.notify();
+                })),
+            )
+        });
         column()
             .children(rows)
             .children(self.error(form, Field::Variables))
             .child(
                 self.add("add-variable", strings::ADD_VARIABLE)
                     .on_click(cx.listener(|this, _, window, cx| {
-                        let pair = (
-                            new_input("", strings::NAME_EXAMPLE, window, cx),
-                            new_input("", strings::VALUE_EXAMPLE, window, cx),
-                        );
-                        if let Some(run) = this.form.as_mut().and_then(Form::run) {
-                            run.variables.push(pair);
+                        let pair = variable_inputs("", "", window, cx);
+                        if let Some(list) = this.form.as_mut().and_then(Form::variables) {
+                            list.push(pair);
                         }
                         cx.notify();
                     })),
@@ -706,19 +1052,39 @@ impl State {
     }
 
     /// What is wrong with a field or, if nothing is, what to know about it.
-    fn note(&self, form: &Form, field: Field, hint: &'static str) -> Div {
-        self.error(form, field)
-            .unwrap_or_else(|| div().text_color(rgb(self.palette().muted)).child(hint))
+    fn note(&self, form: &Form, field: Field, hint: impl Into<SharedString>) -> Div {
+        self.error(form, field).unwrap_or_else(|| {
+            div()
+                .text_color(rgb(self.palette().muted))
+                .child(hint.into())
+        })
     }
 
-    /// The end of a dialog, which still needs its main button.
-    pub(super) fn foot(&self, note: Option<&'static str>, cx: &Context<Self>) -> Div {
+    /// The end of a dialog, which still needs its main button. `help` is what can do more than
+    /// the dialog, and the page about it.
+    pub(super) fn foot(
+        &self,
+        help: Option<(&'static str, &'static str)>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let p = self.palette();
+        let help = help.map(|(label, url)| {
+            row()
+                .flex_1()
+                .text_color(rgb(p.muted))
+                .child(strings::NEED_MORE)
+                .child(
+                    link(p, "help", label)
+                        .tooltip(tip(strings::open_url(url)))
+                        .on_click(move |_, _, cx| cx.open_url(url)),
+                )
+        });
         row()
             .flex_none()
             .justify_end()
             .gap_2()
             .mt(px(6.))
-            .children(note.map(|note| grow().text_color(rgb(self.palette().muted)).child(note)))
+            .children(help)
             .child(
                 button("cancel", strings::CANCEL)
                     .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),

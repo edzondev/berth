@@ -22,7 +22,7 @@ use crate::docker::{
 use crate::sandbox::{self, OwnAgent, Sandboxes};
 use crate::theme::{self, SERIES};
 use crate::transfer::{Progress, Transfer};
-use crate::ui::forms::Form;
+use crate::ui::{forms::Form, kubernetes::Apps};
 use crate::{linux, strings, timestamp, update};
 
 const LIMIT: usize = 5000;
@@ -35,6 +35,7 @@ pub const REFRESH_PERIOD: Duration = Duration::from_millis(480);
 pub enum View {
     #[default]
     Containers,
+    Kubernetes,
     Sandboxes,
     Images,
     Volumes,
@@ -48,7 +49,7 @@ impl View {
 
     /// Whether it shows what the engine has, with its search box.
     pub fn needs_engine(self) -> bool {
-        self == Self::Containers || self.is_disk()
+        matches!(self, Self::Containers | Self::Kubernetes) || self.is_disk()
     }
 }
 
@@ -390,7 +391,7 @@ pub struct State {
     pub docker: DockerState,
     pub has_previous: bool,
     pub view: View,
-    window_visible: bool,
+    pub window_visible: bool,
     pub images: Vec<ImageRow>,
     pub volumes: Vec<VolumeRow>,
     /// Bytes that clearing the build cache would free.
@@ -401,6 +402,12 @@ pub struct State {
     pub disk_job: Option<DiskJob>,
     pub transfer: Option<Moving>,
     pub cluster_job: Option<cluster::Job>,
+    /// Whether there is a cluster, on or off. The engine only says so while it is on.
+    pub has_cluster: bool,
+    pub apps: Apps,
+    /// The project and the containers to go back to after looking at the apps, which use the
+    /// same logs.
+    parked: (Option<String>, HashSet<String>),
     /// The image that just got to the cluster and needs a change in the user's manifest, until
     /// they close its notice.
     pub loaded: Option<String>,
@@ -475,6 +482,7 @@ impl State {
             this.window_visible = visibility.is_visible();
             this.update_stats_visibility();
             this.read_sandboxes(cx);
+            this.read_apps(cx);
         })
         .detach();
         cx.observe_window_activation(window, |this, window, cx| {
@@ -554,6 +562,9 @@ impl State {
             refused: HashMap::new(),
             changing_linux: None,
             cluster_job: None,
+            has_cluster: false,
+            apps: Apps::default(),
+            parked: Default::default(),
             loaded: None,
             notice: None,
             inspecting: None,
@@ -789,7 +800,7 @@ impl State {
                 })
         };
         self.disk_usage = match self.view {
-            View::Containers | View::Sandboxes | View::Settings => None,
+            View::Containers | View::Kubernetes | View::Sandboxes | View::Settings => None,
             View::Images => {
                 for (i, image) in self.images.iter().enumerate() {
                     if query.is_empty()
@@ -833,6 +844,7 @@ impl State {
         if self.view == view {
             return;
         }
+        self.swap_logs(view, cx);
         self.view = view;
         self.update_stats_visibility();
         self.query.clear();
@@ -843,7 +855,9 @@ impl State {
         let hint = match view {
             View::Images => strings::SEARCH_IMAGES,
             View::Volumes => strings::SEARCH_VOLUMES,
-            View::Containers | View::Sandboxes | View::Settings => strings::SEARCH_CONTAINERS,
+            View::Containers | View::Kubernetes | View::Sandboxes | View::Settings => {
+                strings::SEARCH_CONTAINERS
+            }
         };
         self.search.update(cx, |input, cx| {
             input.set_placeholder(hint, window, cx);
@@ -857,10 +871,29 @@ impl State {
             self.find_sandboxes(cx);
         }
         self.read_sandboxes(cx);
+        self.follow_app();
+        self.read_apps(cx);
         self.measure_disk(cx);
         self.refused.clear();
         self.list_distributions(cx);
         cx.notify();
+    }
+
+    /// Containers and apps take turns with the logs.
+    fn swap_logs(&mut self, view: View, cx: &mut Context<Self>) {
+        if view == View::Kubernetes {
+            let ids = self.selected.keys().cloned().collect();
+            self.parked = (self.project.take(), ids);
+            self.show_logs(HashSet::new());
+        } else if self.view == View::Kubernetes {
+            self.show_logs(HashSet::new());
+            self.view = view;
+            match std::mem::take(&mut self.parked) {
+                (Some(project), _) => self.select_project(&project, cx),
+                (None, ids) => self.show_logs(ids),
+            }
+        }
+        self.sync_inspection();
     }
 
     pub fn own_engine(&self) -> bool {
@@ -1101,6 +1134,9 @@ impl State {
             Some(Dialog::Delete(name)) if self.view == View::Sandboxes => {
                 self.run_sandbox(name, PendingAction::Removing, cx);
             }
+            Some(Dialog::Delete(name)) if self.view == View::Kubernetes => {
+                self.delete_app(&name, cx);
+            }
             Some(Dialog::Delete(id)) => self.clean_disk(Some(id), cx),
             Some(Dialog::Prune) => self.clean_disk(None, cx),
             Some(Dialog::ClearBuildCache) => {
@@ -1260,7 +1296,7 @@ impl State {
     }
 
     pub fn copy_logs(&mut self, cx: &mut Context<Self>) {
-        let text = self.logs.text(self.single().is_none());
+        let text = self.logs.text(!self.is_one_source());
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         let forget = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(2)).await;
@@ -1631,10 +1667,14 @@ impl State {
 
     /// The only container selected, if it was not picked as part of a project.
     pub fn single(&self) -> Option<&Container> {
-        let mut ids = self.selected.keys();
-        let id = ids.next()?;
-        (self.project.is_none() && ids.next().is_none())
+        let id = self.selected.keys().next()?;
+        self.is_one_source()
             .then(|| self.containers.iter().find(|c| c.id == *id))?
+    }
+
+    /// Whether all the logs are of the same container or copy, so its name is not needed.
+    pub fn is_one_source(&self) -> bool {
+        self.project.is_none() && self.selected.len() == 1
     }
 
     /// What the detail pane is about: a whole project, or the picked containers.
@@ -1663,7 +1703,7 @@ impl State {
         cx.notify();
     }
 
-    fn show_logs(&mut self, ids: HashSet<String>) {
+    pub fn show_logs(&mut self, ids: HashSet<String>) {
         let current: HashSet<String> = self.selected.keys().cloned().collect();
         for id in current.symmetric_difference(&ids) {
             self.toggle_logs(id);
@@ -1677,14 +1717,27 @@ impl State {
             if self.selected.is_empty() {
                 self.logs.paused = false;
             }
-        } else if let Some(item) = self.containers.iter().find(|c| c.id == id) {
+        } else if let Some(name) = self.source_name(id) {
             self.selected
                 .insert(id.into(), color_for(id, &self.selected));
             let _ = self.commands.try_send(Command::SubscribeLogs {
                 id: id.into(),
-                name: item.label().into(),
+                name,
+                pod: self.view == View::Kubernetes,
             });
         }
+    }
+
+    /// What to call a container or a copy of an app next to its logs, if it is still there.
+    fn source_name(&self, id: &str) -> Option<String> {
+        if self.view == View::Kubernetes {
+            let mut pods = self.app()?.pods.iter();
+            return pods
+                .find(|pod| pod.name == id)
+                .map(|pod| pod.suffix().into());
+        }
+        let mut containers = self.containers.iter();
+        containers.find(|c| c.id == id).map(|c| c.label().into())
     }
 
     fn accept_logs(&mut self, batch: Vec<LogEntry>) {
@@ -1747,6 +1800,7 @@ impl State {
                     self.cluster_job = None;
                     self.loaded = None;
                     self.opening = None;
+                    self.sync_cluster(cx);
                 } else if self.view.is_disk() {
                     self.refresh(cx);
                 }
@@ -1777,22 +1831,24 @@ impl State {
                     retain_dialog(&mut self.dialog, &items);
                 }
                 let ids: HashSet<_> = items.iter().map(|c| &c.id).collect();
+                let has_logs = self.view != View::Kubernetes;
                 let removed: Vec<_> = self
                     .selected
                     .keys()
-                    .filter(|id| !ids.contains(id))
+                    .filter(|id| has_logs && !ids.contains(id))
                     .cloned()
                     .collect();
                 for id in removed {
                     self.toggle_logs(&id);
                 }
-                if self.containers.is_empty() && !self.selected.is_empty() {
+                if has_logs && self.containers.is_empty() && !self.selected.is_empty() {
                     self.logs.clear();
                     for c in &items {
                         if self.selected.contains_key(&c.id) {
                             let _ = self.commands.try_send(Command::SubscribeLogs {
                                 id: c.id.clone(),
                                 name: c.label().into(),
+                                pod: false,
                             });
                         }
                     }
@@ -1812,6 +1868,8 @@ impl State {
                     .map(|c| c.id.clone())
                     .collect();
                 self.containers = items;
+                self.has_cluster = self.cluster().is_some();
+                self.sync_cluster(cx);
                 for id in joined {
                     self.toggle_logs(&id);
                 }
@@ -1915,7 +1973,9 @@ impl State {
                 {
                     self.error = Some(message);
                 }
+                self.sync_cluster(cx);
             }
+            Event::Forwarded(app, port) => self.finish_opening(&app, port, cx),
             Event::ActionError(id, message) => {
                 if let Some(action) = self.pending_actions.remove(&id) {
                     self.failures.insert(id, (action, message));

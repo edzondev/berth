@@ -95,5 +95,7 @@ pub const LINUX_BUILDX_SHA: &str = "903090816da68f8bc1a2ff5346dd163a5adacfce4548
 /// Kubernetes in a container. The digest is the one that Berth was tested with.
 pub const K3S_IMAGE: &str = "rancher/k3s:v1.37.4-k3s1";
 pub const K3S_DIGEST: &str = "sha256:fdee30361cdd856a419307bf058cc6e78b9e1b0ba5ff885daee203e79e787ada";
+pub const KUBECTL_DOCS: &str = "https://kubernetes.io/docs/reference/kubectl/";
+pub const COMPOSE_DOCS: &str = "https://docs.docker.com/compose/";
 pub const KUBECTL_URL: &str = "https://dl.k8s.io/release/v1.38.0/bin/windows/amd64/kubectl.exe";
 pub const KUBECTL_SHA: &str = "c3e0e4e867cb37aa0e84cb40d7a371701381d9d456798d5fa723dc3b440fbd63";
