@@ -17,9 +17,12 @@ English version: [README.md](README.md)
 - Llega desde cualquier contenedor a los servidores que corren en Windows con `host.docker.internal`.
 - Agrupa los contenedores por proyecto Compose e inicia, detén o reinicia todo el grupo.
 - Inicia, detén, reinicia o elimina contenedores. Abre puertos en el navegador o lanza una shell externa.
-- Sigue los logs de un proyecto entero o combina contenedores con Ctrl+clic. Pausa la vista y filtra por texto o nivel.
+- Descarga una imagen y mira su progreso. Ejecútala con nombre, puertos, variables y una carpeta o un volumen.
+- Sigue los logs de un proyecto entero o combina contenedores con Ctrl+clic. Pausa la vista, filtra por texto o nivel y copia lo que ves.
 - Consulta CPU, RAM, puertos, variables de entorno y montajes de cada contenedor.
 - Revisa cuánto espacio ocupan las imágenes y los volúmenes y elimina los que ya no usas.
+- Exporta un volumen a un archivo e impórtalo como uno nuevo.
+- Enciende un clúster pequeño de Kubernetes para probar tu app antes de desplegarla, y usa en él tus imágenes locales.
 - Borra la caché de build y devuelve a Windows el espacio liberado.
 - Abre Claude Code, Codex, Copilot, Cursor, Devin, Grok, Kiro u OpenCode en una carpeta dentro de un [Docker Sandbox](https://docs.docker.com/ai/sandboxes/), una máquina virtual propia. Añade tus propios agentes, o los mismos con otro modelo.
 - Elige tema oscuro o claro.
@@ -69,7 +72,10 @@ cargo build --release --locked
 - Los contenedores pueden usar los discos fijos conectados al arrancar el motor. Para memorias USB y unidades de red, copia antes los archivos.
 - `host.docker.internal` llega a los servidores que escuchan en todas las interfaces (`0.0.0.0`), no solo en `127.0.0.1`, y el firewall de Windows tiene que permitirlo. Necesita el modo de red predeterminado de WSL (NAT).
 - El motor guarda hasta 20 GB de caché de build y los últimos 30 MB de logs de cada contenedor nuevo. Para cambiarlo, edita `/etc/docker/daemon.json` en `berth-engine`. Berth nunca reemplaza ese archivo.
+- Berth actualiza Docker desde **Settings**, en **Updates**, con su motor encendido. El motor recibe los paquetes de su versión de Alpine Linux. `docker.exe`, Compose y Buildx reciben las versiones que trae tu Berth. Actualizar el motor para los contenedores; tus imágenes y volúmenes se quedan.
 - **Settings** muestra el espacio que Docker ocupa en tu PC y cuánto está vacío. Recuperarlo necesita WSL 3.0 o posterior. Para actualizar WSL, ejecuta `wsl --update`.
+- Kubernetes es un solo nodo de [k3s](https://k3s.io) que se enciende en **Settings**. Funciona con el motor propio de Berth y queda apagado al reiniciar el motor. En reposo añade unos 800 MB de memoria, y nada cuando está apagado. Berth añade un contexto `berth` para `kubectl` y nunca cambia el actual: usa `kubectl --context berth`. Antes copia tu configuración en `config.before-berth`. Descarga `kubectl` solo si no lo tienes. Uno muy antiguo puede no entenderse con el clúster, que es Kubernetes 1.37.
+- Para usar una imagen local en el clúster, pulsa **Use in Kubernetes** en **Images**, y otra vez después de cada build. Si su etiqueta es `latest`, añade `imagePullPolicy: Never` a tu manifiesto. Para abrir tu app, usa `kubectl --context berth port-forward`: no hay Ingress ni LoadBalancer.
 - Los sandboxes necesitan Windows 11, una cuenta de Docker y `sbx` 0.55.2 o posterior, el programa de Docker, que Berth no instala. La página **Sandboxes** muestra los comandos. No usan el motor de Berth.
 - La mayoría de los agentes te piden iniciar sesión la primera vez. Copilot necesita un token de GitHub antes de abrirlo: `sbx secret set github --command 'gh auth token'`. OpenCode necesita una clave de tu proveedor de modelos: pulsa **Add API key** en la misma página. `sbx` la pide en una terminal y la guarda en Windows. Grok no viene con `sbx`, que lo descarga de Docker Hub la primera vez y puede pedirte que apruebes sus permisos.
 - Tus propios agentes van en `%LOCALAPPDATA%\Berth\agents.txt`, uno por línea: un nombre, `=` y lo que va después de `sbx run`. **Add your own** abre el archivo, que explica el resto. Cada línea tiene su propio sandbox en cada carpeta. Elegir un modelo es experimental en `sbx`, y Berth no lo activa por ti.
@@ -79,6 +85,7 @@ cargo build --release --locked
 ## Desinstalar
 
 - Si usas `docker` desde otra distribución de WSL, desactívalo en **Settings**.
+- Si usaste Kubernetes, pulsa **Delete cluster** en **Settings**. También quita el contexto `berth` de `kubectl`.
 - Ejecuta `wsl --unregister berth-engine`. **Esto borra las imágenes, los contenedores y los volúmenes del motor de Berth.**
 - Quita `%LOCALAPPDATA%\Berth\bin` del `PATH` de usuario.
 - Borra la carpeta `%LOCALAPPDATA%\Berth` y el archivo `berth.exe`.

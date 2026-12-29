@@ -1,3 +1,5 @@
+pub mod forms;
+
 use std::{path::PathBuf, time::Duration};
 
 use gpui_kit::{
@@ -17,15 +19,18 @@ use gpui_kit::{
 };
 
 use crate::{
-    bridge::DiskSpace,
+    bridge::{DiskSpace, Tool},
+    cluster::Job,
     consts::{STANDALONE, WORTH_SHRINKING},
     docker::{Container, GroupAction, Level},
     sandbox::{AGENTS, Sandbox, Sandboxes},
     state::{
-        self, Dialog, DiskJob, LOG_ROW, PAUSE_LIMIT, PendingAction, Sbx, State, UpdateState, View,
+        self, Dialog, DiskJob, DockerState, LOG_ROW, Moving, PAUSE_LIMIT, PendingAction, Sbx,
+        State, UpdateState, View,
     },
     strings,
     theme::{MONO, Palette, REM, SANS, palette},
+    transfer::Transfer,
 };
 
 const SIDEBAR: f32 = 188.;
@@ -46,8 +51,8 @@ struct ListDrag;
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
-        Bot, CircleStop, Container, Download, Eraser, KeyRound, Layers, Pencil, Plus, Power,
-        Terminal, TextWrap, Trash, X
+        Bot, CircleStop, Container, Download, Eraser, KeyRound, Layers, Package, Pencil, Plus,
+        Power, Terminal, TextWrap, Trash, Upload, X
     ]
 );
 
@@ -69,6 +74,11 @@ fn glyph(icon: IconName) -> Icon {
         glyph = glyph.data(&svg);
     }
     glyph
+}
+
+/// The logo of Kubernetes, which the set of icons does not have.
+fn ship_wheel() -> Icon {
+    Icon::default().data(include_bytes!("../assets/ship-wheel.svg"))
 }
 
 fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
@@ -214,11 +224,31 @@ fn section(heading: &'static str) -> Div {
     column().flex_none().gap(px(14.)).child(subtitle(heading))
 }
 
+/// A section that says what it is for.
+fn explained(p: &Palette, heading: &'static str, hint: &'static str) -> Div {
+    let heading = column()
+        .child(subtitle(heading))
+        .child(div().text_color(rgb(p.muted)).child(hint));
+    column().flex_none().gap(px(14.)).child(heading)
+}
+
 fn panel(p: &Palette) -> Div {
     column()
         .rounded(px(12.))
         .border_1()
         .border_color(rgb(p.line))
+}
+
+/// A line under the first one of a panel, for a switch or a button.
+fn option(p: &Palette, text: &'static str) -> Div {
+    row()
+        .min_h(px(48.))
+        .gap(px(14.))
+        .pl(px(14.))
+        .pr(px(12.))
+        .border_t_1()
+        .border_color(rgb(p.line))
+        .child(grow().child(text))
 }
 
 /// A square for an icon, which is lit while what it stands for is on.
@@ -326,7 +356,8 @@ impl State {
         let p = self.palette();
         let active = self.view == view;
         let news = view == View::Settings
-            && matches!(self.updater, UpdateState::Minor(_) | UpdateState::Ready(_));
+            && (matches!(self.updater, UpdateState::Minor(_) | UpdateState::Ready(_))
+                || self.docker.is_outdated());
         pressable(row().id(label), p)
             .aria_label(label)
             .aria_selected(active)
@@ -437,12 +468,13 @@ impl State {
             (true, false) if self.connection == Err(strings::SHRINKING) => {
                 (Slot::Busy, strings::ENGINE_IS_OFF)
             }
+            (true, false) if self.updating_docker() => (Slot::Busy, strings::UPDATING),
             (true, false) => (Slot::Busy, strings::STARTING),
             (false, true) => (Slot::Running, strings::ENGINE_ON),
             (false, false) => (Slot::Empty, strings::ENGINE_IS_OFF),
         };
         let detail = match (self.connection, &self.distro) {
-            (Err(reason), _) if reason != strings::ENGINE_OFF => reason,
+            (Err(reason), _) if reason != strings::ENGINE_OFF && !self.updating_docker() => reason,
             (_, Some(distro)) => distro.as_str(),
             (Ok(text) | Err(text), None) => text,
         }
@@ -480,7 +512,7 @@ impl State {
                 d.child(
                     icon_button("engine-power", action, glyph(IconName::Power))
                         .loading(self.engine_busy)
-                        .disabled(self.engine_busy)
+                        .disabled(self.engine_busy || self.is_occupied())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if online && state::running(&this.containers) > 0 {
                                 this.ask(Dialog::StopEngine, cx);
@@ -511,18 +543,44 @@ impl State {
                         .child(text.chars().take(180).collect::<String>()),
                 )
         };
+        let dismiss = |clear: fn(&mut Self)| {
+            icon_button("dismiss", strings::DISMISS, glyph(IconName::X)).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    clear(this);
+                    cx.notify();
+                },
+            ))
+        };
         if let Some(error) = &self.error {
-            return Some(strip(error, p.red_bg, p.red).child(
-                icon_button("dismiss", strings::DISMISS, glyph(IconName::X)).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.error = None;
-                        cx.notify();
-                    },
-                )),
-            ));
+            let strip = strip(error, p.red_bg, p.red);
+            return Some(strip.child(dismiss(|this| this.error = None)));
         }
-        let (notice, _) = self.notice.as_ref()?;
-        Some(strip(notice, p.selected, p.text))
+        if let Some((notice, _)) = &self.notice {
+            return Some(strip(notice, p.selected, p.text));
+        }
+        let text = strings::loaded_latest(self.loaded.as_ref()?);
+        Some(
+            strip(&text, p.selected, p.text)
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(MONO)
+                        .text_size(px(12.))
+                        .child(strings::PULL_POLICY),
+                )
+                .child(self.copy_button(strings::PULL_POLICY, cx))
+                .child(dismiss(|this| this.loaded = None)),
+        )
+    }
+
+    fn copy_button(&self, text: &'static str, cx: &Context<Self>) -> Button {
+        icon_button(text, strings::COPY, IconName::Copy).on_click(cx.listener(
+            move |this, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
+                this.show_notice(strings::COPIED.into(), cx);
+                cx.notify();
+            },
+        ))
     }
 
     fn find(&self, input: &Entity<InputState>) -> Input {
@@ -621,7 +679,7 @@ impl State {
             (strings::INSTALL_ENGINE, strings::INSTALL_HINT)
         } else if self.distro.is_some() {
             let heading = match self.connection {
-                Err(strings::SHRINKING) => strings::SHRINKING,
+                Err(text @ (strings::SHRINKING | strings::UPDATING_DOCKER)) => text,
                 _ if self.engine_busy => strings::STARTING_ENGINE,
                 Ok(text) | Err(text) => text,
             };
@@ -1402,6 +1460,7 @@ impl State {
                                 cx.notify();
                             })),
                     )
+                    .child(self.copy_logs_button(cx))
                     .child(tool("pause", label, Icon::new(icon)).on_click(cx.listener(
                         |this, _, _, cx| {
                             this.logs.toggle_pause();
@@ -1427,6 +1486,47 @@ impl State {
                         .child(strings::paused(self.logs.waiting(), PAUSE_LIMIT)),
                 )
             })
+    }
+
+    fn copy_logs_button(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette();
+        let icon = if self.copied.is_some() {
+            Icon::new(IconName::Check).text_color(rgb(p.blue))
+        } else {
+            Icon::new(IconName::Copy)
+        };
+        div()
+            .relative()
+            .flex_none()
+            .child(
+                Button::new("copy-logs")
+                    .secondary()
+                    .size(px(32.))
+                    .px_0()
+                    .accessibility_label(strings::COPY_LOGS)
+                    .tooltip(strings::COPY_LOGS)
+                    .icon(icon.size(px(14.)))
+                    .disabled(self.logs.len() == 0)
+                    .on_click(cx.listener(|this, _, _, cx| this.copy_logs(cx))),
+            )
+            .children(self.copied.as_ref().map(|(lines, _)| {
+                // Above the log lines, which are drawn later.
+                deferred(
+                    div()
+                        .absolute()
+                        .top(px(38.))
+                        .right_0()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(p.edge))
+                        .bg(rgb(p.raise))
+                        .text_size(px(12.))
+                        .whitespace_nowrap()
+                        .child(strings::copied(*lines)),
+                )
+            }))
     }
 
     fn log_list(&self, cx: &Context<Self>) -> Div {
@@ -1686,11 +1786,99 @@ impl State {
             div().w(relative(0.42)).min_w_0().pl_5().pr_2(),
             grow().pr_2(),
             cell(100.).text_right(),
-            cell(60.).flex().justify_center(),
+            cell(100.).flex().justify_end().gap(px(2.)).pr_2(),
         ]
     }
 
-    fn disk_row(&self, index: usize, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+    /// What is on its way to or from the list on screen.
+    fn moving(&self) -> Option<&Moving> {
+        // While its dialog is open, Docker is still looking for the image.
+        self.transfer.as_ref().filter(|moving| {
+            let image = matches!(moving.job, Transfer::Pull(_) | Transfer::Load(_));
+            self.form.is_none() && image == (self.view == View::Images)
+        })
+    }
+
+    fn is_moving(&self, index: usize) -> bool {
+        self.moving().is_some_and(|moving| {
+            let name = moving.job.name();
+            if self.view == View::Images {
+                let image = self.images.get(index);
+                image.is_some_and(|image| image.tags.iter().any(|tag| tag == name))
+            } else {
+                self.volumes.get(index).is_some_and(|v| v.name == name)
+            }
+        })
+    }
+
+    /// The row of something that is on its way, in place of its own.
+    fn moving_row(&self, moving: &Moving, cx: &Context<Self>) -> Stateful<Div> {
+        let p = self.palette();
+        let progress = moving.progress;
+        let doing = match moving.job {
+            _ if moving.cancelling => strings::CANCELLING,
+            Transfer::Pull(_) if progress.is_full() => strings::UNPACKING,
+            Transfer::Pull(_) => strings::DOWNLOADING,
+            Transfer::Load(_) => strings::LOADING_IMAGE,
+            Transfer::Export { .. } => strings::EXPORTING,
+            Transfer::Import { .. } => strings::IMPORTING,
+        };
+        // It never leaves Linux, which does not say how far it is.
+        let measured = !matches!(moving.job, Transfer::Load(_));
+        let [name, user, size, action] = Self::disk_columns();
+        row()
+            .id("moving")
+            .h(px(48.))
+            .w_full()
+            .flex_none()
+            .border_b_1()
+            .border_color(rgb(p.line))
+            .child(
+                name.child(
+                    row().gap(px(11.)).child(slot(p, Slot::Busy, 10.)).child(
+                        grow()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(moving.job.name().to_owned()),
+                    ),
+                ),
+            )
+            .child(
+                user.child(
+                    row()
+                        .gap_3()
+                        .pr_4()
+                        .child(div().flex_none().child(doing))
+                        .when(measured, |d| {
+                            d.child(
+                                grow()
+                                    .h(px(6.))
+                                    .rounded(px(3.))
+                                    .overflow_hidden()
+                                    .bg(rgb(p.edge))
+                                    .child(
+                                        div().h_full().w(relative(progress.share)).bg(rgb(p.blue)),
+                                    ),
+                            )
+                        }),
+                ),
+            )
+            .child(size.when(measured, |d| {
+                d.child(strings::size_of(progress.done, progress.total))
+            }))
+            .child(
+                action.child(
+                    icon_button("cancel-transfer", strings::CANCEL, glyph(IconName::X))
+                        .disabled(moving.cancelling)
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_transfer(cx))),
+                ),
+            )
+    }
+
+    fn disk_row(&self, index: usize, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        if let Some(moving) = self.moving().filter(|_| self.is_moving(index)) {
+            return Some(self.moving_row(moving, cx));
+        }
         let p = self.palette();
         let item = self.disk_row_data(index)?;
         let id = item.id.to_owned();
@@ -1707,6 +1895,36 @@ impl State {
         }
         .to_owned();
         let label = SharedString::from(item.label);
+        let main = if self.view == View::Images {
+            let id = id.clone();
+            Some(
+                icon_button("run", strings::run(&label), IconName::Play)
+                    .disabled(self.engine_busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_run(&id, window, cx);
+                    })),
+            )
+        } else if self.distro.is_some() {
+            let id = id.clone();
+            Some(
+                icon_button("export", strings::export(&label), glyph(IconName::Download))
+                    .disabled(self.engine_busy || self.transfer.is_some())
+                    .on_click(cx.listener(move |this, _, _, cx| this.export(id.clone(), cx))),
+            )
+        } else {
+            // Berth can only read the files of an engine that runs in WSL.
+            None
+        };
+        let image = self
+            .images
+            .get(index)
+            .filter(|_| self.view == View::Images && self.is_cluster_ready());
+        let load = image.and_then(|image| image.tags.first()).map(|tag| {
+            let job = Transfer::Load(tag.clone());
+            icon_button("load", strings::use_in_kubernetes(tag), ship_wheel())
+                .disabled(self.engine_busy || self.transfer.is_some())
+                .on_click(cx.listener(move |this, _, _, cx| this.start_transfer(job.clone(), cx)))
+        });
         let [name, user, size, action] = Self::disk_columns();
         Some(
             row()
@@ -1739,21 +1957,31 @@ impl State {
                     ),
                 )
                 .child(size.child(size_label(item.size)))
-                .child(action.when(!item.in_use, |d| {
-                    d.child(if removing {
-                        Spinner::new()
-                            .small()
-                            .color(rgb(p.red).into())
-                            .into_any_element()
-                    } else {
-                        icon_button("delete", strings::delete(&label), glyph(IconName::Trash))
-                            .disabled(self.engine_busy || self.disk_job.is_some())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.ask(Dialog::Delete(id.clone()), cx);
-                            }))
-                            .into_any_element()
-                    })
-                })),
+                .child(
+                    action
+                        .when(!item.in_use, |d| {
+                            d.child(if removing {
+                                cell(28.)
+                                    .flex()
+                                    .justify_center()
+                                    .child(Spinner::new().small().color(rgb(p.red).into()))
+                                    .into_any_element()
+                            } else {
+                                icon_button(
+                                    "delete",
+                                    strings::delete(&label),
+                                    glyph(IconName::Trash),
+                                )
+                                .disabled(self.engine_busy || self.disk_job.is_some())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.ask(Dialog::Delete(id.clone()), cx);
+                                }))
+                                .into_any_element()
+                            })
+                        })
+                        .children(load.filter(|_| !removing))
+                        .children(main.filter(|_| !removing)),
+                ),
         )
     }
 
@@ -1800,10 +2028,30 @@ impl State {
                     .icon(glyph(IconName::Trash).size(px(14.)))
                     .loading(pruning)
                     .disabled(
-                        self.engine_busy || self.disk_job.is_some() || self.prunable().is_empty(),
+                        self.engine_busy
+                            || self.disk_job.is_some()
+                            || self.transfer.is_some()
+                            || self.prunable().is_empty(),
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.ask(Dialog::Prune, cx))),
-            );
+            )
+            .when(images, |d| {
+                d.child(
+                    button("pull", strings::PULL_IMAGE)
+                        .icon(glyph(IconName::Download).size(px(14.)))
+                        .primary()
+                        .disabled(self.engine_busy || self.transfer.is_some())
+                        .on_click(cx.listener(|this, _, window, cx| this.open_pull(window, cx))),
+                )
+            })
+            .when(!images && self.distro.is_some(), |d| {
+                d.child(
+                    button("import", strings::IMPORT)
+                        .icon(glyph(IconName::Upload).size(px(14.)))
+                        .disabled(self.engine_busy || self.transfer.is_some())
+                        .on_click(cx.listener(|this, _, window, cx| this.open_import(window, cx))),
+                )
+            });
         let tools = row()
             .flex_none()
             .gap_6()
@@ -1878,6 +2126,12 @@ impl State {
             .child(header)
             .child(tools)
             .child(columns)
+            // What is new has no row in the list yet.
+            .children(
+                self.moving()
+                    .filter(|_| !self.disk_indices.iter().any(|&i| self.is_moving(i)))
+                    .map(|moving| self.moving_row(moving, cx)),
+            )
             .child(div().flex_1().min_h_0().child(list))
     }
 
@@ -1933,15 +2187,7 @@ impl State {
                                 .child(command),
                         ),
                     )
-                    .child(
-                        icon_button(command, strings::COPY, IconName::Copy).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(command.into()));
-                                this.show_notice(strings::COPIED.into(), cx);
-                                cx.notify();
-                            },
-                        )),
-                    )
+                    .child(self.copy_button(command, cx))
             }))
             .child(
                 row().child(
@@ -2222,6 +2468,7 @@ impl State {
         let content = column()
             .child(section(strings::APPEARANCE).child(themes))
             .children(self.linux_section(cx))
+            .children(self.own_engine().then(|| self.cluster_section(cx)))
             .children(
                 self.own_engine()
                     .then(|| section(strings::DISK_SPACE).child(self.disk_panel(cx))),
@@ -2302,14 +2549,8 @@ impl State {
         }
         let p = self.palette();
         let rows = self.distributions.iter().enumerate();
-        let heading = column()
-            .child(subtitle(strings::LINUX))
-            .child(div().text_color(rgb(p.muted)).child(strings::LINUX_HINT));
         Some(
-            column()
-                .flex_none()
-                .gap(px(14.))
-                .child(heading)
+            explained(p, strings::LINUX, strings::LINUX_HINT)
                 .child(panel(p).children(rows.map(|(i, name)| self.linux_row(i, name, cx)))),
         )
     }
@@ -2360,6 +2601,94 @@ impl State {
                         })),
                 )
             })
+    }
+
+    fn cluster_section(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette();
+        let cluster = self.cluster();
+        let running = cluster.is_some_and(|c| c.running);
+        let pending = cluster.and_then(|c| self.pending_actions.get(&c.id).copied());
+        let busy = self.cluster_job.is_some() || pending.is_some();
+        let on = match (self.cluster_job, pending) {
+            (Some(job), _) => job == Job::Start,
+            (None, Some(action)) => {
+                matches!(action, PendingAction::Starting | PendingAction::Restarting)
+            }
+            (None, None) => running,
+        };
+        let kind = match cluster {
+            _ if busy => Some(Slot::Busy),
+            _ if running => Some(Slot::Running),
+            cluster => cluster.map(|_| Slot::Empty),
+        };
+        let blocked = self.engine_busy || self.is_occupied() || pending.is_some();
+        let power = row()
+            .min_h(px(68.))
+            .gap(px(14.))
+            .pl(px(14.))
+            .pr(px(12.))
+            .py_2()
+            .child(
+                tile(p, on, ship_wheel().size(px(20.))).children(kind.map(|kind| badge(p, kind))),
+            )
+            .child(about(
+                p,
+                strings::KUBERNETES_VERSION,
+                self.cluster_note().to_owned(),
+            ))
+            .child(
+                Switch::new("kubernetes")
+                    .checked(on)
+                    .disabled(blocked || self.connection.is_err())
+                    .accessibility_label(strings::KUBERNETES)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_cluster(cx))),
+            );
+        let command = option(p, strings::TRY_CLUSTER)
+            .child(
+                div()
+                    .font_family(MONO)
+                    .text_size(px(12.))
+                    .text_color(rgb(p.muted))
+                    .child(strings::CLUSTER_COMMAND),
+            )
+            .child(self.copy_button(strings::CLUSTER_COMMAND, cx));
+        let delete = option(p, strings::START_OVER).child(
+            button("delete-cluster", strings::DELETE_CLUSTER)
+                .icon(glyph(IconName::Trash).size(px(14.)))
+                .disabled(blocked)
+                .on_click(cx.listener(|this, _, _, cx| this.ask(Dialog::DeleteCluster, cx))),
+        );
+        explained(p, strings::KUBERNETES, strings::KUBERNETES_HINT).child(
+            panel(p)
+                .child(power)
+                .when(running && !busy, |d| d.child(command))
+                .when(cluster.is_some(), |d| d.child(delete)),
+        )
+    }
+
+    fn cluster_note(&self) -> &str {
+        match self.cluster_job {
+            Some(Job::Start) if self.is_cluster_current() => return strings::STARTING,
+            Some(Job::Start) => return strings::CLUSTER_DOWNLOADING,
+            Some(Job::Delete) => return strings::doing(PendingAction::Removing),
+            None => {}
+        }
+        let Some(cluster) = self.cluster() else {
+            return if self.connection.is_ok() {
+                strings::CLUSTER_NONE
+            } else {
+                strings::CLUSTER_WAITING
+            };
+        };
+        if let Some(action) = self.pending_actions.get(&cluster.id) {
+            strings::doing(*action)
+        } else if let Some((_, message)) = self.failures.get(&cluster.id) {
+            message
+        } else if cluster.running {
+            strings::RUNNING
+        } else {
+            strings::CLUSTER_OFF
+        }
     }
 
     fn disk_panel(&self, cx: &Context<Self>) -> Div {
@@ -2419,6 +2748,7 @@ impl State {
                                 .disabled(
                                     self.engine_busy
                                         || self.disk_job.is_some()
+                                        || self.is_occupied()
                                         || self.connection.is_err(),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2445,16 +2775,6 @@ impl State {
             self.updater,
             UpdateState::Minor(_) | UpdateState::Ready(_) | UpdateState::Confirm(Some(_))
         );
-        let option = |text: &'static str| {
-            row()
-                .min_h(px(48.))
-                .gap(px(14.))
-                .pl(px(14.))
-                .pr(px(12.))
-                .border_t_1()
-                .border_color(rgb(p.line))
-                .child(grow().child(text))
-        };
         panel(p)
             .child(
                 row()
@@ -2469,8 +2789,9 @@ impl State {
                     .child(about(p, heading, note))
                     .child(self.update_button(cx)),
             )
+            .children(self.own_engine().then(|| self.docker_row(cx)))
             .child(
-                option(strings::AUTO_UPDATE).child(
+                option(p, strings::AUTO_UPDATE).child(
                     Switch::new("auto-update")
                         .checked(self.settings.auto_update)
                         .accessibility_label(strings::AUTO_UPDATE)
@@ -2479,7 +2800,7 @@ impl State {
             )
             .when(self.has_previous, |d| {
                 d.child(
-                    option(strings::PREVIOUS_VERSION).child(
+                    option(p, strings::PREVIOUS_VERSION).child(
                         button("restore", strings::RESTORE)
                             .icon(Icon::new(IconName::Undo2).size(px(14.)))
                             .disabled(!self.can_check_updates())
@@ -2490,6 +2811,87 @@ impl State {
                     ),
                 )
             })
+    }
+
+    fn updating_docker(&self) -> bool {
+        self.connection == Err(strings::UPDATING_DOCKER)
+    }
+
+    fn docker_row(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette();
+        let updating = self.updating_docker();
+        let found = self.docker.is_outdated();
+        let (heading, note) = self.docker_text();
+        row()
+            .min_h(px(68.))
+            .gap(px(14.))
+            .pl(px(14.))
+            .pr(px(12.))
+            .py_2()
+            .border_t_1()
+            .border_color(rgb(p.line))
+            .when(found, |d| d.bg(rgb(p.selected)))
+            .child(
+                tile(p, true, glyph(IconName::Container).size(px(20.)))
+                    .children(updating.then(|| badge(p, Slot::Busy))),
+            )
+            .child(about(p, heading, note))
+            .when(found, |d| {
+                d.child(
+                    button("update-docker", strings::UPDATE)
+                        .icon(glyph(IconName::Download).size(px(14.)))
+                        .primary()
+                        .disabled(
+                            self.engine_busy
+                                || self.disk_job.is_some()
+                                || self.is_occupied()
+                                || self.changing_linux.is_some()
+                                || self.connection.is_err(),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.ask(Dialog::UpdateDocker, cx);
+                        })),
+                )
+            })
+    }
+
+    fn docker_text(&self) -> (String, String) {
+        if self.updating_docker() {
+            return (
+                strings::UPDATING_DOCKER.into(),
+                strings::UPDATING_DOCKER_HINT.into(),
+            );
+        }
+        let now = |note: &str| (strings::DOCKER.to_owned(), note.to_owned());
+        match &self.docker {
+            DockerState::Idle => now(strings::DOCKER_HINT),
+            DockerState::Due => now(strings::DOCKER_WAITING),
+            DockerState::Checking => now(strings::CHECKING),
+            DockerState::Message(text) => now(text),
+            DockerState::Tools(tools) if !self.docker.is_outdated() => {
+                let parts = tools
+                    .iter()
+                    .filter(|tool| strings::DOCKER_PARTS.contains(&tool.name))
+                    .map(|tool| format!("{} {}", tool.name, tool.have))
+                    .collect::<Vec<_>>();
+                (strings::DOCKER_UP_TO_DATE.into(), parts.join(", "))
+            }
+            DockerState::Tools(_) => {
+                let effect = if self.docker.needs_restart() {
+                    strings::DOCKER_STOPS
+                } else {
+                    strings::DOCKER_KEEPS_RUNNING
+                };
+                let engine = |tool: &&Tool| tool.name == strings::DOCKER_ENGINE;
+                match self.docker.outdated().find(engine) {
+                    Some(tool) => (
+                        strings::docker_ready(&tool.new),
+                        strings::you_have(&tool.have, effect),
+                    ),
+                    None => (strings::DOCKER_READY.into(), effect.into()),
+                }
+            }
+        }
     }
 
     fn update_text(&self) -> (String, String) {
@@ -2529,7 +2931,8 @@ impl State {
             .icon(glyph(icon).size(px(14.)))
             .when(primary, |b| b.primary())
             .loading(busy)
-            .disabled(busy)
+            // Installing restarts Berth, which would cut off what is on its way.
+            .disabled(busy || primary && self.is_occupied())
             .on_click(cx.listener(move |this, _, _, cx| {
                 if primary {
                     this.confirm_update(cx);
@@ -2542,24 +2945,24 @@ impl State {
     // Dialogs
 
     fn dialog(&self, cx: &Context<Self>) -> Option<Div> {
+        if let Some(form) = &self.form {
+            return Some(self.form_dialog(form, cx));
+        }
         if !self.is_asking() {
             return None;
         }
         let p = self.palette();
+        let mut detail = None;
         let images = self.view == View::Images;
-        let disk_item = |item: DiskRow| {
+        let line = |label: String, value: String| {
             row()
                 .flex_none()
                 .gap_4()
                 .py(px(5.))
-                .child(grow().truncate().child(item.label))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(rgb(p.muted))
-                        .child(size_label(item.size)),
-                )
+                .child(grow().truncate().child(label))
+                .child(div().flex_none().text_color(rgb(p.muted)).child(value))
         };
+        let disk_item = |item: DiskRow| line(item.label, size_label(item.size));
         let sandbox_item = |item: &Sandbox| {
             let (agent, logo) = item.agent(self.own_agents.as_deref().unwrap_or_default());
             row()
@@ -2587,6 +2990,22 @@ impl State {
                 strings::SHRINK_WARNING,
                 strings::SHRINK.into(),
             ),
+            Some(Dialog::UpdateDocker) => {
+                items = self
+                    .docker
+                    .outdated()
+                    .map(|tool| line(tool.name.into(), strings::change(&tool.have, &tool.new)))
+                    .collect();
+                (
+                    strings::UPDATE_DOCKER_ASK.into(),
+                    if self.docker.needs_restart() {
+                        strings::UPDATE_DOCKER_WARNING
+                    } else {
+                        strings::DOCKER_KEEPS_RUNNING
+                    },
+                    strings::UPDATE.into(),
+                )
+            }
             Some(Dialog::ClearBuildCache) => (
                 strings::CLEAR_CACHE_ASK.into(),
                 strings::CLEAR_CACHE_HINT,
@@ -2654,64 +3073,91 @@ impl State {
                     strings::delete_count(items.len()),
                 )
             }
+            Some(Dialog::Export(volume)) => {
+                detail = Some(strings::export_stops(&self.volume_users(volume)));
+                (
+                    strings::export_ask(volume),
+                    "",
+                    strings::EXPORT_STOPS.into(),
+                )
+            }
+            Some(Dialog::StartCluster) => (
+                strings::START_CLUSTER_ASK.into(),
+                strings::START_CLUSTER_HINT,
+                strings::START_CLUSTER.into(),
+            ),
+            Some(Dialog::DeleteCluster) => (
+                strings::DELETE_CLUSTER_ASK.into(),
+                strings::DELETE_CLUSTER_HINT,
+                strings::DELETE_CLUSTER.into(),
+            ),
         };
         let danger = !matches!(
             self.dialog,
-            Some(Dialog::StopSandboxes | Dialog::ShrinkDisk)
+            Some(
+                Dialog::StopSandboxes
+                    | Dialog::ShrinkDisk
+                    | Dialog::UpdateDocker
+                    | Dialog::StartCluster
+                    | Dialog::Export(_)
+            )
         );
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_5()
-                .bg(rgba(p.shade))
-                .occlude()
+        let text = detail.unwrap_or_else(|| text.to_owned());
+        Some(self.modal(heading, 440., |sheet| {
+            sheet
+                .child(div().text_color(rgb(p.muted)).child(text))
+                .when(!items.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .id("dialog-items")
+                            .max_h(px(220.))
+                            .overflow_y_scroll()
+                            .rounded_md()
+                            .bg(rgb(p.raise))
+                            .child(column().px_3().py(px(6.)).children(items)),
+                    )
+                })
                 .child(
-                    column()
-                        .id("dialog")
-                        .role(Role::AlertDialog)
-                        .aria_label(heading.clone())
-                        .w(px(440.))
-                        .gap(px(14.))
-                        .p(px(22.))
-                        .rounded(px(10.))
-                        .bg(rgb(p.panel))
-                        .border_1()
-                        .border_color(rgb(p.edge))
-                        .child(title(heading))
-                        .child(div().text_color(rgb(p.muted)).child(text))
-                        .when(!items.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .id("dialog-items")
-                                    .max_h(px(220.))
-                                    .overflow_y_scroll()
-                                    .rounded_md()
-                                    .bg(rgb(p.raise))
-                                    .child(column().px_3().py(px(6.)).children(items)),
-                            )
-                        })
-                        .child(
-                            row()
-                                .justify_end()
-                                .gap_2()
-                                .mt(px(6.))
-                                .child(
-                                    button("cancel", strings::CANCEL)
-                                        .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-                                )
-                                .child(
-                                    button("confirm", confirm)
-                                        .map(|b| if danger { b.danger() } else { b.primary() })
-                                        .on_click(cx.listener(|this, _, _, cx| this.confirm(cx))),
-                                ),
-                        )
-                        .focus_trap("dialog-trap", &self.dialog_focus),
-                ),
-        )
+                    self.foot(None, cx).child(
+                        button("confirm", confirm)
+                            .map(|b| if danger { b.danger() } else { b.primary() })
+                            .on_click(cx.listener(|this, _, _, cx| this.confirm(cx))),
+                    ),
+                )
+        }))
+    }
+
+    /// A dialog that blocks the window. `fill` adds what goes under its title.
+    fn modal(
+        &self,
+        heading: String,
+        width: f32,
+        fill: impl FnOnce(Stateful<Div>) -> Stateful<Div>,
+    ) -> Div {
+        let p = self.palette();
+        let sheet = column()
+            .id("dialog")
+            .role(Role::AlertDialog)
+            .aria_label(heading.clone())
+            .w(px(width))
+            .max_h_full()
+            .gap(px(14.))
+            .p(px(22.))
+            .rounded(px(10.))
+            .bg(rgb(p.panel))
+            .border_1()
+            .border_color(rgb(p.edge))
+            .child(title(heading));
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_5()
+            .bg(rgba(p.shade))
+            .occlude()
+            .child(fill(sheet).focus_trap("dialog-trap", &self.dialog_focus))
     }
 }
 
@@ -2721,10 +3167,10 @@ impl gpui_kit::Render for State {
         // Keep the keyboard inside an open dialog, and give it back on close.
         let asking = self.is_asking();
         if asking != self.dialog_focus.contains_focused(window, cx) {
-            let target = if asking {
-                &self.dialog_focus
-            } else {
-                &self.focus
+            let target = match &self.form {
+                Some(form) => form.first(cx),
+                None if asking => self.dialog_focus.clone(),
+                None => self.focus.clone(),
             };
             target.focus(window, cx);
         }

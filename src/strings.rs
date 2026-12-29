@@ -1,6 +1,6 @@
 use std::fmt::Display;
 
-use crate::{docker::GroupAction, state::PendingAction};
+use crate::{docker::GroupAction, state::PendingAction, transfer::Transfer};
 
 pub const APP: &str = "Berth";
 pub const UNKNOWN: &str = "—";
@@ -34,15 +34,21 @@ pub const EXPAND: &str = "Expand";
 pub const COLLAPSE: &str = "Collapse";
 pub const NO_PROJECT: &str = "No project";
 pub const NO_CONTAINERS: &str =
-    "No containers yet. Start one with \"docker run\" or \"docker compose up\".";
+    "No containers yet. Run one from Images, or use \"docker compose up\".";
 pub const NO_MATCHES: &str = "Nothing matches.";
-pub const NO_IMAGES: &str = "No images yet. They appear here when you pull or build one.";
+pub const NO_IMAGES: &str = "No images yet. Pull one, or build it from a terminal.";
 pub const NO_VOLUMES: &str = "No volumes yet.";
 pub const NOTHING: &str = "Nothing";
 pub const IN_USE: &str = "In use";
 pub const LOADING: &str = "Loading…";
 pub const PRUNE_IMAGES: &str = "Delete untagged";
 pub const PRUNE_VOLUMES: &str = "Delete unused";
+pub const PULL_IMAGE: &str = "Pull image";
+pub const EXPORTING: &str = "Exporting…";
+pub const IMPORTING: &str = "Importing…";
+pub const UNPACKING: &str = "Unpacking…";
+pub const CANCELLING: &str = "Cancelling…";
+pub const LOADING_IMAGE: &str = "Copying to Kubernetes…";
 
 // Containers
 pub const RUNNING: &str = "Running";
@@ -149,6 +155,7 @@ pub const WRAP_LINES: &str = "Wrap lines";
 pub const PAUSE: &str = "Pause";
 pub const RESUME: &str = "Resume";
 pub const CLEAR: &str = "Clear";
+pub const COPY_LOGS: &str = "Copy logs";
 pub const NO_LOGS: &str = "No log lines yet. New ones appear here.";
 pub const LOG_WARN: &str = "WARN";
 pub const LOG_ERROR: &str = "ERROR";
@@ -190,6 +197,52 @@ pub const PRUNE_IMAGES_HINT: &str = "No container uses them and they have no tag
 pub const PRUNE_VOLUMES_HINT: &str =
     "No container uses them, but they may hold data. This cannot be undone.";
 
+pub const EXPORT_STOPS: &str = "Stop and export";
+
+// Forms
+pub const PULL_ASK: &str = "Pull an image";
+pub const PULL: &str = "Pull";
+pub const IMAGE_EXAMPLE: &str = "postgres:18";
+pub const PULL_HINT: &str =
+    "From Docker Hub. For another registry, write the full address, like ghcr.io/owner/app.";
+pub const IMPORT_ASK: &str = "Import a volume";
+pub const IMPORT: &str = "Import";
+pub const CHANGE: &str = "Change";
+pub const NEW_VOLUME: &str = "Name of the new volume";
+pub const IMPORT_HINT: &str = "The volumes you already have don't change.";
+pub const RUN: &str = "Run";
+pub const NAME_HINT: &str = "Docker picks one if it's empty";
+pub const HOST_PORT: &str = "Port on your PC";
+pub const INNER_PORT: &str = "Port in the container";
+pub const ON_PC: &str = "on your PC";
+pub const IN_CONTAINER: &str = "in the container";
+pub const ADD_PORT: &str = "Add port";
+pub const REMOVE_PORT: &str = "Remove port";
+pub const VARIABLES: &str = "Variables";
+pub const VARIABLE_NAME: &str = "Variable name";
+pub const VARIABLE_VALUE: &str = "Variable value";
+pub const NAME_EXAMPLE: &str = "NAME";
+pub const VALUE_EXAMPLE: &str = "value";
+pub const ADD_VARIABLE: &str = "Add variable";
+pub const REMOVE_VARIABLE: &str = "Remove variable";
+pub const FILES: &str = "Files";
+pub const NO_FILES: &str = "None";
+pub const FOLDER: &str = "Folder";
+pub const VOLUME: &str = "Volume";
+pub const FOLDER_HINT: &str = "The container reads and writes in this folder.";
+pub const VOLUME_HINT: &str = "Your data stays here if you delete the container.";
+pub const INNER_FOLDER: &str = "Folder in the container";
+pub const FOLDER_EXAMPLE: &str = r"C:\code";
+pub const INNER_EXAMPLE: &str = "/data";
+pub const USE_COMPOSE: &str = "Need more? Use a Compose file.";
+pub const NAME_RULE: &str = "Use at least two letters, numbers, dots, dashes or underscores. Start with a letter or a number.";
+pub const PORT_RULE: &str = "Write both ports, from 1 to 65535.";
+pub const VARIABLE_RULE: &str = "Give each variable a name, without spaces.";
+pub const FOLDER_RULE: &str = "Choose a folder on your PC.";
+pub const TARGET_RULE: &str = "Write a folder in the container that starts with /, like /data.";
+pub const VOLUME_ELSEWHERE: &str =
+    "This volume keeps its data somewhere else, so Berth can't copy it.";
+
 // Settings
 pub const APPEARANCE: &str = "Appearance";
 pub const DARK: &str = "Dark";
@@ -210,6 +263,25 @@ pub const DOWNLOAD: &str = "Download";
 pub const RESTART_ASK: &str = "Restart Berth?";
 pub const RESTART: &str = "Restart Berth";
 pub const RESTART_WARNING: &str = "Restarting Berth stops the engine and its containers.";
+pub const DOCKER: &str = "Docker";
+pub const DOCKER_HINT: &str = "Engine, Compose and Buildx";
+pub const DOCKER_WAITING: &str = "Berth checks it when the engine is on";
+pub const DOCKER_UP_TO_DATE: &str = "Docker is up to date";
+pub const DOCKER_READY: &str = "A Docker update is ready";
+pub const DOCKER_STOPS: &str = "Updating stops the containers.";
+pub const DOCKER_KEEPS_RUNNING: &str = "Your containers keep running.";
+pub const UPDATE: &str = "Update";
+pub const UPDATE_DOCKER_ASK: &str = "Update Docker?";
+pub const UPDATE_DOCKER_WARNING: &str = "Running containers will stop. The engine starts again when it finishes, in a few minutes. Your images and volumes stay as they are.";
+pub const UPDATING: &str = "Updating…";
+pub const UPDATING_DOCKER: &str = "Updating Docker…";
+pub const UPDATING_DOCKER_HINT: &str = "You can keep using your PC. Don't turn it off.";
+pub const DOCKER_ENGINE: &str = "Engine";
+pub const DOCKER_CLI: &str = "docker.exe";
+pub const COMPOSE: &str = "Compose";
+pub const BUILDX: &str = "Buildx";
+/// The parts of Docker that people know by name.
+pub const DOCKER_PARTS: [&str; 3] = [DOCKER_ENGINE, COMPOSE, BUILDX];
 pub const DISK_SPACE: &str = "Disk space";
 pub const DISK_HINT: &str = "Images, volumes and containers";
 pub const LINUX: &str = "Docker in Linux";
@@ -221,6 +293,28 @@ pub const LINUX_READY: &str = "docker and docker compose work in its terminal";
 pub const LINUX_WAITING: &str = "docker works in its terminal while the engine is on";
 pub const LINUX_OTHER: &str = "It has its own Docker, so Berth leaves it alone";
 pub const LINUX_SYSTEMD: &str = "Berth needs systemd, which is off in this distribution";
+pub const KUBERNETES: &str = "Kubernetes";
+/// The one of `K3S_IMAGE`.
+pub const KUBERNETES_VERSION: &str = "Kubernetes 1.37";
+pub const KUBERNETES_HINT: &str =
+    "A small cluster on your PC, to try your app before you deploy it.";
+pub const CLUSTER_NONE: &str = "Downloads up to 200 MB. Uses about 800 MB of memory while it's on.";
+pub const CLUSTER_OFF: &str = "Off. Your cluster is saved and uses no memory.";
+pub const CLUSTER_WAITING: &str = "Start the engine to use it";
+pub const CLUSTER_DOWNLOADING: &str = "Downloading Kubernetes…";
+pub const CLUSTER_PORT: &str = "Another program is using port 6443. Close it and try again.";
+pub const CLUSTER_NOT_READY: &str =
+    "It didn't start in time. The logs of berth-kubernetes, in Containers, may say why.";
+pub const START_CLUSTER_ASK: &str = "Turn on Kubernetes?";
+pub const START_CLUSTER_HINT: &str = "It downloads up to 200 MB and uses about 800 MB of memory while it's on. Turning it off gives the memory back.";
+pub const START_CLUSTER: &str = "Download and turn on";
+pub const TRY_CLUSTER: &str = "Try it in a terminal";
+pub const CLUSTER_COMMAND: &str = "kubectl --context berth get nodes";
+pub const START_OVER: &str = "Want to start over?";
+pub const DELETE_CLUSTER: &str = "Delete cluster";
+pub const DELETE_CLUSTER_ASK: &str = "Delete the cluster?";
+pub const DELETE_CLUSTER_HINT: &str = "Everything you deployed in it is lost, with its data. Your images, containers and volumes stay.";
+pub const PULL_POLICY: &str = "imagePullPolicy: Never";
 pub const OPEN_FOLDER: &str = "Open folder";
 pub const SPACE_UNKNOWN: &str =
     "Volume deleted. The engine does not report how much space it freed.";
@@ -364,6 +458,118 @@ pub fn delete(name: impl Display) -> String {
     format!("Delete {name}")
 }
 
+pub fn run(name: impl Display) -> String {
+    format!("Run {name}")
+}
+
+pub fn export(name: impl Display) -> String {
+    format!("Export {name}")
+}
+
+pub fn export_ask(name: &str) -> String {
+    format!("Export {name}?")
+}
+
+pub fn export_stops(users: &[&str]) -> String {
+    let (verb, them) = if users.len() == 1 {
+        ("is", "it")
+    } else {
+        ("are", "them")
+    };
+    format!(
+        "{} {verb} using it. Berth stops {them} to make a clean copy, and starts {them} again when it finishes.",
+        users.join(", ")
+    )
+}
+
+/// What to say when an image or a volume arrives.
+pub fn moved(job: &Transfer) -> String {
+    match job {
+        Transfer::Export { volume, path, .. } => {
+            let file = path.file_name().unwrap_or_default().to_string_lossy();
+            format!("{volume} is in {file}")
+        }
+        Transfer::Pull(name) | Transfer::Import { volume: name, .. } => format!("{name} is ready"),
+        Transfer::Load(name) => {
+            format!("{name} is ready in Kubernetes. Use that name in your manifest.")
+        }
+    }
+}
+
+pub fn size_of(done: u64, total: Option<u64>) -> String {
+    match total {
+        None => size_text(done),
+        Some(total) if total >= 1_000_000_000 => {
+            let gb = |bytes| bytes as f64 / 1_000_000_000.;
+            format!("{:.1} of {:.1} GB", gb(done), gb(total))
+        }
+        Some(total) => format!("{} of {} MB", done / 1_000_000, total / 1_000_000),
+    }
+}
+
+/// `registry` is none for Docker Hub.
+pub fn image_missing(registry: Option<&str>) -> String {
+    let registry = registry.unwrap_or("Docker Hub");
+    format!(
+        "{registry} has no public image with that name. Check the spelling. If it's private, pull it from a terminal."
+    )
+}
+
+pub fn port_taken(port: u16) -> String {
+    format!("Another program is using port {port}. Pick a different one.")
+}
+
+pub fn name_taken(name: &str) -> String {
+    format!("There is already a container called {name}.")
+}
+
+pub fn volume_taken(name: &str) -> String {
+    format!("There is already a volume called {name}.")
+}
+
+pub fn deleted_on_stop(name: &str) -> String {
+    format!("Docker deletes {name} when it stops, so Berth can't stop it to make a copy.")
+}
+
+pub fn not_started_again(error: impl Display) -> String {
+    format!("Could not start the container again · {error}")
+}
+
+pub fn export_error(error: impl Display) -> String {
+    format!("Could not export the volume · {error}")
+}
+
+pub fn import_error(error: impl Display) -> String {
+    format!("Could not import the volume · {error}")
+}
+
+pub fn load_error(name: &str, error: impl Display) -> String {
+    format!("Could not copy {name} to Kubernetes · {error}")
+}
+
+/// Kubernetes looks for the latest version of an image on the internet unless it is told not to.
+pub fn loaded_latest(name: &str) -> String {
+    format!(
+        "{name} is ready in Kubernetes. Add this to your manifest, or it downloads the image again:"
+    )
+}
+
+pub fn use_in_kubernetes(name: impl Display) -> String {
+    format!("Use {name} in Kubernetes")
+}
+
+pub fn cluster_error(error: impl Display) -> String {
+    format!("Kubernetes: {error}")
+}
+
+pub fn file_in(size: impl Display, folder: impl Display) -> String {
+    format!("{size}, in {folder}")
+}
+
+pub fn copied(lines: usize) -> String {
+    format!("Copied {}", count_of(lines, "line"))
+}
+
 pub fn delete_ask(name: &str) -> String {
     format!("Delete {name}?")
 }
@@ -461,6 +667,22 @@ pub fn update_ready(tag: &str) -> String {
 
 pub fn before_installing() -> String {
     format!("You have {NUMBER}. Installing restarts Berth and stops the containers.")
+}
+
+pub fn docker_ready(version: &str) -> String {
+    format!("Docker {version} is ready")
+}
+
+pub fn you_have(version: &str, effect: &str) -> String {
+    format!("You have {version}. {effect}")
+}
+
+pub fn change(old: &str, new: &str) -> String {
+    format!("{old} → {new}")
+}
+
+pub fn docker_update_failed(detail: impl Display) -> String {
+    format!("Could not update Docker · {detail}")
 }
 
 pub fn localhost(port: u16) -> String {

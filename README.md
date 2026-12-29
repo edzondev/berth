@@ -24,9 +24,12 @@
 - Reach the servers that run on Windows from any container at `host.docker.internal`.
 - Group containers by Compose project and start, stop, or restart the entire group.
 - Start, stop, restart, or remove containers. Open exposed ports in your browser or launch an external shell.
-- Follow the logs of a whole project, or combine containers with Ctrl+click. Pause the view and filter by text or log level.
+- Pull an image and see its progress. Run it with a name, ports, variables and one folder or volume.
+- Follow the logs of a whole project, or combine containers with Ctrl+click. Pause the view, filter by text or log level, and copy what you see.
 - Check each container’s CPU and RAM usage, ports, environment variables, and mounts.
 - See how much disk space images and volumes use and remove the ones you no longer need.
+- Export a volume to a file and import it back as a new one.
+- Turn on a small Kubernetes cluster to try your app before you deploy it, and use your local images in it.
 - Clear the build cache and give the freed space back to Windows.
 - Open Claude Code, Codex, Copilot, Cursor, Devin, Grok, Kiro, or OpenCode on a folder inside a [Docker Sandbox](https://docs.docker.com/ai/sandboxes/), a virtual machine of its own. Add your own agents, or the same ones with another model.
 - Choose a dark or a light theme.
@@ -78,7 +81,10 @@ cargo build --release --locked
 - Containers can use the fixed drives that are connected when the engine starts. For USB sticks and network drives, copy the files first.
 - `host.docker.internal` reaches servers that listen on every interface (`0.0.0.0`), not only on `127.0.0.1`, and Windows Firewall has to allow them. It needs WSL’s default networking mode (NAT).
 - The engine keeps up to 20 GB of build cache and the last 30 MB of logs of each new container. To change it, edit `/etc/docker/daemon.json` in `berth-engine`. Berth never replaces that file.
+- Berth updates Docker from **Settings**, under **Updates**, while its engine is on. The engine gets the packages of its Alpine Linux version. `docker.exe`, Compose, and Buildx get the versions that come with your Berth. Updating the engine stops the containers, and your images and volumes stay.
 - **Settings** shows the disk space that Docker takes on your PC and how much of it is empty. Getting it back needs WSL 3.0 or later. To update WSL, run `wsl --update`.
+- Kubernetes is a single [k3s](https://k3s.io) node, which you turn on in **Settings**. It works with Berth’s own engine and stays off after the engine restarts. While idle it adds about 800 MB of memory, and nothing when it’s off. Berth adds a `berth` context for `kubectl` and never changes the current one: use `kubectl --context berth`. Before that, it copies your configuration to `config.before-berth`. It downloads `kubectl` only if you don’t have it. A very old one may not understand the cluster, which is Kubernetes 1.37.
+- To use a local image in the cluster, choose **Use in Kubernetes** in **Images**, and again after each build. If its tag is `latest`, add `imagePullPolicy: Never` to your manifest. To open your app, use `kubectl --context berth port-forward`: there is no Ingress or LoadBalancer.
 - Sandboxes need Windows 11, a Docker account, and Docker’s `sbx` 0.55.2 or later, which Berth does not install. The **Sandboxes** page lists the commands. They do not use Berth’s engine.
 - Most agents ask you to sign in the first time. Copilot needs a GitHub token before you open it: `sbx secret set github --command 'gh auth token'`. OpenCode needs a key from your model provider: choose **Add API key** on the same page. `sbx` asks for it in a terminal and stores it in Windows. Grok does not ship with `sbx`, which downloads it from Docker Hub the first time and may ask you to approve its access.
 - Your own agents go in `%LOCALAPPDATA%\Berth\agents.txt`, one per line: a name, `=`, and what goes after `sbx run`. **Add your own** opens the file, which explains the rest. Each line gets its own sandbox in each folder. Choosing a model is experimental in `sbx`, and Berth does not turn it on for you.
@@ -88,6 +94,7 @@ cargo build --release --locked
 ## Uninstall
 
 - If you use `docker` from another WSL distribution, turn that off in **Settings**.
+- If you used Kubernetes, choose **Delete cluster** in **Settings**. It also removes the `berth` context of `kubectl`.
 - Run `wsl --unregister berth-engine`. **This deletes all images, containers, and volumes stored by Berth’s engine.**
 - Remove `%LOCALAPPDATA%\Berth\bin` from your user `PATH`.
 - Delete the `%LOCALAPPDATA%\Berth` folder and the `berth.exe` file.

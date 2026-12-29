@@ -25,15 +25,9 @@ for tool in docker dockerd; do
 done
 [ -d /run/systemd/system ] || echo no-systemd"#;
 
-// The files arrive through the input, because a distribution may not see the drives of Windows.
-const PUT_DOCKER: &str = "mkdir -p /opt/berth && tar -xzOf - bin/docker > /opt/berth/docker";
-const PUT_COMPOSE: &str = "cat > /opt/berth/docker-compose";
-const PUT_BUILDX: &str = "cat > /opt/berth/docker-buildx";
-
 // Clients look for the engine in /run, which is empty each time a distribution starts. The
 // link to docker goes last, because it says that everything else is there.
 const LINK: &str = "set -e
-chmod 755 /opt/berth/*
 mkdir -p /usr/local/bin /usr/local/lib/docker/cli-plugins /etc/tmpfiles.d
 ln -sf /opt/berth/docker-compose /opt/berth/docker-buildx /usr/local/lib/docker/cli-plugins/
 echo 'L+ /run/docker.sock - - - - /mnt/wsl/berth/docker.sock' > /etc/tmpfiles.d/berth.conf
@@ -134,20 +128,42 @@ async fn add(name: &str) -> io::Result<Option<&'static str>> {
         "ready" => return Ok(None),
         _ => {}
     }
+    install(name).await?;
+    Ok(None)
+}
+
+/// Downloads Docker's command line into a distribution, over what Berth left there before.
+pub async fn install(name: &str) -> io::Result<()> {
     let cache = home()?.join("cache");
     fs::create_dir_all(&cache)?;
-    for (url, sha, put) in [
-        (LINUX_DOCKER_URL, LINUX_DOCKER_SHA, PUT_DOCKER),
-        (LINUX_COMPOSE_URL, LINUX_COMPOSE_SHA, PUT_COMPOSE),
-        (LINUX_BUILDX_URL, LINUX_BUILDX_SHA, PUT_BUILDX),
+    for (url, sha, unpack, program) in [
+        (
+            LINUX_DOCKER_URL,
+            LINUX_DOCKER_SHA,
+            "tar -xzOf - bin/docker",
+            "docker",
+        ),
+        (
+            LINUX_COMPOSE_URL,
+            LINUX_COMPOSE_SHA,
+            "cat",
+            "docker-compose",
+        ),
+        (LINUX_BUILDX_URL, LINUX_BUILDX_SHA, "cat", "docker-buildx"),
     ] {
         let file = cache.join(url.rsplit_once('/').map_or(url, |(_, name)| name));
         download(url, sha, &file).await?;
-        checked(shell(name, put).stdin(fs::File::open(&file)?)).await?;
+        // The file arrives through the input, because a distribution may not see the drives of
+        // Windows. A program that is running can be replaced, but not written to.
+        let put = format!(
+            "set -e; mkdir -p /opt/berth; cd /opt/berth
+{unpack} > new; chmod 755 new; mv new {program}"
+        );
+        checked(shell(name, &put).stdin(fs::File::open(&file)?)).await?;
         fs::remove_file(file)?;
     }
     checked(&mut shell(name, LINK)).await?;
-    Ok(None)
+    Ok(())
 }
 
 /// Takes out what `add` put in a distribution.
