@@ -23,6 +23,7 @@ pub struct Defaults {
 /// The part of the form that has to change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
+    Image,
     Name,
     Ports,
     Variables,
@@ -105,13 +106,28 @@ fn container_port(text: &str) -> Option<String> {
         .then(|| format!("{number}/{protocol}"))
 }
 
-fn port(text: &str) -> Option<u16> {
+pub fn port(text: &str) -> Option<u16> {
     text.parse().ok().filter(|&number| number > 0)
+}
+
+fn is_blank((a, b): &(String, String)) -> bool {
+    a.is_empty() && b.is_empty()
+}
+
+/// The variables that have something, if all of them can be variables.
+pub fn variables(mut list: Vec<(String, String)>) -> Result<Vec<(String, String)>, Rejected> {
+    list.retain(|pair| !is_blank(pair));
+    if list
+        .iter()
+        .any(|(name, _)| name.is_empty() || name.contains(['=', ' ']))
+    {
+        return Err((Field::Variables, strings::VARIABLE_RULE.into()));
+    }
+    Ok(list)
 }
 
 impl NewContainer {
     pub fn new(image: String, draft: Draft) -> Result<Self, Rejected> {
-        let blank = |(a, b): &(String, String)| a.is_empty() && b.is_empty();
         let name = Some(draft.name).filter(|name| !name.is_empty());
         if name.as_deref().is_some_and(|name| !is_name(name)) {
             return Err((Field::Name, strings::NAME_RULE.into()));
@@ -119,20 +135,14 @@ impl NewContainer {
         let ports = draft
             .ports
             .iter()
-            .filter(|pair| !blank(pair))
+            .filter(|pair| !is_blank(pair))
             .map(|(host, inner)| Some((port(host)?, container_port(inner)?)))
             .collect::<Option<_>>()
             .ok_or_else(|| (Field::Ports, strings::PORT_RULE.to_owned()))?;
-        let env = draft
-            .variables
+        let env = variables(draft.variables)?
             .iter()
-            .filter(|pair| !blank(pair))
-            .map(|(name, value)| {
-                let valid = !name.is_empty() && !name.contains(['=', ' ']);
-                valid.then(|| format!("{name}={value}"))
-            })
-            .collect::<Option<_>>()
-            .ok_or_else(|| (Field::Variables, strings::VARIABLE_RULE.to_owned()))?;
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
         let typ = match draft.files {
             Files::None => None,
             Files::Folder if draft.source.is_empty() => {

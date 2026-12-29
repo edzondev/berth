@@ -177,7 +177,7 @@ pub fn with_tag(name: &str) -> String {
 }
 
 /// The registry of an image, unless it is Docker Hub.
-fn registry(name: &str) -> Option<&str> {
+pub fn registry(name: &str) -> Option<&str> {
     let (host, _) = name.split_once('/')?;
     (host.contains(['.', ':']) || host == "localhost").then_some(host)
 }

@@ -35,7 +35,7 @@ pub const NAME: &str = "berth-kubernetes";
 const PORT: u16 = 6443;
 const KUBECTL: &str = "kubectl.exe";
 /// The cluster, its user and its context, as kubectl knows them.
-const CONTEXT: &str = "berth";
+pub const CONTEXT: &str = "berth";
 /// What the cluster has, and who its node is. Without the second, a new container could not
 /// take the place of an old one.
 const VOLUMES: [(&str, &str); 2] = [
@@ -223,7 +223,7 @@ pub async fn load(image: &str) -> Result<(), String> {
 // kubectl
 
 /// The one that the user has, or where Berth keeps its own.
-fn kubectl_path(root: &Path) -> PathBuf {
+pub fn kubectl_path(root: &Path) -> PathBuf {
     let bin = root.join("bin");
     let path = env::var_os("PATH").unwrap_or_default();
     find_kubectl(&path, &bin).unwrap_or_else(|| bin.join(KUBECTL))

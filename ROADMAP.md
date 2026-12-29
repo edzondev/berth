@@ -38,11 +38,12 @@ The first condition was a limit of 500 MB, and the cluster doesn't meet it. Meas
 
 ## 0.3.1 · Kubernetes without a terminal
 
-- See your apps and their logs.
-- Deploy an image with a form.
-- Open an app in the browser.
+- See your apps, their copies and their logs. When one doesn't run, Berth says why.
+- Deploy an image with a form: its port, variables, copies and one folder to keep.
+- Edit, restart, scale and delete an app.
+- Open an app in the browser. It takes one hidden `kubectl` for each open app, and none if you don't open any.
 
-The design comes first, and it can change this list.
+Not included: writing YAML, other namespaces and anything that isn't a Deployment. `kubectl` does that.
 
 ## 0.4.0 · Easy to install, easy to trust
 

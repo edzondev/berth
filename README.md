@@ -29,7 +29,7 @@
 - Check each container’s CPU and RAM usage, ports, environment variables, and mounts.
 - See how much disk space images and volumes use and remove the ones you no longer need.
 - Export a volume to a file and import it back as a new one.
-- Turn on a small Kubernetes cluster to try your app before you deploy it, and use your local images in it.
+- Try your app in a small Kubernetes cluster without a terminal: deploy an image with a form, follow its logs, choose how many copies run, and open it in your browser.
 - Clear the build cache and give the freed space back to Windows.
 - Open Claude Code, Codex, Copilot, Cursor, Devin, Grok, Kiro, or OpenCode on a folder inside a [Docker Sandbox](https://docs.docker.com/ai/sandboxes/), a virtual machine of its own. Add your own agents, or the same ones with another model.
 - Choose a dark or a light theme.
@@ -84,7 +84,9 @@ cargo build --release --locked
 - Berth updates Docker from **Settings**, under **Updates**, while its engine is on. The engine gets the packages of its Alpine Linux version. `docker.exe`, Compose, and Buildx get the versions that come with your Berth. Updating the engine stops the containers, and your images and volumes stay.
 - **Settings** shows the disk space that Docker takes on your PC and how much of it is empty. Getting it back needs WSL 3.0 or later. To update WSL, run `wsl --update`.
 - Kubernetes is a single [k3s](https://k3s.io) node, which you turn on in **Settings**. It works with Berth’s own engine and stays off after the engine restarts. While idle it adds about 800 MB of memory, and nothing when it’s off. Berth adds a `berth` context for `kubectl` and never changes the current one: use `kubectl --context berth`. Before that, it copies your configuration to `config.before-berth`. It downloads `kubectl` only if you don’t have it. A very old one may not understand the cluster, which is Kubernetes 1.37.
-- To use a local image in the cluster, choose **Use in Kubernetes** in **Images**, and again after each build. If its tag is `latest`, add `imagePullPolicy: Never` to your manifest. To open your app, use `kubectl --context berth port-forward`: there is no Ingress or LoadBalancer.
+- The **Kubernetes** page appears once you have a cluster, and shows the apps (Deployments) of its `default` namespace. **Deploy** copies your local images to the cluster, and **Restart** copies the latest build again. The page can edit the apps that it deployed. The ones from `kubectl` can be opened, restarted, scaled, and deleted. There is no Ingress or LoadBalancer.
+- An app is open on your PC only after you choose **Open**, at an address that only your PC can reach, and until Berth or the cluster closes. The data that an app keeps is deleted with the app. Passwords in its variables are stored in the cluster as plain text, so don’t use real ones.
+- To use a local image from your own manifest, choose **Use in Kubernetes** in **Images**, then **Only copy it**, and again after each build. If its tag is `latest`, add `imagePullPolicy: Never` to your manifest.
 - Sandboxes need Windows 11, a Docker account, and Docker’s `sbx` 0.55.2 or later, which Berth does not install. The **Sandboxes** page lists the commands. They do not use Berth’s engine.
 - Most agents ask you to sign in the first time. Copilot needs a GitHub token before you open it: `sbx secret set github --command 'gh auth token'`. OpenCode needs a key from your model provider: choose **Add API key** on the same page. `sbx` asks for it in a terminal and stores it in Windows. Grok does not ship with `sbx`, which downloads it from Docker Hub the first time and may ask you to approve its access.
 - Your own agents go in `%LOCALAPPDATA%\Berth\agents.txt`, one per line: a name, `=`, and what goes after `sbx run`. **Add your own** opens the file, which explains the rest. Each line gets its own sandbox in each folder. Choosing a model is experimental in `sbx`, and Berth does not turn it on for you.

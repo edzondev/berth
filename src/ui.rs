@@ -1,4 +1,5 @@
 pub mod forms;
+pub mod kubernetes;
 
 use std::{path::PathBuf, time::Duration};
 
@@ -349,7 +350,7 @@ impl State {
         &self,
         view: View,
         label: &'static str,
-        icon: IconName,
+        icon: Icon,
         narrow: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -372,8 +373,7 @@ impl State {
             })
             .hover(|d| d.bg(rgb(p.raise)).text_color(rgb(p.text)))
             .child(
-                glyph(icon)
-                    .size(px(16.))
+                icon.size(px(16.))
                     .text_color(rgb(if active { p.blue } else { p.muted })),
             )
             .map(|d| {
@@ -425,25 +425,40 @@ impl State {
                     .child(self.nav(
                         View::Containers,
                         strings::CONTAINERS,
-                        IconName::Container,
+                        glyph(IconName::Container),
                         narrow,
                         cx,
                     ))
+                    .when(self.has_cluster || self.view == View::Kubernetes, |d| {
+                        d.child(self.nav(
+                            View::Kubernetes,
+                            strings::KUBERNETES,
+                            ship_wheel(),
+                            narrow,
+                            cx,
+                        ))
+                    })
                     .child(self.nav(
                         View::Sandboxes,
                         strings::SANDBOXES,
-                        IconName::Bot,
+                        glyph(IconName::Bot),
                         narrow,
                         cx,
                     )),
             )
             .child(
                 group(strings::STORAGE)
-                    .child(self.nav(View::Images, strings::IMAGES, IconName::Layers, narrow, cx))
+                    .child(self.nav(
+                        View::Images,
+                        strings::IMAGES,
+                        glyph(IconName::Layers),
+                        narrow,
+                        cx,
+                    ))
                     .child(self.nav(
                         View::Volumes,
                         strings::VOLUMES,
-                        IconName::HardDrive,
+                        glyph(IconName::HardDrive),
                         narrow,
                         cx,
                     )),
@@ -452,7 +467,7 @@ impl State {
             .child(self.nav(
                 View::Settings,
                 strings::SETTINGS,
-                IconName::Settings,
+                glyph(IconName::Settings),
                 narrow,
                 cx,
             ))
@@ -573,10 +588,11 @@ impl State {
         )
     }
 
-    fn copy_button(&self, text: &'static str, cx: &Context<Self>) -> Button {
-        icon_button(text, strings::COPY, IconName::Copy).on_click(cx.listener(
+    fn copy_button(&self, text: impl Into<SharedString>, cx: &Context<Self>) -> Button {
+        let text = text.into();
+        icon_button(text.clone(), strings::COPY, IconName::Copy).on_click(cx.listener(
             move |this, _, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
+                cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
                 this.show_notice(strings::COPIED.into(), cx);
                 cx.notify();
             },
@@ -1535,11 +1551,13 @@ impl State {
         if self.logs.len() == 0 {
             return area.child(self.empty(if self.logs.has_lines() {
                 strings::NO_MATCHES
+            } else if self.view == View::Kubernetes && self.selected.is_empty() {
+                strings::APP_NO_LOGS
             } else {
                 strings::NO_LOGS
             }));
         }
-        let single = self.single().is_some();
+        let single = self.is_one_source();
         let wrap = self.wrap_logs;
         area.child(
             list(
@@ -1919,12 +1937,9 @@ impl State {
             .images
             .get(index)
             .filter(|_| self.view == View::Images && self.is_cluster_ready());
-        let load = image.and_then(|image| image.tags.first()).map(|tag| {
-            let job = Transfer::Load(tag.clone());
-            icon_button("load", strings::use_in_kubernetes(tag), ship_wheel())
-                .disabled(self.engine_busy || self.transfer.is_some())
-                .on_click(cx.listener(move |this, _, _, cx| this.start_transfer(job.clone(), cx)))
-        });
+        let load = image
+            .and_then(|image| image.tags.first())
+            .map(|tag| self.image_menu(tag.clone(), cx));
         let [name, user, size, action] = Self::disk_columns();
         Some(
             row()
@@ -3033,6 +3048,19 @@ impl State {
                     strings::DELETE.into(),
                 )
             }
+            Some(Dialog::Delete(name)) if self.view == View::Kubernetes => {
+                let app = self.apps.list().iter().find(|app| app.name == *name)?;
+                detail = app
+                    .folder
+                    .as_ref()
+                    .filter(|_| app.editable)
+                    .map(|folder| strings::deletes_data(folder));
+                (
+                    strings::delete_ask(name),
+                    strings::DELETE_APP_HINT,
+                    strings::DELETE.into(),
+                )
+            }
             Some(Dialog::Delete(id)) if self.view == View::Containers => {
                 let item = self.containers.iter().find(|c| c.id == *id)?;
                 (
@@ -3177,20 +3205,19 @@ impl gpui_kit::Render for State {
         let p = self.palette();
         let narrow = window.viewport_size().width <= px(NARROW);
         let sidebar = if narrow { RAIL } else { SIDEBAR };
+        let width = self.list_width.unwrap_or(if narrow { 356. } else { 432. });
         let content = match self.view {
             View::Settings => self.settings_view(cx),
             View::Sandboxes => self.sandboxes_view(cx),
             _ if self.connection.is_err() => self.gate(cx),
-            View::Containers => {
-                let width = self.list_width.unwrap_or(if narrow { 356. } else { 432. });
-                row()
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
-                    .child(self.container_list(width, cx))
-                    .child(self.detail(narrow, cx))
-                    .child(self.splitter(width, sidebar, cx))
-            }
+            View::Containers => row()
+                .flex_1()
+                .min_h_0()
+                .relative()
+                .child(self.container_list(width, cx))
+                .child(self.detail(narrow, cx))
+                .child(self.splitter(width, sidebar, cx)),
+            View::Kubernetes => self.kubernetes_view(width, sidebar, narrow, cx),
             View::Images | View::Volumes => self.disk(cx),
         };
         row()
