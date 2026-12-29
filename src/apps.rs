@@ -31,6 +31,9 @@ const APP: &str = "app.kubernetes.io/name";
 /// The label of what Berth made, which is all that it edits.
 const MAKER: &str = "app.kubernetes.io/managed-by";
 const BERTH: &str = "berth";
+/// The label that Kubernetes puts on the copies that are the same version of an app.
+const VERSION: &str = "pod-template-hash";
+const KINDS: &str = "deployments,replicasets,services,pods";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct App {
@@ -47,6 +50,8 @@ pub struct App {
     /// What is still there after a restart.
     pub folder: Option<String>,
     pub pods: Vec<Pod>,
+    /// Whether Kubernetes has yet to start on the last change.
+    pub waiting: bool,
 }
 
 /// A copy of an app.
@@ -58,6 +63,8 @@ pub struct Pod {
     pub since: Option<i64>,
     /// Whether it ran at least once, so there are logs.
     pub has_logs: bool,
+    /// Whether a copy with the last change is about to take its place.
+    pub outdated: bool,
     pub problem: Option<Problem>,
 }
 
@@ -82,8 +89,10 @@ pub enum Trouble {
     /// No registry has the image, at least for everyone.
     Missing,
     Offline,
-    /// It closes each time it starts.
+    /// It fails each time it starts.
     Closing,
+    /// It does its work and ends, each time it starts.
+    Finished,
     Memory,
     NoRoom,
     Other,
@@ -133,6 +142,7 @@ impl App {
             variables: variables(draft.variables)?,
             folder: draft.folder,
             pods: Vec::new(),
+            waiting: false,
             name,
         })
     }
@@ -143,14 +153,24 @@ impl App {
         self.copies.min(ready as u32)
     }
 
+    /// What is wrong with it since the last change.
     pub fn problem(&self) -> Option<&Problem> {
-        self.pods.iter().find_map(|pod| pod.problem.as_ref())
+        let mut pods = self.pods.iter().filter(|pod| !pod.outdated);
+        pods.find_map(|pod| pod.problem.as_ref())
+            .filter(|_| !self.waiting)
+    }
+
+    /// Whether the last change is still on its way to the copies.
+    pub fn is_updating(&self) -> bool {
+        self.problem().is_none() && (self.waiting || self.pods.iter().any(|pod| pod.outdated))
     }
 
     /// Whether it is on its way to what the user wants.
     pub fn is_changing(&self) -> bool {
         self.problem().is_none()
-            && (self.ready() < self.copies || self.pods.len() != self.copies as usize)
+            && (self.is_updating()
+                || self.ready() < self.copies
+                || self.pods.len() != self.copies as usize)
     }
 
     /// What kubectl has to open to reach it from the PC, and its port.
@@ -206,7 +226,7 @@ pub fn app_name(image: &str, taken: impl Fn(&str) -> bool) -> String {
 
 // What the cluster says
 
-/// Reads what `kubectl get deployments,services,pods -o json` prints.
+/// Reads what `kubectl get` prints about `KINDS`.
 fn parse(text: &str) -> io::Result<Vec<App>> {
     let all: Value = serde_json::from_str(text)?;
     let items = all["items"]
@@ -240,19 +260,31 @@ fn app(item: &Value, items: &[Value]) -> App {
         .unwrap_or_default();
     // The value of some variables is in another object, which the form would lose.
     let is_elsewhere = |variable: &Value| !variable["valueFrom"].is_null();
-    let mut pods: Vec<_> = items
-        .iter()
-        .filter(|other| {
-            other["kind"] == "Pod"
+    let owned = |kind: &'static str| {
+        items.iter().filter(move |other| {
+            other["kind"] == kind
                 && selects(
                     &spec["selector"]["matchLabels"],
                     &other["metadata"]["labels"],
                 )
-                // The ones that are closing, and the ones that Kubernetes gave up on.
-                && other["metadata"]["deletionTimestamp"].is_null()
-                && other["status"]["phase"] != "Failed"
         })
-        .map(pod)
+    };
+    // Each change of an app has a ReplicaSet, and the last one has the highest number.
+    let version = owned("ReplicaSet")
+        .max_by_key(|set| {
+            let number = &set["metadata"]["annotations"]["deployment.kubernetes.io/revision"];
+            number.as_str().and_then(|text| text.parse::<u64>().ok())
+        })
+        .map(|set| &set["metadata"]["labels"][VERSION]);
+    let mut pods: Vec<_> = owned("Pod")
+        // The ones that are closing, and the ones that Kubernetes gave up on.
+        .filter(|item| {
+            item["metadata"]["deletionTimestamp"].is_null() && item["status"]["phase"] != "Failed"
+        })
+        .map(|item| Pod {
+            outdated: version.is_some_and(|last| item["metadata"]["labels"][VERSION] != *last),
+            ..pod(item)
+        })
         .collect();
     pods.sort_by(|a, b| a.name.cmp(&b.name));
     App {
@@ -277,6 +309,7 @@ fn app(item: &Value, items: &[Value]) -> App {
             .as_str()
             .map(str::to_owned),
         pods,
+        waiting: item["metadata"]["generation"] != item["status"]["observedGeneration"],
     }
 }
 
@@ -292,6 +325,7 @@ fn pod(item: &Value) -> Pod {
             .and_then(timestamp::parse_utc)
             .map(|(since, _)| since),
         has_logs: started.is_some() || container["restartCount"].as_u64() > Some(0),
+        outdated: false,
         problem: problem(status),
     }
 }
@@ -302,6 +336,7 @@ fn problem(status: &Value) -> Option<Problem> {
     if let Some(reason) = waiting["reason"].as_str() {
         let message = text(&waiting["message"]);
         let says = |parts: &[&str]| parts.iter().any(|part| message.contains(part));
+        let last = &container["lastState"]["terminated"];
         let trouble = match reason {
             "ContainerCreating" | "PodInitializing" => return None,
             "ErrImagePull" | "ImagePullBackOff" if says(&["dial tcp", "timeout"]) => {
@@ -312,9 +347,8 @@ fn problem(status: &Value) -> Option<Problem> {
             "ErrImagePull" | "ImagePullBackOff" | "ErrImageNeverPull" | "InvalidImageName" => {
                 Trouble::Missing
             }
-            "CrashLoopBackOff" if container["lastState"]["terminated"]["reason"] == "OOMKilled" => {
-                Trouble::Memory
-            }
+            "CrashLoopBackOff" if last["reason"] == "OOMKilled" => Trouble::Memory,
+            "CrashLoopBackOff" if last["exitCode"].as_i64() == Some(0) => Trouble::Finished,
             "CrashLoopBackOff" => Trouble::Closing,
             _ => Trouble::Other,
         };
@@ -431,8 +465,7 @@ fn kubectl(args: &[&str]) -> io::Result<Command> {
 }
 
 pub async fn read() -> io::Result<Vec<App>> {
-    let list = "deployments,services,pods";
-    let args = ["get", list, "--output=json", "--request-timeout=10s"];
+    let args = ["get", KINDS, "--output=json", "--request-timeout=10s"];
     parse(&checked(&mut kubectl(&args)?).await?)
 }
 
@@ -632,6 +665,49 @@ mod tests {
     }
 
     #[test]
+    fn forgets_the_problem_that_a_change_fixes() {
+        let web = App::new(draft("web:dev")).expect("a valid form");
+        let version = |kind: &str, name: &str, hash: &str, revision: &str, status: Value| {
+            json!({
+                "kind": kind,
+                "metadata": {
+                    "name": name,
+                    "labels": { APP: "web", VERSION: hash },
+                    "annotations": { "deployment.kubernetes.io/revision": revision },
+                },
+                "status": status,
+            })
+        };
+        let read = |observed: u32, extra: &[Value]| {
+            let mut list = manifest(&web);
+            let items = list["items"].as_array_mut().expect("items");
+            let deployment = items.last_mut().expect("a deployment");
+            deployment["metadata"]["generation"] = json!(2);
+            deployment["status"]["observedGeneration"] = json!(observed);
+            items.extend_from_slice(extra);
+            parse(&list.to_string()).expect("a list").remove(0)
+        };
+        let broken = waiting("ImagePullBackOff", "not found");
+        let old = [
+            version("ReplicaSet", "web-a", "a", "9", json!({})),
+            version("Pod", "web-a-1", "a", "", broken.clone()),
+        ];
+        assert!(read(2, &old).problem().is_some());
+        // Kubernetes has not seen the change.
+        let app = read(1, &old);
+        assert!(app.problem().is_none() && app.is_updating());
+        // It has, and the old copy is still there.
+        let mut both = old.to_vec();
+        both.push(version("ReplicaSet", "web-b", "b", "10", json!({})));
+        let app = read(2, &both);
+        assert!(app.problem().is_none() && app.is_updating() && app.is_changing());
+        // The change is wrong too.
+        both.push(version("Pod", "web-b-1", "b", "", broken));
+        let app = read(2, &both);
+        assert!(app.problem().is_some() && !app.is_updating());
+    }
+
+    #[test]
     fn finds_the_service_of_an_app_from_kubectl() {
         let list = json!({ "items": [
             { "kind": "Service", "metadata": { "name": "kubernetes" }, "spec": {} },
@@ -672,6 +748,10 @@ mod tests {
         killed["containerStatuses"][0]["lastState"] =
             json!({ "terminated": { "reason": "OOMKilled" } });
         assert_eq!(trouble(killed), Some(Trouble::Memory));
+        let mut finished = waiting("CrashLoopBackOff", "");
+        finished["containerStatuses"][0]["lastState"] =
+            json!({ "terminated": { "reason": "Completed", "exitCode": 0 } });
+        assert_eq!(trouble(finished), Some(Trouble::Finished));
         let pending = |message: &str| {
             json!({ "conditions": [{
                 "type": "PodScheduled", "status": "False",

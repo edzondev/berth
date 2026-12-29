@@ -94,6 +94,8 @@ pub const APPS_SAVED: &str = "Your apps are saved and use no memory.";
 pub const TURN_ON: &str = "Turn on";
 pub const STARTING_CLUSTER: &str = "Starting Kubernetes…";
 pub const APP_NO_LOGS: &str = "No logs yet. The app hasn't started.";
+pub const APPLYING: &str = "Applying your changes…";
+pub const OLD_VERSION: &str = "Old version";
 pub const NOT_RUNNING: &str = "Not running";
 pub const NO_COPIES: &str = "Off, with no copies";
 pub const COPIES_HINT: &str = "If one closes, Kubernetes starts another.";
@@ -268,7 +270,8 @@ pub const VOLUME_HINT: &str = "Your data stays here if you delete the container.
 pub const INNER_FOLDER: &str = "Folder in the container";
 pub const FOLDER_EXAMPLE: &str = r"C:\code";
 pub const INNER_EXAMPLE: &str = "/data";
-pub const USE_COMPOSE: &str = "Need more? Use a Compose file.";
+pub const NEED_MORE: &str = "Need more?";
+pub const USE_COMPOSE: &str = "Use a Compose file";
 pub const YOUR_IMAGES: &str = "Choose one of your images";
 pub const APP_IMAGE_HINT: &str = "One of yours, or any from Docker Hub.";
 pub const LOCAL_IMAGE_HINT: &str = "It's on your PC. Berth copies it to the cluster.";
@@ -281,7 +284,7 @@ pub const NO_DATA_HINT: &str = "What the app writes is lost when it restarts.";
 pub const KEEP_HINT: &str = "It's still there after a restart. Deleting the app deletes it.";
 pub const IN_APP: &str = "in the app";
 pub const ONE_WRITER: &str = "Only one can write the data.";
-pub const USE_KUBECTL: &str = "Need more? Use kubectl.";
+pub const USE_KUBECTL: &str = "Use kubectl";
 pub const SAVE: &str = "Save";
 pub const IMAGE_RULE: &str = "Write the name of an image, like nginx:alpine.";
 pub const APP_NAME_RULE: &str =
@@ -526,7 +529,11 @@ pub fn trouble(trouble: Trouble, image: &str) -> (String, &'static str) {
         ),
         Trouble::Closing => (
             "It keeps closing".into(),
-            "Kubernetes starts it again each time, but it doesn't stay. Its logs say why.",
+            "It fails soon after it starts, and Kubernetes tries again. Its logs say why.",
+        ),
+        Trouble::Finished => (
+            "It ends right after it starts".into(),
+            "Kubernetes is for apps that stay on, like a website. This one has nothing left to do and closes.",
         ),
         Trouble::Memory => (
             "It runs out of memory".into(),

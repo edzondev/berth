@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 use super::*;
 use crate::{
     apps::{self, MAX_COPIES},
-    consts::K3S_IMAGE,
+    consts::{COMPOSE_DOCS, K3S_IMAGE, KUBECTL_DOCS},
     docker::Command,
     linux,
     run::{Defaults, Draft, Field, Files, NewContainer, Rejected, free_name, is_name, short_name},
@@ -693,7 +693,8 @@ impl State {
             .child(self.line(strings::FILES, self.files(form, run, cx)));
         let submit = button("submit", strings::RUN).icon(glyph(IconName::Play).size(px(14.)));
         let heading = strings::run(&run.label);
-        self.long_dialog(form, heading, content, strings::USE_COMPOSE, submit, cx)
+        let help = (strings::USE_COMPOSE, COMPOSE_DOCS);
+        self.long_dialog(form, heading, content, help, submit, cx)
     }
 
     /// A dialog with as many fields as needed, which scroll if they don't fit.
@@ -702,7 +703,7 @@ impl State {
         form: &Form,
         heading: String,
         content: Div,
-        note: &'static str,
+        help: (&'static str, &'static str),
         submit: Button,
         cx: &Context<Self>,
     ) -> Div {
@@ -722,7 +723,7 @@ impl State {
                 )
                 .children(self.error(form, Field::Form))
                 .child(
-                    self.foot(Some(note), cx).child(
+                    self.foot(Some(help), cx).child(
                         submit
                             .primary()
                             .loading(form.busy)
@@ -782,7 +783,8 @@ impl State {
             None => (strings::DEPLOY_APP.into(), strings::DEPLOY),
         };
         let submit = button("submit", submit);
-        self.long_dialog(form, heading, content, strings::USE_KUBECTL, submit, cx)
+        let help = (strings::USE_KUBECTL, KUBECTL_DOCS);
+        self.long_dialog(form, heading, content, help, submit, cx)
     }
 
     fn app_image(&self, form: &Form, app: &AppForm, cx: &Context<Self>) -> Div {
@@ -1058,14 +1060,31 @@ impl State {
         })
     }
 
-    /// The end of a dialog, which still needs its main button.
-    pub(super) fn foot(&self, note: Option<&'static str>, cx: &Context<Self>) -> Div {
+    /// The end of a dialog, which still needs its main button. `help` is what can do more than
+    /// the dialog, and the page about it.
+    pub(super) fn foot(
+        &self,
+        help: Option<(&'static str, &'static str)>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let p = self.palette();
+        let help = help.map(|(label, url)| {
+            row()
+                .flex_1()
+                .text_color(rgb(p.muted))
+                .child(strings::NEED_MORE)
+                .child(
+                    link(p, "help", label)
+                        .tooltip(tip(strings::open_url(url)))
+                        .on_click(move |_, _, cx| cx.open_url(url)),
+                )
+        });
         row()
             .flex_none()
             .justify_end()
             .gap_2()
             .mt(px(6.))
-            .children(note.map(|note| grow().text_color(rgb(self.palette().muted)).child(note)))
+            .children(help)
             .child(
                 button("cancel", strings::CANCEL)
                     .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),

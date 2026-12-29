@@ -230,8 +230,11 @@ impl State {
             self.open_app(&app);
         }
         let name = app.name.clone();
-        if self.apps.find(&name).is_none() {
-            self.apps.list.get_or_insert_default().push(app);
+        let list = self.apps.list.get_or_insert_default();
+        // Until the next reading, which knows how it goes.
+        match list.iter_mut().find(|old| old.name == name) {
+            Some(old) => old.waiting = true,
+            None => list.push(app),
         }
         self.choose_app(name, cx);
         // Not `read_apps`, because the one that may be going on started before this.
@@ -308,7 +311,7 @@ impl State {
             Slot::Failed
         } else if app.copies == 0 {
             Slot::Empty
-        } else if app.ready() < app.copies {
+        } else if app.is_updating() || app.ready() < app.copies {
             Slot::Busy
         } else {
             Slot::Running
@@ -322,6 +325,8 @@ impl State {
             strings::doing(*action).into()
         } else if app.copies == 0 {
             strings::NO_COPIES.into()
+        } else if app.is_updating() {
+            strings::APPLYING.into()
         } else if app.problem().is_some() && ready == 0 {
             strings::NOT_RUNNING.into()
         } else if app.problem().is_none() && ready < app.copies {
@@ -768,7 +773,9 @@ impl State {
 
     fn pod_row(&self, pod: &Pod) -> Div {
         let p = self.palette();
-        let (kind, note) = if let Some(problem) = &pod.problem {
+        let (kind, note) = if pod.outdated {
+            (Slot::Empty, strings::OLD_VERSION.into())
+        } else if let Some(problem) = &pod.problem {
             (Slot::Failed, problem.reason.clone())
         } else if let Some(since) = pod.since.filter(|_| pod.ready) {
             let now = timestamp::now().as_nanos() as i64;

@@ -282,6 +282,16 @@ fn badge(p: &Palette, kind: Slot) -> Div {
         .child(slot(p, kind, 9.))
 }
 
+fn link(p: &Palette, id: impl Into<SharedString>, label: &'static str) -> Stateful<Div> {
+    pressable(div().id(id.into()), p)
+        .flex_none()
+        .px_1()
+        .rounded_sm()
+        .text_color(rgb(p.blue))
+        .hover(|d| d.underline())
+        .child(label)
+}
+
 /// The name of something, and what there is to know about it.
 fn about(p: &Palette, name: impl Into<SharedString>, note: impl Into<SharedString>) -> Div {
     grow()
@@ -1683,15 +1693,6 @@ impl State {
                 ],
             ));
         if let Some(data) = &self.inspection {
-            let link = |id: SharedString, label: &'static str| {
-                pressable(div().id(id), p)
-                    .flex_none()
-                    .px_1()
-                    .rounded_sm()
-                    .text_color(rgb(p.blue))
-                    .hover(|d| d.underline())
-                    .child(label)
-            };
             let ports = data.ports.iter().map(|(host, private)| {
                 let port = host.rsplit(':').next().and_then(|n| n.parse::<u16>().ok());
                 entry(host, private).when_some(
@@ -1699,7 +1700,7 @@ impl State {
                     |d, port| {
                         let url = strings::localhost(port);
                         d.child(
-                            link(format!("open-{port}").into(), strings::OPEN)
+                            link(p, format!("open-{port}"), strings::OPEN)
                                 .tooltip(tip(strings::open_url(&url)))
                                 .on_click(move |_, _, cx| cx.open_url(&url)),
                         )
@@ -1718,7 +1719,7 @@ impl State {
                     (strings::MASKED_VALUE, strings::SHOW)
                 };
                 entry(key, value).child(
-                    link(format!("secret-{i}").into(), label)
+                    link(p, format!("secret-{i}"), label)
                         .aria_label(strings::reveal(label, key))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !this.revealed.remove(&i) {
