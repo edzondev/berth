@@ -1507,7 +1507,7 @@ impl State {
         );
     }
 
-    /// Asks for a folder and opens an agent in its sandbox, which `sbx` creates or resumes.
+    /// Asks for a folder and opens an agent in the sandbox it has there, or in a new one.
     /// `args` gives what `sbx` needs to open it on that folder.
     pub fn open_agent(
         &mut self,
@@ -1529,7 +1529,13 @@ impl State {
             let _ = this.update(cx, |this, cx| match picked {
                 Ok(folders) => {
                     if let Some(folder) = folders.and_then(|mut folders| folders.pop()) {
-                        this.open_sbx(&name, args(folder), cx);
+                        let own = this.own_agents.as_deref().unwrap_or_default();
+                        let sandboxes = this.sandboxes.as_ref();
+                        let args = match sandboxes.and_then(|all| all.of(&name, &folder, own)) {
+                            Some(sandbox) => sandbox.open(own),
+                            None => args(folder),
+                        };
+                        this.open_sbx(&name, args, cx);
                     }
                 }
                 Err(error) => {

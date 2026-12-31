@@ -1,7 +1,7 @@
 pub mod forms;
 pub mod kubernetes;
 
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 
 use gpui_kit::{
     assets::IconName,
@@ -2225,9 +2225,7 @@ impl State {
             let logo = agent_logo(Some(agent.logo), 28.);
             self.agent_card(agent.id, agent.name, logo)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let args =
-                        move |folder: PathBuf| vec!["run".into(), agent.id.into(), folder.into()];
-                    this.open_agent(agent.name.into(), args, cx);
+                    this.open_agent(agent.name.into(), |folder| agent.run(folder), cx);
                 }))
         });
         let own_cards = own.iter().enumerate().map(|(ix, agent)| {

@@ -26,7 +26,7 @@ use windows_sys::Win32::{
 
 use crate::{
     bridge,
-    consts::{AGENTS_FILE, CREATE_NO_WINDOW, SANDBOXES_FILE},
+    consts::{AGENTS_FILE, CREATE_NO_WINDOW, SANDBOX_CPUS, SANDBOX_MEMORY, SANDBOXES_FILE},
     strings,
     update::version,
 };
@@ -36,6 +36,19 @@ pub struct Agent {
     pub id: &'static str,
     pub name: &'static str,
     pub logo: &'static [u8],
+}
+
+/// `sbx` rejects them for a sandbox that exists, so only `run` gives them.
+const LIMITS: [&str; 4] = ["--cpus", SANDBOX_CPUS, "--memory", SANDBOX_MEMORY];
+
+impl Agent {
+    /// The arguments of `sbx` that open it on a folder, in a new sandbox.
+    pub fn run(&self, folder: PathBuf) -> Vec<OsString> {
+        let mut args = vec!["run".into()];
+        args.extend(LIMITS.map(Into::into));
+        args.extend([self.id.into(), folder.into()]);
+        args
+    }
 }
 
 macro_rules! logo {
@@ -104,13 +117,18 @@ impl OwnAgent {
             .map(|agent| agent.logo)
     }
 
-    /// The arguments of `sbx` that open it on a folder.
+    /// The arguments of `sbx` that open it on a folder, in a new sandbox.
     pub fn run(&self, folder: PathBuf) -> Vec<OsString> {
+        self.sbx_args(folder, &LIMITS)
+    }
+
+    fn sbx_args(&self, folder: PathBuf, limits: &[&str]) -> Vec<OsString> {
         let mut args = vec![
             "run".into(),
             "--name".into(),
             sandbox_name(&self.name, &folder).into(),
         ];
+        args.extend(limits.iter().map(Into::into));
         // What follows `--` is for the agent.
         let end = self.args.iter().position(|arg| arg == "--");
         let (options, rest) = self.args.split_at(end.unwrap_or(self.args.len()));
@@ -267,7 +285,7 @@ impl Sandbox {
     /// The arguments of `sbx` that open it again, as its card does.
     pub fn open(&self, own: &[OwnAgent]) -> Vec<OsString> {
         match self.own(own) {
-            Some(agent) => agent.run(self.folder.clone()),
+            Some(agent) => agent.sbx_args(self.folder.clone(), &[]),
             None => vec!["run".into(), "--name".into(), (&self.name).into()],
         }
     }
@@ -299,6 +317,13 @@ pub struct Sandboxes {
 impl Sandboxes {
     pub fn running(&self) -> impl Iterator<Item = &Sandbox> {
         self.list.iter().filter(|sandbox| sandbox.running)
+    }
+
+    /// The sandbox that an agent already has on a folder.
+    pub fn of(&self, agent: &str, folder: &Path, own: &[OwnAgent]) -> Option<&Sandbox> {
+        self.list
+            .iter()
+            .find(|sandbox| sandbox.folder == folder && sandbox.agent(own).0 == agent)
     }
 }
 
@@ -426,7 +451,7 @@ pub fn free_memory(sbx: &Path) -> io::Result<()> {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{AGENTS, OwnAgent, parse, parse_sandboxes, sandbox_name, supported};
+    use super::{AGENTS, OwnAgent, Sandboxes, parse, parse_sandboxes, sandbox_name, supported};
 
     fn agent(line: &str) -> OwnAgent {
         parse(line).unwrap().remove(0)
@@ -465,16 +490,56 @@ mod tests {
         let name = sandbox_name("Mine", &folder);
         assert_eq!(
             agent("Mine = --model gemma4 claude").run(folder.clone()),
-            ["run", "--name", &name, "--model", "gemma4", "claude", "app"]
+            [
+                "run", "--name", &name, "--cpus", "2", "--memory", "4g", "--model", "gemma4",
+                "claude", "app"
+            ]
         );
         assert_eq!(
             agent("Mine = --clone claude").run(folder.clone()),
-            ["run", "--name", &name, "--clone", "claude", "app"]
+            [
+                "run", "--name", &name, "--cpus", "2", "--memory", "4g", "--clone", "claude", "app"
+            ]
         );
         assert_eq!(
             agent("Mine = claude -- --resume").run(folder),
-            ["run", "--name", &name, "claude", "app", "--", "--resume"]
+            [
+                "run", "--name", &name, "--cpus", "2", "--memory", "4g", "claude", "app", "--",
+                "--resume"
+            ]
         );
+    }
+
+    #[test]
+    fn limits_the_sandboxes_of_the_built_in_agents() {
+        assert_eq!(
+            AGENTS[0].run("app".into()),
+            ["run", "--cpus", "2", "--memory", "4g", "claude", "app"]
+        );
+    }
+
+    #[test]
+    fn finds_the_sandbox_that_an_agent_has_on_a_folder() {
+        let own = parse("Mine = --model gemma4 claude").unwrap();
+        let name = sandbox_name("Mine", Path::new("work/shop"));
+        let text = format!(
+            r#"[
+                {{"name": "{name}", "agent": "claude", "workspaces": ["work/shop"]}},
+                {{"name": "claude-shop", "agent": "claude", "workspaces": ["work/shop"]}}
+            ]"#
+        );
+        let all = Sandboxes {
+            list: parse_sandboxes(&text).unwrap(),
+            ..Default::default()
+        };
+        let find = |agent, folder| {
+            all.of(agent, Path::new(folder), &own)
+                .map(|sandbox| sandbox.name.as_str())
+        };
+        assert_eq!(find("Mine", "work/shop"), Some(name.as_str()));
+        assert_eq!(find("Claude Code", "work/shop"), Some("claude-shop"));
+        assert_eq!(find("Codex", "work/shop"), None);
+        assert_eq!(find("Claude Code", "other/shop"), None);
     }
 
     #[test]
