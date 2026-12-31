@@ -16,6 +16,9 @@ pub const WORTH_SHRINKING: u64 = 1_000_000_000;
 pub const SANDBOXES_FILE: &str = "sandboxes.json";
 /// How often Berth looks at the sandboxes that are on screen.
 pub const SANDBOXES_PERIOD: std::time::Duration = std::time::Duration::from_secs(10);
+/// Without these flags, `sbx` gives a sandbox every CPU and 50 % of the memory.
+pub const SANDBOX_CPUS: &str = "2";
+pub const SANDBOX_MEMORY: &str = "4g";
 pub const PREVIOUS: &str = "previous";
 pub const UPDATE_INTERVAL: u64 = 24 * 60 * 60;
 pub const CURL_ARGS: &[&str] = &[
